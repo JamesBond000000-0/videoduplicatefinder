@@ -1,6 +1,6 @@
 //! The eframe application: state, scan pipeline and the whole UI.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -10,15 +10,18 @@ use eframe::egui;
 
 use videoduplicate::cache::Cache;
 use videoduplicate::config::Config;
+use videoduplicate::quality::{MediaFacts, QualityCriteria};
 use videoduplicate::quarantine::{
     append_move_log, move_to_quarantine_if_unchanged, replace_with_hardlink, undo_move, MoveRecord,
 };
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    compare_entries_with, find_partial_clips, scan, NearDuplicateGroup, PartialClipGroup,
-    ScannedEntry,
+    compare_entries_with, find_partial_clips, media_facts, scan, NearDuplicateGroup,
+    PartialClipGroup, ScannedEntry,
 };
-use videoduplicate::selection::{movable_paths, pair_allowed_by_reference, select_all_but_keeper};
+use videoduplicate::selection::{
+    effective_keeper, movable_paths_for, pair_allowed_by_reference, select_all_but,
+};
 use videoduplicate::session::SessionData;
 use videoduplicate::settings::{GuiSettings, SETTINGS_FILE_NAME};
 use videoduplicate::text::{count_noun, files};
@@ -105,6 +108,9 @@ pub struct GuiApp {
     groups: Vec<NearDuplicateGroup>,
     partial_groups: Vec<PartialClipGroup>,
     selected: HashSet<PathBuf>,
+    /// Explicit keeper per group index; groups without an entry use the
+    /// best-quality member (or the first path when nothing is known).
+    keepers: HashMap<usize, PathBuf>,
     status: String,
     settings_warning: Option<String>,
     scanning: bool,
@@ -159,6 +165,7 @@ impl GuiApp {
             groups: Vec::new(),
             partial_groups: Vec::new(),
             selected: HashSet::new(),
+            keepers: HashMap::new(),
             status: "Ready".to_string(),
             settings_warning: warning,
             scanning: false,
@@ -283,6 +290,13 @@ impl GuiApp {
                 self.partial_groups = partial_groups;
                 self.selected
                     .retain(|path| self.entries.iter().any(|entry| &entry.path == path));
+                // A rescan may reorder or drop groups: keeper overrides only
+                // survive while their path is still a member of their group.
+                self.keepers.retain(|index, path| {
+                    self.groups
+                        .get(*index)
+                        .is_some_and(|group| group.paths.contains(path))
+                });
                 self.scanning = false;
                 self.scan_rx = None;
             }
@@ -305,7 +319,7 @@ impl GuiApp {
     /// log and remembers the moves for undo.
     fn execute_move(&mut self) {
         self.confirm_move = false;
-        let movable = movable_paths(&self.groups, &self.selected);
+        let movable = movable_paths_for(&self.groups, &self.selected, &self.effective_keepers());
         if movable.is_empty() {
             self.status = "Nothing to move: every group keeps at least one file.".to_string();
             return;
@@ -376,12 +390,17 @@ impl GuiApp {
     }
 
     fn save_session(&mut self) {
-        let session = SessionData::capture(
+        let mut session = SessionData::capture(
             &self.root,
             &self.entries,
             &self.groups,
             &self.partial_groups,
         );
+        for (index, keeper) in &self.keepers {
+            if let Some(group) = session.groups.get_mut(*index) {
+                group.keeper = Some(keeper.to_string_lossy().into_owned());
+            }
+        }
         match session.save(std::path::Path::new(&self.session_path)) {
             Ok(()) => self.status = format!("Session saved to {}", self.session_path),
             Err(err) => {
@@ -396,6 +415,12 @@ impl GuiApp {
         match SessionData::load(std::path::Path::new(&self.session_path)) {
             Ok(session) => {
                 self.groups = session.groups();
+                self.keepers = session
+                    .keepers()
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, keeper)| keeper.map(|path| (index, path)))
+                    .collect();
                 self.entries.clear();
                 self.selected.clear();
                 self.status = format!(
@@ -519,12 +544,62 @@ impl GuiApp {
         }
     }
 
+    /// Quality criteria configured in the settings window.
+    fn quality_criteria(&self) -> QualityCriteria {
+        QualityCriteria {
+            order: self.settings.quality_order.clone(),
+            disabled: self.settings.quality_disabled.clone(),
+        }
+    }
+
+    /// Quality facts for one scanned path; unknown files rank as missing.
+    fn facts_for(&self, path: &Path) -> MediaFacts {
+        self.entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(media_facts)
+            .unwrap_or_default()
+    }
+
+    /// Effective keeper of every group: the explicit choice when set, else the
+    /// best-quality member, else the first path.
+    fn effective_keepers(&self) -> Vec<Option<PathBuf>> {
+        let criteria = self.quality_criteria();
+        self.groups
+            .iter()
+            .enumerate()
+            .map(|(index, group)| {
+                let facts: Vec<MediaFacts> =
+                    group.paths.iter().map(|path| self.facts_for(path)).collect();
+                effective_keeper(
+                    &group.paths,
+                    &facts,
+                    &criteria,
+                    self.keepers.get(&index).map(PathBuf::as_path),
+                )
+            })
+            .collect()
+    }
+
     fn duplicates_section(&mut self, ui: &mut egui::Ui) {
         let mut ignore_group: Option<usize> = None;
         // Deferred hardlink request: the list closures only borrow self fields,
         // so the file operation runs after those borrows end.
         let mut hardlink: Option<(PathBuf, PathBuf)> = None;
         let scanning = self.scanning;
+        let criteria = self.quality_criteria();
+        // Effective keeper and best-quality member per group, computed once per
+        // frame: the row widgets only mutate the explicit overrides.
+        let effective = self.effective_keepers();
+        let best_members: Vec<Option<usize>> = self
+            .groups
+            .iter()
+            .map(|group| {
+                let facts: Vec<MediaFacts> =
+                    group.paths.iter().map(|path| self.facts_for(path)).collect();
+                criteria.best_index(&facts)
+            })
+            .collect();
         egui::CollapsingHeader::new(format!("Duplicates ({})", self.groups.len()))
             .default_open(true)
             .show(ui, |ui| {
@@ -532,11 +607,15 @@ impl GuiApp {
                     ui.label("No near-duplicates found.");
                     ui.label("Try another folder, or enable Partial clips.");
                 }
-                // Disjoint field borrows so the checkbox closure can mutate the selection.
+                // Disjoint field borrows so the row closures can mutate the
+                // selection and the keeper overrides.
                 let groups = &self.groups;
                 let selected = &mut self.selected;
                 let entries = &self.entries;
+                let keepers = &mut self.keepers;
                 for (index, group) in groups.iter().enumerate() {
+                    let keeper = effective[index].as_deref();
+                    let best = best_members[index];
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.strong(format!(
@@ -552,23 +631,43 @@ impl GuiApp {
                                 ignore_group = Some(index);
                             }
                         });
-                        for path in &group.paths {
+                        for (member_index, path) in group.paths.iter().enumerate() {
                             let mut checked = selected.contains(path);
                             let name = path
                                 .file_name()
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| path.display().to_string());
-                            if ui
-                                .checkbox(&mut checked, name)
-                                .on_hover_text(path.display().to_string())
-                                .changed()
-                            {
-                                if checked {
-                                    selected.insert(path.clone());
-                                } else {
-                                    selected.remove(path);
+                            ui.horizontal(|ui| {
+                                // One keeper per group: the radio picks the copy
+                                // that is never moved.
+                                if ui
+                                    .radio(keeper == Some(path.as_path()), "Keep")
+                                    .on_hover_text("Keep this copy; never move it")
+                                    .clicked()
+                                {
+                                    keepers.insert(index, path.clone());
                                 }
-                            }
+                                if ui
+                                    .checkbox(&mut checked, name)
+                                    .on_hover_text(path.display().to_string())
+                                    .changed()
+                                {
+                                    if checked {
+                                        selected.insert(path.clone());
+                                    } else {
+                                        selected.remove(path);
+                                    }
+                                }
+                                if best == Some(member_index) {
+                                    ui.label(
+                                        egui::RichText::new("BEST")
+                                            .small()
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(46, 160, 67)),
+                                    )
+                                    .on_hover_text("Best quality with the current quality order");
+                                }
+                            });
                         }
                         ui.collapsing("Details", |ui| {
                             for path in &group.paths {
@@ -604,10 +703,13 @@ impl GuiApp {
                                     }
                                 }
                             }
-                            // The keeper (first path) is never replaced.
-                            if let Some(keeper) = group.paths.first() {
+                            // The effective keeper is never replaced.
+                            if let Some(keeper) = keeper {
                                 ui.separator();
-                                for member in group.paths.iter().skip(1) {
+                                for member in &group.paths {
+                                    if member.as_path() == keeper {
+                                        continue;
+                                    }
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             member
@@ -631,7 +733,8 @@ impl GuiApp {
                                             ))
                                         };
                                         if button.clicked() {
-                                            hardlink = Some((keeper.clone(), member.clone()));
+                                            hardlink =
+                                                Some((keeper.to_path_buf(), member.clone()));
                                         }
                                     });
                                 }
@@ -738,10 +841,11 @@ impl eframe::App for GuiApp {
                     !self.groups.is_empty() && !self.scanning,
                     egui::Button::new("Select all but keeper"),
                 )
-                .on_hover_text("Select every copy except the first file of each group")
+                .on_hover_text("Select every copy except the keeper of each group")
                 .clicked()
             {
-                self.selected = select_all_but_keeper(&self.groups);
+                let keepers = self.effective_keepers();
+                self.selected = select_all_but(&self.groups, &keepers);
             }
             if !self.last_moves.is_empty()
                 && ui.add_enabled(!self.scanning, egui::Button::new("Undo")).clicked()
@@ -778,7 +882,7 @@ impl eframe::App for GuiApp {
         ui.separator();
 
         if self.confirm_move {
-            let movable = movable_paths(&self.groups, &self.selected);
+            let movable = movable_paths_for(&self.groups, &self.selected, &self.effective_keepers());
             let mut open = true;
             egui::Window::new("Move to quarantine?")
                 .collapsible(false)

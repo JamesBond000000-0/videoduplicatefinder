@@ -56,6 +56,9 @@ pub struct SessionSample {
 pub struct SessionGroup {
     pub paths: Vec<String>,
     pub difference: f32,
+    /// Explicit keeper chosen in the GUI; `None` means the quality default.
+    #[serde(default)]
+    pub keeper: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -119,6 +122,7 @@ fn group_from_runtime(group: &NearDuplicateGroup) -> SessionGroup {
             .map(|path| path.to_string_lossy().into_owned())
             .collect(),
         difference: group.difference,
+        keeper: None,
     }
 }
 
@@ -172,6 +176,14 @@ impl SessionData {
         let text = std::fs::read_to_string(path)?;
         serde_json::from_str(&text)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    }
+
+    /// Explicit keepers stored in the session, one entry per group.
+    pub fn keepers(&self) -> Vec<Option<PathBuf>> {
+        self.groups
+            .iter()
+            .map(|group| group.keeper.as_ref().map(PathBuf::from))
+            .collect()
     }
 
     /// Runtime groups for display (gray frames are empty).
@@ -310,6 +322,43 @@ mod tests {
         let json = r#"{"root":"C:/v","entries":[{"path":"C:/v/a.mp4","kind":"video","duration":1.0,"size":1,"mtime":1,"too_dark":false,"samples":[]}],"groups":[],"partial_clips":[]}"#;
         let session: SessionData = serde_json::from_str(json).unwrap();
         assert_eq!(session.entries[0].width, None);
+    }
+
+    #[test]
+    fn session_keepers_roundtrip_and_old_sessions_default_to_none() {
+        let group = SessionGroup {
+            paths: vec!["a".into(), "b".into()],
+            difference: 1.0,
+            keeper: Some("b".into()),
+        };
+        let text = serde_json::to_string(&group).unwrap();
+        let back: SessionGroup = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.keeper.as_deref(), Some("b"));
+        let old: SessionGroup =
+            serde_json::from_str(r#"{"paths":["a","b"],"difference":1.0}"#).unwrap();
+        assert_eq!(old.keeper, None);
+    }
+
+    #[test]
+    fn keepers_reads_explicit_entries_per_group() {
+        let session = SessionData {
+            root: String::new(),
+            entries: Vec::new(),
+            groups: vec![
+                SessionGroup {
+                    paths: vec!["a".into()],
+                    difference: 0.0,
+                    keeper: Some("a".into()),
+                },
+                SessionGroup {
+                    paths: vec!["b".into()],
+                    difference: 0.0,
+                    keeper: None,
+                },
+            ],
+            partial_clips: Vec::new(),
+        };
+        assert_eq!(session.keepers(), vec![Some(PathBuf::from("a")), None]);
     }
 
     #[test]
