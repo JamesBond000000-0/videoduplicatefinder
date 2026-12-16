@@ -15,7 +15,7 @@ use eframe::egui;
 use egui_extras::{Column as TableColumn, TableBuilder};
 
 use videoduplicate::scan::{NearDuplicateGroup, ScannedEntry};
-use videoduplicate::settings::ColumnVisibility;
+use videoduplicate::settings::{ColumnVisibility, ResultsFilter};
 
 use crate::app::{format_bitrate, format_timestamp, human_size, GuiApp};
 
@@ -237,8 +237,15 @@ fn row_cell_text(row: &Row, column: Column, entry: Option<&ScannedEntry>) -> Str
     }
 }
 
-/// Flat rows of the current results, in group/member order.
+/// Whether a scanned entry passes the results filter bar.
+pub fn visible_entry(filter: &ResultsFilter, entry: &ScannedEntry) -> bool {
+    filter.matches(&entry.path, entry.size)
+}
+
+/// Flat rows of the current results that pass the filter, in group/member
+/// order.
 fn build_rows(app: &GuiApp) -> Vec<Row> {
+    let filter = &app.settings.filter;
     let entries_by_path: HashMap<&Path, &ScannedEntry> = app
         .entries
         .iter()
@@ -248,6 +255,15 @@ fn build_rows(app: &GuiApp) -> Vec<Row> {
     for (group_index, group) in app.groups.iter().enumerate() {
         for (entry_index, path) in group.paths.iter().enumerate() {
             let entry = entries_by_path.get(path.as_path()).copied();
+            let passes = match entry {
+                Some(entry) => visible_entry(filter, entry),
+                // A path without entry data (a loaded session) is filtered on
+                // the path alone; its size is unknown, so bounds see 0.
+                None => filter.matches(path, 0),
+            };
+            if !passes {
+                continue;
+            }
             rows.push(Row {
                 group_index,
                 entry_index,
@@ -281,7 +297,13 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
         return;
     }
 
+    filter_bar(app, ui);
+
     let mut rows = build_rows(app);
+    if rows.is_empty() {
+        ui.label("No files match the filter.");
+        return;
+    }
     sort_rows(&mut rows, app.sort_column, app.sort_descending);
 
     let effective = app.effective_keepers();
@@ -484,6 +506,87 @@ fn column_toolbar(app: &mut GuiApp, ui: &mut egui::Ui) {
         app.settings.compact_rows = compact;
         app.persist_settings();
     }
+}
+
+/// Filter row above the table: path terms and size bounds. The filter is
+/// applied while building the rows and saved with the settings.
+fn filter_bar(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Filter:");
+        changed |= term_list(ui, "Contains", &mut app.settings.filter.path_contains);
+        changed |= term_list(ui, "Not", &mut app.settings.filter.path_not_contains);
+        changed |= size_bound(ui, "Min", &mut app.settings.filter.min_size);
+        changed |= size_bound(ui, "Max", &mut app.settings.filter.max_size);
+        if ui
+            .small_button("Clear")
+            .on_hover_text("Remove every filter")
+            .clicked()
+        {
+            app.settings.filter = ResultsFilter::default();
+            changed = true;
+        }
+    });
+    if changed {
+        app.persist_settings();
+    }
+}
+
+/// Edits one list of path terms: a text field per term, a × button to drop
+/// it and a + button to add one. An empty term is dropped when its field
+/// loses focus (an empty exclude term would hide every file).
+fn term_list(ui: &mut egui::Ui, label: &str, terms: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    ui.label(label);
+    let mut remove = None;
+    for (index, term) in terms.iter_mut().enumerate() {
+        let response = ui.add(
+            egui::TextEdit::singleline(term)
+                .desired_width(80.0)
+                .hint_text("text"),
+        );
+        changed |= response.changed();
+        if response.lost_focus() && term.trim().is_empty() {
+            remove = Some(index);
+        }
+        if ui.small_button("×").on_hover_text("Remove this term").clicked() {
+            remove = Some(index);
+        }
+    }
+    if ui
+        .small_button("+")
+        .on_hover_text(format!("Add a path {label} term"))
+        .clicked()
+    {
+        terms.push(String::new());
+        changed = true;
+    }
+    if let Some(index) = remove {
+        terms.remove(index);
+        changed = true;
+    }
+    changed
+}
+
+/// An optional byte limit: a checkbox enables it, a drag value edits it.
+fn size_bound(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>) -> bool {
+    let mut changed = false;
+    let mut enabled = value.is_some();
+    if ui
+        .checkbox(&mut enabled, label)
+        .on_hover_text("Limit by file size")
+        .changed()
+    {
+        *value = enabled.then_some(0);
+        changed = true;
+    }
+    if let Some(bytes) = value {
+        changed |= ui
+            .add(egui::DragValue::new(bytes).speed(1.0).suffix(" B"))
+            .on_hover_text(human_size(*bytes))
+            .changed();
+    }
+    changed
 }
 
 /// Clickable header cell: shows the sort arrow of the active column and
@@ -779,6 +882,45 @@ mod tests {
             .map(|row| (row.group_index, row.entry_index))
             .collect();
         assert_eq!(keys, vec![(0, 0), (1, 0), (1, 1)]);
+    }
+
+    /// A scanned entry of `size` bytes at `path`.
+    fn entry_with_size(path: &str, size: u64) -> ScannedEntry {
+        let mut entry = entry(path);
+        entry.size = size;
+        entry
+    }
+
+    #[test]
+    fn empty_filter_shows_everything() {
+        let filter = ResultsFilter::default();
+        let entry = entry_with_size("clip.mp4", 100);
+        assert!(visible_entry(&filter, &entry));
+    }
+
+    #[test]
+    fn size_bounds_are_inclusive() {
+        let filter = ResultsFilter {
+            min_size: Some(100),
+            max_size: Some(200),
+            ..Default::default()
+        };
+        assert!(visible_entry(&filter, &entry_with_size("a.mp4", 100)));
+        assert!(visible_entry(&filter, &entry_with_size("b.mp4", 200)));
+        assert!(!visible_entry(&filter, &entry_with_size("c.mp4", 201)));
+        assert!(!visible_entry(&filter, &entry_with_size("d.mp4", 99)));
+    }
+
+    #[test]
+    fn path_terms_keep_and_hide_entries() {
+        let filter = ResultsFilter {
+            path_contains: vec!["clip".into()],
+            path_not_contains: vec!["draft".into()],
+            ..Default::default()
+        };
+        assert!(visible_entry(&filter, &entry_with_size("clip a.mp4", 1)));
+        assert!(!visible_entry(&filter, &entry_with_size("other.mp4", 1)));
+        assert!(!visible_entry(&filter, &entry_with_size("draft clip.mp4", 1)));
     }
 
     #[test]
