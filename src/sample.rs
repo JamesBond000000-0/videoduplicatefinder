@@ -1,0 +1,360 @@
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::fingerprint::GRAY_LEN;
+use crate::probe::{parse_ffprobe_json, MediaInfo};
+
+/// Where sampled frames and media info come from (FFmpeg CLI by default).
+pub trait FrameSource {
+    fn probe(&self, path: &Path) -> anyhow::Result<MediaInfo>;
+    /// One 32x32 gray frame at `timestamp_seconds`, or None when nothing decodes.
+    fn gray_frame(&self, path: &Path, timestamp_seconds: f64) -> anyhow::Result<Option<Vec<u8>>>;
+    /// Mono 16-bit PCM at 11025 Hz for audio fingerprinting.
+    fn audio_pcm(&self, path: &Path) -> anyhow::Result<Vec<i16>>;
+
+    /// Dense keyframes as 224x224 RGB24 frames for AI matching.
+    fn rgb_frames(
+        &self,
+        _path: &Path,
+        _interval_seconds: f64,
+        _max_frames: usize,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        anyhow::bail!("dense RGB sampling is not supported by this source")
+    }
+
+    /// One 512x512 gray frame at `timestamp_seconds`, for PDQ.
+    fn gray_frame_512(
+        &self,
+        _path: &Path,
+        _timestamp_seconds: f64,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        anyhow::bail!("512x512 sampling is not supported by this source")
+    }
+}
+
+/// FFmpeg/ffprobe subprocess backend.
+#[derive(Debug, Clone)]
+pub struct CliFfmpeg {
+    pub ffmpeg: OsString,
+    pub ffprobe: OsString,
+}
+
+impl Default for CliFfmpeg {
+    fn default() -> Self {
+        Self {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+        }
+    }
+}
+
+/// Formats a timestamp for ffmpeg's `-ss`: up to 3 decimals, trailing zeros trimmed.
+pub fn format_timestamp(timestamp: f64) -> String {
+    let text = format!("{:.3}", timestamp.max(0.0));
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() { "0".to_string() } else { text.to_string() }
+}
+
+fn os_args(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+impl CliFfmpeg {
+    /// Arguments VDF uses for a 32x32 gray sample.
+    pub fn gray_ffmpeg_args(path: &Path, timestamp: f64) -> Vec<OsString> {
+        let mut args = os_args(&[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-ss",
+            &format_timestamp(timestamp),
+            "-i",
+        ]);
+        args.push(path.into());
+        args.extend(os_args(&[
+            "-vf",
+            "scale=32:32:flags=bicubic,format=gray",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "pipe:1",
+        ]));
+        args
+    }
+
+    pub fn ffprobe_args(path: &Path) -> Vec<OsString> {
+        let mut args = os_args(&[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ]);
+        args.push(path.into());
+        args
+    }
+
+    /// Arguments VDF uses to decode audio for fingerprinting (mono 11025 Hz s16le).
+    pub fn audio_ffmpeg_args(path: &Path) -> Vec<OsString> {
+        let mut args = os_args(&["-hide_banner", "-loglevel", "error", "-nostdin", "-i"]);
+        args.push(path.into());
+        args.extend(os_args(&[
+            "-vn", "-ac", "1", "-ar", "11025", "-f", "s16le", "pipe:1",
+        ]));
+        args
+    }
+
+    /// Arguments VDF uses for dense AI keyframe sampling (224x224 RGB24).
+    pub fn dense_rgb_args(path: &Path, interval_seconds: f64, max_frames: usize) -> Vec<OsString> {
+        let filter = format!(
+            "fps=1/{}:round=up,scale=224:224:flags=bicubic,format=rgb24",
+            format_timestamp(interval_seconds)
+        );
+        let mut args = os_args(&[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-skip_frame",
+            "nokey",
+            "-an",
+            "-sn",
+            "-dn",
+            "-i",
+        ]);
+        args.push(path.into());
+        args.push("-vf".into());
+        args.push(filter.into());
+        args.extend(os_args(&[
+            "-frames:v",
+            &max_frames.to_string(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]));
+        args
+    }
+
+    /// Arguments for a 512x512 gray frame (PDQ input).
+    pub fn pdq_ffmpeg_args(path: &Path, timestamp: f64) -> Vec<OsString> {
+        let mut args = os_args(&[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-ss",
+            &format_timestamp(timestamp),
+            "-i",
+        ]);
+        args.push(path.into());
+        args.extend(os_args(&[
+            "-vf",
+            "scale=512:512:flags=bicubic,format=gray",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "pipe:1",
+        ]));
+        args
+    }
+}
+
+fn run_capture(program: &OsStr, args: &[OsString]) -> anyhow::Result<Vec<u8>> {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "{} failed ({}): {}",
+            program.to_string_lossy(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+impl FrameSource for CliFfmpeg {
+    fn probe(&self, path: &Path) -> anyhow::Result<MediaInfo> {
+        let bytes = run_capture(&self.ffprobe, &Self::ffprobe_args(path))?;
+        Ok(parse_ffprobe_json(&String::from_utf8_lossy(&bytes))?)
+    }
+
+    fn gray_frame(&self, path: &Path, timestamp_seconds: f64) -> anyhow::Result<Option<Vec<u8>>> {
+        let bytes = run_capture(&self.ffmpeg, &Self::gray_ffmpeg_args(path, timestamp_seconds))?;
+        match bytes.len() {
+            0 => Ok(None),
+            GRAY_LEN => Ok(Some(bytes)),
+            other => anyhow::bail!("unexpected gray frame size: {other} bytes"),
+        }
+    }
+
+    fn audio_pcm(&self, path: &Path) -> anyhow::Result<Vec<i16>> {
+        let bytes = run_capture(&self.ffmpeg, &Self::audio_ffmpeg_args(path))?;
+        Ok(bytes
+            .chunks_exact(2)
+            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect())
+    }
+
+    fn gray_frame_512(
+        &self,
+        path: &Path,
+        timestamp_seconds: f64,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let bytes = run_capture(&self.ffmpeg, &Self::pdq_ffmpeg_args(path, timestamp_seconds))?;
+        const PDQ_FRAME_LEN: usize = 512 * 512;
+        match bytes.len() {
+            0 => Ok(None),
+            PDQ_FRAME_LEN => Ok(Some(bytes)),
+            other => anyhow::bail!("unexpected 512x512 frame size: {other} bytes"),
+        }
+    }
+
+    fn rgb_frames(
+        &self,
+        path: &Path,
+        interval_seconds: f64,
+        max_frames: usize,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        const FRAME_BYTES: usize = 224 * 224 * 3;
+        let bytes = run_capture(
+            &self.ffmpeg,
+            &Self::dense_rgb_args(path, interval_seconds, max_frames),
+        )?;
+        Ok(bytes
+            .chunks_exact(FRAME_BYTES)
+            .map(|frame| frame.to_vec())
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_timestamps_for_ffmpeg() {
+        assert_eq!(format_timestamp(0.0), "0");
+        assert_eq!(format_timestamp(5.0), "5");
+        assert_eq!(format_timestamp(5.5), "5.5");
+        assert_eq!(format_timestamp(1.0 / 3.0), "0.333");
+        assert_eq!(format_timestamp(10.25), "10.25");
+    }
+
+    #[test]
+    fn gray_args_match_vdf() {
+        let args = CliFfmpeg::gray_ffmpeg_args(Path::new("in.mp4"), 5.0);
+        let expected: Vec<OsString> = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-ss",
+            "5",
+            "-i",
+            "in.mp4",
+            "-vf",
+            "scale=32:32:flags=bicubic,format=gray",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "pipe:1",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn ffprobe_args_match_vdf() {
+        let args = CliFfmpeg::ffprobe_args(Path::new("in.mp4"));
+        let expected: Vec<OsString> = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            "in.mp4",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn audio_args_match_vdf() {
+        let args = CliFfmpeg::audio_ffmpeg_args(Path::new("in.mp4"));
+        let expected: Vec<OsString> = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-i",
+            "in.mp4",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "11025",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn dense_rgb_args_match_vdf() {
+        let args = CliFfmpeg::dense_rgb_args(Path::new("in.mp4"), 5.0, 400);
+        let expected: Vec<OsString> = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-skip_frame",
+            "nokey",
+            "-an",
+            "-sn",
+            "-dn",
+            "-i",
+            "in.mp4",
+            "-vf",
+            "fps=1/5:round=up,scale=224:224:flags=bicubic,format=rgb24",
+            "-frames:v",
+            "400",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(args, expected);
+    }
+}

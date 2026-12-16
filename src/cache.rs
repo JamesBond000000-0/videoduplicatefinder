@@ -1,0 +1,682 @@
+use std::path::Path;
+
+use rusqlite::Connection;
+
+use crate::probe::EntryKind;
+
+/// One cached file entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedFile {
+    pub path: String,
+    pub size: u64,
+    /// Modification time in milliseconds since the Unix epoch.
+    pub mtime: i64,
+    pub content_hash: Option<String>,
+    pub duration: f64,
+    pub kind: EntryKind,
+    pub flags: u32,
+    /// Chromaprint-style audio fingerprint (one 32-bit word per second).
+    pub audio_fingerprint: Option<Vec<u32>>,
+    /// Visual fingerprint algorithm id (see `fingerprint` constants).
+    pub fp_algorithm: u32,
+    /// Visual fingerprint pipeline version.
+    pub fp_version: u32,
+    /// Number of sampled positions the cached frames were keyed by.
+    pub thumbnail_count: u32,
+}
+
+impl CachedFile {
+    /// True when the cached fingerprint can be reused for these settings.
+    pub fn is_compatible(
+        &self,
+        algorithm: u32,
+        version: u32,
+        thumbnail_count: usize,
+    ) -> bool {
+        self.fp_algorithm == algorithm
+            && self.fp_version == version
+            && self.thumbnail_count == thumbnail_count as u32
+    }
+}
+
+/// One cached sampled frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedSample {
+    /// Sample position (fraction of duration), the cache key alongside the path.
+    pub position: f64,
+    /// 32x32 gray frame (1024 bytes).
+    pub gray: Vec<u8>,
+    pub phash: u64,
+}
+
+/// What to do with a file that is already (or not yet) in the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheDecision {
+    /// Size and mtime are unchanged: reuse the analysis as-is.
+    Reuse,
+    /// Only the timestamps changed and the content hash still matches: keep the
+    /// analysis, refresh the stored timestamps.
+    KeepAnalysis,
+    /// New file, or the content changed: probe and sample again.
+    Resample,
+}
+
+/// Cache validation order: size first (cheap), then mtime, then content hash.
+pub fn decide(
+    cached: Option<&CachedFile>,
+    size: u64,
+    mtime: i64,
+    current_hash: impl FnOnce() -> Option<String>,
+) -> CacheDecision {
+    let Some(cached) = cached else {
+        return CacheDecision::Resample;
+    };
+    if cached.size != size {
+        return CacheDecision::Resample;
+    }
+    if cached.mtime == mtime {
+        return CacheDecision::Reuse;
+    }
+    match cached.content_hash.as_deref() {
+        Some(stored) if current_hash().as_deref() == Some(stored) => CacheDecision::KeepAnalysis,
+        _ => CacheDecision::Resample,
+    }
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta(
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS files(
+    path TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    content_hash TEXT,
+    duration REAL NOT NULL DEFAULT 0,
+    kind INTEGER NOT NULL DEFAULT 0,
+    flags INTEGER NOT NULL DEFAULT 0,
+    audio_fp BLOB,
+    fp_algorithm INTEGER NOT NULL DEFAULT 0,
+    fp_version INTEGER NOT NULL DEFAULT 0,
+    thumbnail_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS files_by_size ON files(size);
+CREATE INDEX IF NOT EXISTS files_by_hash ON files(content_hash);
+CREATE TABLE IF NOT EXISTS samples(
+    path TEXT NOT NULL,
+    position REAL NOT NULL,
+    gray BLOB NOT NULL,
+    phash INTEGER NOT NULL,
+    PRIMARY KEY(path, position)
+);
+CREATE TABLE IF NOT EXISTS ignored_pairs(
+    path_a TEXT NOT NULL,
+    path_b TEXT NOT NULL,
+    PRIMARY KEY(path_a, path_b)
+);
+CREATE TABLE IF NOT EXISTS pdq_samples(
+    path TEXT NOT NULL,
+    position REAL NOT NULL,
+    hash BLOB NOT NULL,
+    PRIMARY KEY(path, position)
+);
+"#;
+
+const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count";
+
+fn encode_words(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+fn decode_words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
+
+fn row_to_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFile> {
+    Ok(CachedFile {
+        path: row.get(0)?,
+        size: row.get::<_, i64>(1)? as u64,
+        mtime: row.get(2)?,
+        content_hash: row.get(3)?,
+        duration: row.get(4)?,
+        kind: EntryKind::from_i64(row.get(5)?),
+        flags: row.get::<_, i64>(6)? as u32,
+        audio_fingerprint: row
+            .get::<_, Option<Vec<u8>>>(7)?
+            .map(|bytes| decode_words(&bytes)),
+        fp_algorithm: row.get::<_, i64>(8)? as u32,
+        fp_version: row.get::<_, i64>(9)? as u32,
+        thumbnail_count: row.get::<_, i64>(10)? as u32,
+    })
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// SQLite-backed fingerprint cache (files + samples).
+pub struct Cache {
+    conn: Connection,
+}
+
+impl Cache {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open(path)?;
+        let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        conn.execute_batch(SCHEMA)?;
+        // Migrations for databases created by older versions.
+        for (column, declaration) in [
+            ("audio_fp", "BLOB"),
+            ("fp_algorithm", "INTEGER NOT NULL DEFAULT 0"),
+            ("fp_version", "INTEGER NOT NULL DEFAULT 0"),
+            ("thumbnail_count", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !has_column(&conn, "files", column)? {
+                conn.execute(
+                    &format!("ALTER TABLE files ADD COLUMN {column} {declaration}"),
+                    [],
+                )?;
+            }
+        }
+        Ok(Self { conn })
+    }
+
+    pub fn get_file(&self, path: &str) -> rusqlite::Result<Option<CachedFile>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {FILE_COLUMNS} FROM files WHERE path = ?1"),
+                [path],
+                row_to_file,
+            )
+            .map(Some)
+            .or_else(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+    }
+
+    pub fn upsert_file(&self, entry: &CachedFile) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO files(path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(path) DO UPDATE SET
+               size = excluded.size,
+               mtime = excluded.mtime,
+               content_hash = excluded.content_hash,
+               duration = excluded.duration,
+               kind = excluded.kind,
+               flags = excluded.flags,
+               audio_fp = excluded.audio_fp,
+               fp_algorithm = excluded.fp_algorithm,
+               fp_version = excluded.fp_version,
+               thumbnail_count = excluded.thumbnail_count",
+            rusqlite::params![
+                entry.path,
+                entry.size as i64,
+                entry.mtime,
+                entry.content_hash,
+                entry.duration,
+                entry.kind.as_i64(),
+                entry.flags,
+                entry.audio_fingerprint.as_deref().map(encode_words),
+                entry.fp_algorithm,
+                entry.fp_version,
+                entry.thumbnail_count,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Stores (or clears) just the audio fingerprint of a file.
+    pub fn set_audio_fingerprint(&self, path: &str, words: Option<&[u32]>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE files SET audio_fp = ?2 WHERE path = ?1",
+            rusqlite::params![path, words.map(encode_words)],
+        )?;
+        Ok(())
+    }
+
+    /// Refreshes the mtime after a `KeepAnalysis` decision.
+    pub fn touch_mtime(&self, path: &str, mtime: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE files SET mtime = ?2 WHERE path = ?1",
+            rusqlite::params![path, mtime],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_file(&self, path: &str) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM samples WHERE path = ?1", [path])?;
+        tx.execute("DELETE FROM pdq_samples WHERE path = ?1", [path])?;
+        tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
+        tx.commit()
+    }
+
+    pub fn get_samples(&self, path: &str) -> rusqlite::Result<Vec<CachedSample>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT position, gray, phash FROM samples WHERE path = ?1 ORDER BY position",
+        )?;
+        let rows = stmt.query_map([path], |row| {
+            Ok(CachedSample {
+                position: row.get(0)?,
+                gray: row.get(1)?,
+                phash: row.get::<_, i64>(2)? as u64,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Replaces all samples of `path` in one transaction.
+    pub fn put_samples(&mut self, path: &str, samples: &[CachedSample]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM samples WHERE path = ?1", [path])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO samples(path, position, gray, phash) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for sample in samples {
+                stmt.execute(rusqlite::params![
+                    path,
+                    sample.position,
+                    sample.gray,
+                    sample.phash as i64
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Entries with the same size and content hash (candidates for moved-file relink).
+    pub fn find_by_hash(&self, size: u64, content_hash: &str) -> rusqlite::Result<Vec<CachedFile>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {FILE_COLUMNS} FROM files WHERE size = ?1 AND content_hash = ?2"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params![size as i64, content_hash], row_to_file)?;
+        rows.collect()
+    }
+
+    /// Re-keys a cached entry (and its samples) from `from` to `to`.
+    pub fn relink(&mut self, from: &str, to: &str) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE files SET path = ?2 WHERE path = ?1",
+            rusqlite::params![from, to],
+        )?;
+        tx.execute(
+            "UPDATE samples SET path = ?2 WHERE path = ?1",
+            rusqlite::params![from, to],
+        )?;
+        tx.commit()
+    }
+
+    /// Remembers a pair as "not a duplicate" (order-insensitive).
+    pub fn ignore_pair(&self, a: &str, b: &str) -> rusqlite::Result<()> {
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ignored_pairs(path_a, path_b) VALUES (?1, ?2)",
+            [a, b],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_pair_ignored(&self, a: &str, b: &str) -> rusqlite::Result<bool> {
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM ignored_pairs WHERE path_a = ?1 AND path_b = ?2",
+            [a, b],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// All ignored pairs, each stored in sorted order.
+    pub fn ignored_pairs(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path_a, path_b FROM ignored_pairs ORDER BY path_a, path_b")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
+    pub fn clear_ignored_pairs(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM ignored_pairs", [])?;
+        Ok(())
+    }
+
+    /// Deletes cache entries whose file no longer exists; returns the count.
+    pub fn prune_missing(&self) -> rusqlite::Result<usize> {
+        let mut stmt = self.conn.prepare("SELECT path FROM files")?;
+        let paths: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut removed = 0usize;
+        for path in paths {
+            if !Path::new(&path).exists() {
+                tx.execute("DELETE FROM samples WHERE path = ?1", [&path])?;
+                tx.execute("DELETE FROM files WHERE path = ?1", [&path])?;
+                removed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Deletes every entry and sample.
+    pub fn clear(&self) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM samples", [])?;
+        tx.execute("DELETE FROM pdq_samples", [])?;
+        tx.execute("DELETE FROM files", [])?;
+        tx.commit()
+    }
+
+    pub fn vacuum(&self) -> rusqlite::Result<()> {
+        self.conn.execute("VACUUM", [])?;
+        Ok(())
+    }
+
+    /// Replaces all PDQ hashes of `path`.
+    pub fn put_pdq_samples(
+        &mut self,
+        path: &str,
+        samples: &[(f64, [u64; 4])],
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM pdq_samples WHERE path = ?1", [path])?;
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO pdq_samples(path, position, hash) VALUES (?1, ?2, ?3)")?;
+            for (position, hash) in samples {
+                let bytes: Vec<u8> = hash.iter().flat_map(|word| word.to_le_bytes()).collect();
+                stmt.execute(rusqlite::params![path, position, bytes])?;
+            }
+        }
+        tx.commit()
+    }
+
+    pub fn get_pdq_samples(&self, path: &str) -> rusqlite::Result<Vec<(f64, [u64; 4])>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT position, hash FROM pdq_samples WHERE path = ?1 ORDER BY position")?;
+        let rows = stmt.query_map([path], |row| {
+            let position: f64 = row.get(0)?;
+            let bytes: Vec<u8> = row.get(1)?;
+            let mut hash = [0u64; 4];
+            for (i, chunk) in bytes.chunks_exact(8).take(4).enumerate() {
+                hash[i] = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+            }
+            Ok((position, hash))
+        })?;
+        rows.collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_cache() -> (tempfile::TempDir, Cache) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(&dir.path().join("cache.db")).unwrap();
+        (dir, cache)
+    }
+
+    fn file(path: &str, size: u64, mtime: i64, hash: Option<&str>) -> CachedFile {
+        CachedFile {
+            path: path.to_string(),
+            size,
+            mtime,
+            content_hash: hash.map(str::to_string),
+            duration: 10.0,
+            kind: EntryKind::Video,
+            flags: 0,
+            audio_fingerprint: None,
+            fp_algorithm: 0,
+            fp_version: 0,
+            thumbnail_count: 0,
+        }
+    }
+
+    fn sample(position: f64, gray_byte: u8, phash: u64) -> CachedSample {
+        CachedSample {
+            position,
+            gray: vec![gray_byte; 1024],
+            phash,
+        }
+    }
+
+    #[test]
+    fn stores_and_loads_audio_fingerprint() {
+        let (_dir, cache) = temp_cache();
+        let mut entry = file("a.mp4", 10, 1, None);
+        entry.audio_fingerprint = Some(vec![0xDEADBEEF, 0, 0x12345678]);
+        cache.upsert_file(&entry).unwrap();
+        let loaded = cache.get_file("a.mp4").unwrap().unwrap();
+        assert_eq!(loaded.audio_fingerprint, Some(vec![0xDEADBEEF, 0, 0x12345678]));
+
+        cache.set_audio_fingerprint("a.mp4", Some(&[7])).unwrap();
+        assert_eq!(
+            cache.get_file("a.mp4").unwrap().unwrap().audio_fingerprint,
+            Some(vec![7])
+        );
+
+        cache.set_audio_fingerprint("a.mp4", None).unwrap();
+        assert_eq!(cache.get_file("a.mp4").unwrap().unwrap().audio_fingerprint, None);
+    }
+
+    #[test]
+    fn cache_compatibility_tracks_algorithm_version_and_thumbnails() {
+        let entry = CachedFile {
+            fp_algorithm: 1,
+            fp_version: 2,
+            thumbnail_count: 3,
+            ..file("a.mp4", 10, 1, None)
+        };
+        assert!(entry.is_compatible(1, 2, 3));
+        assert!(!entry.is_compatible(2, 2, 3), "algorithm change");
+        assert!(!entry.is_compatible(1, 3, 3), "version change");
+        assert!(!entry.is_compatible(1, 2, 1), "thumbnail count change");
+    }
+
+    #[test]
+    fn stores_and_loads_file_entries() {
+        let (_dir, cache) = temp_cache();
+        let entry = file("C:/videos/a.mp4", 1234, 111, Some("abc"));
+        cache.upsert_file(&entry).unwrap();
+        assert_eq!(cache.get_file("C:/videos/a.mp4").unwrap(), Some(entry));
+        assert_eq!(cache.get_file("C:/videos/missing.mp4").unwrap(), None);
+    }
+
+    #[test]
+    fn upsert_replaces_existing_entry() {
+        let (_dir, cache) = temp_cache();
+        cache.upsert_file(&file("a.mp4", 10, 1, None)).unwrap();
+        cache.upsert_file(&file("a.mp4", 20, 2, Some("h"))).unwrap();
+        let loaded = cache.get_file("a.mp4").unwrap().unwrap();
+        assert_eq!(loaded.size, 20);
+        assert_eq!(loaded.mtime, 2);
+        assert_eq!(loaded.content_hash.as_deref(), Some("h"));
+    }
+
+    #[test]
+    fn stores_samples_per_file() {
+        let (_dir, mut cache) = temp_cache();
+        cache
+            .put_samples("a.mp4", &[sample(0.5, 7, 42), sample(0.25, 3, 9)])
+            .unwrap();
+        let samples = cache.get_samples("a.mp4").unwrap();
+        assert_eq!(samples, vec![sample(0.25, 3, 9), sample(0.5, 7, 42)]);
+        assert!(cache.get_samples("b.mp4").unwrap().is_empty());
+    }
+
+    #[test]
+    fn put_samples_replaces_previous_set() {
+        let (_dir, mut cache) = temp_cache();
+        cache.put_samples("a.mp4", &[sample(0.5, 7, 42)]).unwrap();
+        cache.put_samples("a.mp4", &[sample(0.5, 8, 43)]).unwrap();
+        assert_eq!(cache.get_samples("a.mp4").unwrap(), vec![sample(0.5, 8, 43)]);
+    }
+
+    #[test]
+    fn deleting_a_file_deletes_its_samples() {
+        let (_dir, mut cache) = temp_cache();
+        cache.upsert_file(&file("a.mp4", 1, 1, None)).unwrap();
+        cache.put_samples("a.mp4", &[sample(0.5, 7, 42)]).unwrap();
+        cache.delete_file("a.mp4").unwrap();
+        assert_eq!(cache.get_file("a.mp4").unwrap(), None);
+        assert!(cache.get_samples("a.mp4").unwrap().is_empty());
+    }
+
+    #[test]
+    fn finds_entries_by_size_and_hash() {
+        let (_dir, cache) = temp_cache();
+        cache.upsert_file(&file("a.mp4", 10, 1, Some("h1"))).unwrap();
+        cache.upsert_file(&file("b.mp4", 10, 1, Some("h1"))).unwrap();
+        cache.upsert_file(&file("c.mp4", 10, 1, Some("h2"))).unwrap();
+        let found = cache.find_by_hash(10, "h1").unwrap();
+        assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn relink_moves_entry_and_samples() {
+        let (_dir, mut cache) = temp_cache();
+        cache.upsert_file(&file("old.mp4", 10, 1, Some("h"))).unwrap();
+        cache.put_samples("old.mp4", &[sample(0.5, 7, 42)]).unwrap();
+        cache.relink("old.mp4", "new.mp4").unwrap();
+        assert_eq!(cache.get_file("old.mp4").unwrap(), None);
+        assert_eq!(cache.get_file("new.mp4").unwrap().unwrap().size, 10);
+        assert_eq!(cache.get_samples("new.mp4").unwrap(), vec![sample(0.5, 7, 42)]);
+    }
+
+    #[test]
+    fn touch_mtime_refreshes_timestamp() {
+        let (_dir, cache) = temp_cache();
+        cache.upsert_file(&file("a.mp4", 10, 1, Some("h"))).unwrap();
+        cache.touch_mtime("a.mp4", 99).unwrap();
+        assert_eq!(cache.get_file("a.mp4").unwrap().unwrap().mtime, 99);
+    }
+
+    // ---- decide ----
+
+    #[test]
+    fn decide_new_file_resamples() {
+        assert_eq!(decide(None, 10, 1, || None), CacheDecision::Resample);
+    }
+
+    #[test]
+    fn decide_same_size_and_mtime_reuses_without_hashing() {
+        let cached = file("a.mp4", 10, 5, Some("h"));
+        let decision = decide(Some(&cached), 10, 5, || panic!("must not hash"));
+        assert_eq!(decision, CacheDecision::Reuse);
+    }
+
+    #[test]
+    fn decide_changed_mtime_equal_hash_keeps_analysis() {
+        let cached = file("a.mp4", 10, 5, Some("h"));
+        let decision = decide(Some(&cached), 10, 6, || Some("h".to_string()));
+        assert_eq!(decision, CacheDecision::KeepAnalysis);
+    }
+
+    #[test]
+    fn decide_changed_mtime_different_hash_resamples() {
+        let cached = file("a.mp4", 10, 5, Some("h"));
+        let decision = decide(Some(&cached), 10, 6, || Some("other".to_string()));
+        assert_eq!(decision, CacheDecision::Resample);
+    }
+
+    #[test]
+    fn decide_changed_size_resamples_without_hashing() {
+        let cached = file("a.mp4", 10, 5, Some("h"));
+        let decision = decide(Some(&cached), 11, 5, || panic!("must not hash"));
+        assert_eq!(decision, CacheDecision::Resample);
+    }
+
+    #[test]
+    fn decide_unhashable_file_resamples() {
+        let cached = file("a.mp4", 10, 5, Some("h"));
+        let decision = decide(Some(&cached), 10, 6, || None);
+        assert_eq!(decision, CacheDecision::Resample);
+    }
+
+    #[test]
+    fn ignored_pairs_roundtrip_symmetrically() {
+        let (_dir, cache) = temp_cache();
+        assert!(!cache.is_pair_ignored("a.mp4", "b.mp4").unwrap());
+        cache.ignore_pair("b.mp4", "a.mp4").unwrap();
+        assert!(cache.is_pair_ignored("a.mp4", "b.mp4").unwrap());
+        assert!(cache.is_pair_ignored("b.mp4", "a.mp4").unwrap());
+        assert_eq!(
+            cache.ignored_pairs().unwrap(),
+            vec![("a.mp4".to_string(), "b.mp4".to_string())]
+        );
+        cache.clear_ignored_pairs().unwrap();
+        assert!(!cache.is_pair_ignored("a.mp4", "b.mp4").unwrap());
+        assert!(cache.ignored_pairs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_missing_removes_vanished_files_and_samples() {
+        let (dir, mut cache) = temp_cache();
+        let present = dir.path().join("present.mp4");
+        std::fs::write(&present, b"x").unwrap();
+        let gone = dir.path().join("gone.mp4");
+        let present_key = present.to_string_lossy().to_string();
+        let gone_key = gone.to_string_lossy().to_string();
+
+        cache.upsert_file(&file(&present_key, 1, 1, None)).unwrap();
+        cache.upsert_file(&file(&gone_key, 1, 1, None)).unwrap();
+        cache.put_samples(&gone_key, &[sample(0.5, 1, 1)]).unwrap();
+
+        let removed = cache.prune_missing().unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(cache.get_file(&present_key).unwrap().is_some());
+        assert_eq!(cache.get_file(&gone_key).unwrap(), None);
+        assert!(cache.get_samples(&gone_key).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stores_and_loads_pdq_samples() {
+        let (_dir, mut cache) = temp_cache();
+        cache
+            .put_pdq_samples("a.mp4", &[(0.5, [1, 2, 3, u64::MAX]), (0.25, [4, 5, 6, 7])])
+            .unwrap();
+        assert_eq!(
+            cache.get_pdq_samples("a.mp4").unwrap(),
+            vec![(0.25, [4, 5, 6, 7]), (0.5, [1, 2, 3, u64::MAX])]
+        );
+        cache.put_pdq_samples("a.mp4", &[(0.5, [9, 9, 9, 9])]).unwrap();
+        assert_eq!(cache.get_pdq_samples("a.mp4").unwrap(), vec![(0.5, [9, 9, 9, 9])]);
+        cache.delete_file("a.mp4").unwrap();
+        assert!(cache.get_pdq_samples("a.mp4").unwrap().is_empty());
+    }
+
+    #[test]
+    fn clear_empties_the_cache() {
+        let (_dir, mut cache) = temp_cache();
+        cache.upsert_file(&file("a.mp4", 10, 1, None)).unwrap();
+        cache.put_samples("a.mp4", &[sample(0.5, 7, 42)]).unwrap();
+
+        cache.clear().unwrap();
+        cache.vacuum().unwrap();
+
+        assert_eq!(cache.get_file("a.mp4").unwrap(), None);
+        assert!(cache.get_samples("a.mp4").unwrap().is_empty());
+    }
+}

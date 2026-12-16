@@ -1,0 +1,209 @@
+/// Matching configuration, mirroring VDF's defaults.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub thumbnail_count: usize,
+    /// Similarity threshold in percent (VDF `Percent`, default 96).
+    pub percent: f32,
+    /// Quorum of sampled positions that must pass in pHash mode (default 0.6).
+    pub phash_required_matching_sample_ratio: f32,
+    pub use_phashing: bool,
+    pub combine_grayscale_and_phash: bool,
+    /// Duration prefilter tolerance in percent (default 20).
+    pub percent_duration_difference: f64,
+    pub duration_difference_min_seconds: f64,
+    pub duration_difference_max_seconds: f64,
+    pub ignore_black_pixels: bool,
+    pub ignore_white_pixels: bool,
+    /// Sample positions are capped to the first N seconds when > 0.
+    pub max_sampling_duration_seconds: f64,
+    pub include_images: bool,
+    /// Partial-clip detection via audio fingerprinting (VDF default: off).
+    pub enable_partial_clip_detection: bool,
+    /// Minimum clip/source duration ratio.
+    pub partial_clip_min_ratio: f64,
+    /// Minimum audio fingerprint similarity (0-1).
+    pub partial_clip_similarity_threshold: f32,
+    pub partial_clip_require_visual_match: bool,
+    pub partial_clip_visual_threshold: f32,
+    /// Also compare horizontally mirrored frames (rotation/flip tolerance).
+    pub compare_horizontally_flipped: bool,
+    /// Require SSIM confirmation after a grayscale/pHash match.
+    pub use_ssim_confirmation: bool,
+    pub ssim_threshold: f32,
+    /// AI dense partial detection (requires the `onnx` feature).
+    pub enable_ai_partial_detection: bool,
+    /// Per-frame cosine hit threshold for the AI dense pass (percent).
+    pub ai_partial_hit_percent: f32,
+    /// Folders whose files are master copies: a pair with both files inside
+    /// them is never reported as a duplicate.
+    pub reference_folders: Vec<std::path::PathBuf>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            thumbnail_count: 1,
+            percent: 96.0,
+            phash_required_matching_sample_ratio: 0.6,
+            use_phashing: false,
+            combine_grayscale_and_phash: false,
+            percent_duration_difference: 20.0,
+            duration_difference_min_seconds: 0.0,
+            duration_difference_max_seconds: 0.0,
+            ignore_black_pixels: false,
+            ignore_white_pixels: false,
+            max_sampling_duration_seconds: 0.0,
+            include_images: true,
+            enable_partial_clip_detection: false,
+            partial_clip_min_ratio: 0.10,
+            partial_clip_similarity_threshold: 0.80,
+            partial_clip_require_visual_match: true,
+            partial_clip_visual_threshold: 0.85,
+            compare_horizontally_flipped: false,
+            use_ssim_confirmation: false,
+            ssim_threshold: 0.89,
+            enable_ai_partial_detection: false,
+            ai_partial_hit_percent: 89.0,
+            reference_folders: Vec::new(),
+        }
+    }
+}
+
+impl Config {
+    /// Allowed duration difference in seconds (VDF `GetDurationToleranceSeconds`).
+    pub fn duration_tolerance_seconds(&self, duration_seconds: f64) -> f64 {
+        if self.percent_duration_difference > 0.0 {
+            let mut tolerance =
+                duration_seconds * self.percent_duration_difference / 100.0;
+            if self.duration_difference_min_seconds > 0.0 {
+                tolerance = tolerance.max(self.duration_difference_min_seconds);
+            }
+            if self.duration_difference_max_seconds > 0.0 {
+                tolerance = tolerance.min(self.duration_difference_max_seconds);
+            }
+            tolerance.max(0.0)
+        } else {
+            self.duration_difference_min_seconds
+                .max(self.duration_difference_max_seconds)
+                .max(0.0)
+        }
+    }
+
+    /// How many sampled positions must pass the pHash threshold.
+    pub fn required_phash_matches(&self, sample_count: usize) -> usize {
+        let ratio = self
+            .phash_required_matching_sample_ratio
+            .clamp(0.01, 1.0);
+        ((sample_count as f32 * ratio).ceil() as usize).max(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_vdf() {
+        let config = Config::default();
+        assert_eq!(config.thumbnail_count, 1);
+        assert_eq!(config.percent, 96.0);
+        assert_eq!(config.phash_required_matching_sample_ratio, 0.6);
+        assert!(!config.use_phashing);
+        assert_eq!(config.percent_duration_difference, 20.0);
+        assert!(!config.enable_partial_clip_detection);
+        assert_eq!(config.partial_clip_min_ratio, 0.10);
+        assert_eq!(config.partial_clip_similarity_threshold, 0.80);
+        assert!(config.partial_clip_require_visual_match);
+        assert_eq!(config.partial_clip_visual_threshold, 0.85);
+        assert!(config.reference_folders.is_empty());
+    }
+
+    // ---- ported from VDF DurationToleranceTests ----
+
+    #[test]
+    fn percent_only_returns_percent_seconds() {
+        let config = Config {
+            percent_duration_difference: 1.0,
+            ..Config::default()
+        };
+        assert!((config.duration_tolerance_seconds(3600.0) - 36.0).abs() < 1e-6);
+        assert!((config.duration_tolerance_seconds(60.0) - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn percent_with_min_seconds_raises_to_floor() {
+        let config = Config {
+            percent_duration_difference: 1.0,
+            duration_difference_min_seconds: 5.0,
+            ..Config::default()
+        };
+        assert!((config.duration_tolerance_seconds(60.0) - 5.0).abs() < 1e-6);
+        assert!((config.duration_tolerance_seconds(3600.0) - 36.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn percent_with_max_seconds_caps_to_ceiling() {
+        let config = Config {
+            percent_duration_difference: 1.0,
+            duration_difference_max_seconds: 10.0,
+            ..Config::default()
+        };
+        assert!((config.duration_tolerance_seconds(3600.0) - 10.0).abs() < 1e-6);
+        assert!((config.duration_tolerance_seconds(60.0) - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn percent_with_min_and_max_clamps_between() {
+        let config = Config {
+            percent_duration_difference: 1.0,
+            duration_difference_min_seconds: 5.0,
+            duration_difference_max_seconds: 10.0,
+            ..Config::default()
+        };
+        assert!((config.duration_tolerance_seconds(60.0) - 5.0).abs() < 1e-6);
+        assert!((config.duration_tolerance_seconds(700.0) - 7.0).abs() < 1e-6);
+        assert!((config.duration_tolerance_seconds(3600.0) - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn percent_zero_all_zero_returns_zero() {
+        let config = Config {
+            percent_duration_difference: 0.0,
+            ..Config::default()
+        };
+        assert_eq!(config.duration_tolerance_seconds(3600.0), 0.0);
+    }
+
+    #[test]
+    fn percent_zero_with_max_only_uses_max_as_flat_tolerance() {
+        let config = Config {
+            percent_duration_difference: 0.0,
+            duration_difference_max_seconds: 15.0,
+            ..Config::default()
+        };
+        assert_eq!(config.duration_tolerance_seconds(3600.0), 15.0);
+        assert_eq!(config.duration_tolerance_seconds(60.0), 15.0);
+    }
+
+    #[test]
+    fn percent_zero_with_min_and_max_uses_larger_bound() {
+        let config = Config {
+            percent_duration_difference: 0.0,
+            duration_difference_min_seconds: 5.0,
+            duration_difference_max_seconds: 15.0,
+            ..Config::default()
+        };
+        assert_eq!(config.duration_tolerance_seconds(3600.0), 15.0);
+    }
+
+    #[test]
+    fn required_phash_matches_follows_quorum() {
+        let mut config = Config::default();
+        assert_eq!(config.required_phash_matches(4), 3); // ceil(4*0.6)
+        config.phash_required_matching_sample_ratio = 1.0;
+        assert_eq!(config.required_phash_matches(4), 4);
+        config.phash_required_matching_sample_ratio = 0.4;
+        assert_eq!(config.required_phash_matches(5), 2);
+        assert_eq!(config.required_phash_matches(1), 1);
+    }
+}

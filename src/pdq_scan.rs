@@ -1,0 +1,341 @@
+//! PDQ-based scanning: 512x512 gray sampling -> 256-bit PDQ hash -> quorum
+//! comparison -> daisy-chain validated groups.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use walkdir::WalkDir;
+
+use crate::cache::{decide, Cache, CacheDecision, CachedFile};
+use crate::compare::duration_matches;
+use crate::config::Config;
+use crate::fingerprint::{sample_positions, sample_timestamp};
+use crate::group::{connected_components, daisy_chain_split};
+use crate::pdq::{pdq_hash, PdqHash};
+use crate::probe::EntryKind;
+use crate::sample::FrameSource;
+use crate::scan::{content_hash, file_kind, mtime_millis, NearDuplicateGroup};
+
+const MATRIX_BUDGET_BYTES: u64 = 1 << 30;
+
+/// Cache identity of the PDQ pipeline (bump the version when hashes change).
+pub const PDQ_ALGORITHM: u32 = 2;
+pub const PDQ_VERSION: u32 = 1;
+
+#[derive(Debug, Clone)]
+pub struct PdqEntry {
+    pub path: PathBuf,
+    pub duration: f64,
+    pub hashes: Vec<PdqHash>,
+}
+
+/// Probes and PDQ-hashes every video under `root`, reusing the cache.
+pub fn scan_pdq(
+    root: &Path,
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+) -> anyhow::Result<Vec<PdqEntry>> {
+    let positions = sample_positions(config.thumbnail_count);
+    let expected: Vec<f64> = positions.iter().map(|&p| p as f64).collect();
+    let mut entries = Vec::new();
+
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.into_path();
+        if file_kind(&path, false) != Some(EntryKind::Video) {
+            continue;
+        }
+
+        let metadata = std::fs::metadata(&path)?;
+        let size = metadata.len();
+        let mtime = mtime_millis(&metadata);
+        let path_key = path.to_string_lossy().to_string();
+
+        let cached = cache.get_file(&path_key)?;
+        let cached_samples = cache.get_pdq_samples(&path_key)?;
+        let compatible = cached
+            .as_ref()
+            .map(|entry| entry.is_compatible(PDQ_ALGORITHM, PDQ_VERSION, expected.len()))
+            .unwrap_or(false)
+            && cached_samples.len() == expected.len()
+            && cached_samples
+                .iter()
+                .zip(&expected)
+                .all(|(sample, &position)| sample.0 == position);
+        let decision = decide(cached.as_ref(), size, mtime, || content_hash(&path).ok());
+
+        match decision {
+            CacheDecision::Reuse | CacheDecision::KeepAnalysis if compatible => {
+                if decision == CacheDecision::KeepAnalysis {
+                    cache.touch_mtime(&path_key, mtime)?;
+                }
+                let cached = cached.expect("compatible cache entry");
+                entries.push(PdqEntry {
+                    path,
+                    duration: cached.duration,
+                    hashes: cached_samples
+                        .iter()
+                        .map(|sample| PdqHash(sample.1))
+                        .collect(),
+                });
+            }
+            _ => {
+                let duration = source.probe(&path)?.duration_seconds;
+                let mut hashes = Vec::new();
+                let mut stored = Vec::new();
+                for &position in &positions {
+                    let timestamp =
+                        sample_timestamp(duration, position, config.max_sampling_duration_seconds);
+                    if let Some(frame) = source.gray_frame_512(&path, timestamp)? {
+                        let hash = pdq_hash(&frame).0;
+                        hashes.push(hash);
+                        stored.push((position as f64, hash.0));
+                    }
+                }
+                if hashes.is_empty() {
+                    continue;
+                }
+                cache.upsert_file(&CachedFile {
+                    path: path_key.clone(),
+                    size,
+                    mtime,
+                    content_hash: content_hash(&path).ok(),
+                    duration,
+                    kind: EntryKind::Video,
+                    flags: 0,
+                    audio_fingerprint: None,
+                    fp_algorithm: PDQ_ALGORITHM,
+                    fp_version: PDQ_VERSION,
+                    thumbnail_count: expected.len() as u32,
+                })?;
+                cache.put_pdq_samples(&path_key, &stored)?;
+                entries.push(PdqEntry {
+                    path,
+                    duration,
+                    hashes,
+                });
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(entries)
+}
+
+/// Quorum comparison over 256-bit PDQ hashes (same semantics as pHash).
+pub fn compare_pdq(a: &[PdqHash], b: &[PdqHash], config: &Config) -> Option<f32> {
+    let sample_count = a.len().min(b.len());
+    if sample_count == 0 {
+        return None;
+    }
+    let required_matches = config.required_phash_matches(sample_count);
+    let max_bits = ((1.0 - config.percent as f64 / 100.0) * 256.0).floor() as u32;
+
+    let mut matches = 0usize;
+    let mut diff_sum = 0f32;
+    for j in 0..sample_count {
+        let distance = a[j].hamming(&b[j]);
+        let similarity = 1.0 - distance as f32 / 256.0;
+        diff_sum += 1.0 - similarity;
+        if distance <= max_bits {
+            matches += 1;
+        } else if matches + (sample_count - j - 1) < required_matches {
+            return None;
+        }
+    }
+    if matches < required_matches {
+        return None;
+    }
+    Some(diff_sum / sample_count as f32)
+}
+
+/// Groups PDQ entries by similarity, validating with the daisy-chain splitter.
+pub fn compare_pdq_entries(entries: &[PdqEntry], config: &Config) -> Vec<NearDuplicateGroup> {
+    let mut pairs: HashMap<(usize, usize), f32> = HashMap::new();
+    for i in 0..entries.len() {
+        for j in i + 1..entries.len() {
+            if !duration_matches(entries[i].duration, entries[j].duration, config) {
+                continue;
+            }
+            if let Some(difference) = compare_pdq(&entries[i].hashes, &entries[j].hashes, config) {
+                pairs.insert((i, j), difference);
+            }
+        }
+    }
+
+    let components = connected_components(entries.len(), |a, b| {
+        let key = if a < b { (a, b) } else { (b, a) };
+        pairs.contains_key(&key)
+    });
+
+    let mut groups = Vec::new();
+    for component in components {
+        if component.len() < 2 {
+            continue;
+        }
+        let split = daisy_chain_split(
+            component.len(),
+            |a, b| {
+                let (ga, gb) = (component[a], component[b]);
+                let key = if ga < gb { (ga, gb) } else { (gb, ga) };
+                pairs.contains_key(&key)
+            },
+            MATRIX_BUDGET_BYTES,
+        );
+        for group in split.groups {
+            if group.len() < 2 {
+                continue;
+            }
+            let mut indices: Vec<usize> = group.iter().map(|&local| component[local]).collect();
+            indices.sort_unstable();
+            let mut difference = f32::MAX;
+            for x in 0..indices.len() {
+                for y in x + 1..indices.len() {
+                    if let Some(&d) = pairs.get(&(indices[x], indices[y])) {
+                        difference = difference.min(d);
+                    }
+                }
+            }
+            let mut paths: Vec<PathBuf> = indices.iter().map(|&i| entries[i].path.clone()).collect();
+            paths.sort();
+            groups.push(NearDuplicateGroup {
+                paths,
+                difference: if difference == f32::MAX { 0.0 } else { difference },
+            });
+        }
+    }
+    groups.sort_by(|a, b| a.paths.cmp(&b.paths));
+    groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::MediaInfo;
+    use std::cell::Cell;
+
+    struct FakePdqSource {
+        probe_calls: Cell<usize>,
+        frame_calls: Cell<usize>,
+        frame: Vec<u8>,
+    }
+
+    impl FakePdqSource {
+        fn new() -> Self {
+            Self {
+                probe_calls: Cell::new(0),
+                frame_calls: Cell::new(0),
+                frame: (0..512 * 512).map(|i| (i % 251) as u8).collect(),
+            }
+        }
+    }
+
+    impl FrameSource for FakePdqSource {
+        fn probe(&self, _path: &Path) -> anyhow::Result<MediaInfo> {
+            self.probe_calls.set(self.probe_calls.get() + 1);
+            Ok(MediaInfo {
+                duration_seconds: 10.0,
+                streams: Vec::new(),
+            })
+        }
+
+        fn gray_frame(
+            &self,
+            _path: &Path,
+            _timestamp_seconds: f64,
+        ) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn audio_pcm(&self, _path: &Path) -> anyhow::Result<Vec<i16>> {
+            anyhow::bail!("unsupported")
+        }
+
+        fn gray_frame_512(
+            &self,
+            _path: &Path,
+            _timestamp_seconds: f64,
+        ) -> anyhow::Result<Option<Vec<u8>>> {
+            self.frame_calls.set(self.frame_calls.get() + 1);
+            Ok(Some(self.frame.clone()))
+        }
+    }
+
+    #[test]
+    fn rescan_reuses_pdq_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        std::fs::write(media.join("a.mp4"), b"video-a").unwrap();
+        let mut cache = Cache::open(&dir.path().join("cache.db")).unwrap();
+        let source = FakePdqSource::new();
+
+        let first = scan_pdq(&media, &Config::default(), &mut cache, &source).unwrap();
+        assert_eq!(first.len(), 1);
+        let (probes, frames) = (source.probe_calls.get(), source.frame_calls.get());
+
+        let second = scan_pdq(&media, &Config::default(), &mut cache, &source).unwrap();
+        assert_eq!(second[0].hashes, first[0].hashes);
+        assert_eq!(source.probe_calls.get(), probes, "probe must not rerun");
+        assert_eq!(source.frame_calls.get(), frames, "sampling must not rerun");
+    }
+
+    fn hash(bit_pattern: u64) -> PdqHash {
+        PdqHash([bit_pattern; 4])
+    }
+
+    #[test]
+    fn identical_hashes_match_with_zero_difference() {
+        let a = [hash(0xAAAA), hash(0x5555)];
+        assert_eq!(compare_pdq(&a, &a, &Config::default()), Some(0.0));
+    }
+
+    #[test]
+    fn opposite_hashes_do_not_match() {
+        let a = [hash(0)];
+        let b = [hash(u64::MAX)];
+        assert_eq!(compare_pdq(&a, &b, &Config::default()), None);
+    }
+
+    #[test]
+    fn quorum_is_honored() {
+        let a = [hash(0), hash(0)];
+        let b = [hash(0), hash(u64::MAX)];
+        // 1 of 2 matches: fails at 60% (needs 2) ...
+        assert_eq!(compare_pdq(&a, &b, &Config::default()), None);
+        // ... but passes when only 1 match is required.
+        let config = Config {
+            phash_required_matching_sample_ratio: 0.4,
+            ..Config::default()
+        };
+        let difference = compare_pdq(&a, &b, &config).unwrap();
+        assert_eq!(difference, 0.5);
+    }
+
+    #[test]
+    fn entries_group_by_hash_and_duration() {
+        let entry = |path: &str, duration: f64, value: u64| PdqEntry {
+            path: PathBuf::from(path),
+            duration,
+            hashes: vec![hash(value)],
+        };
+        let entries = vec![
+            entry("a.mp4", 10.0, 7),
+            entry("b.mp4", 10.5, 7),
+            entry("c.mp4", 100.0, 7), // duration gate
+            entry("d.mp4", 10.0, 0),  // different hash
+        ];
+        let groups = compare_pdq_entries(&entries, &Config::default());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].paths,
+            vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")]
+        );
+    }
+}
