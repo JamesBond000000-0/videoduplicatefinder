@@ -34,6 +34,8 @@ pub struct StreamInfo {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MediaInfo {
     pub duration_seconds: f64,
+    /// Container bitrate in bits per second, when ffprobe reports it.
+    pub bitrate_bps: Option<u64>,
     pub streams: Vec<StreamInfo>,
 }
 
@@ -57,6 +59,7 @@ struct RawFfprobe {
 #[derive(Deserialize)]
 struct RawFormat {
     duration: Option<String>,
+    bit_rate: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +120,11 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo, serde_json::Error> {
         .and_then(|format| format.duration.as_deref())
         .map(parse_duration)
         .unwrap_or(0.0);
+    let bitrate_bps = raw
+        .format
+        .as_ref()
+        .and_then(|format| format.bit_rate.as_deref())
+        .and_then(|text| text.trim().parse::<u64>().ok());
     let streams = raw
         .streams
         .into_iter()
@@ -135,6 +143,7 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo, serde_json::Error> {
         .collect();
     Ok(MediaInfo {
         duration_seconds,
+        bitrate_bps,
         streams,
     })
 }
@@ -191,6 +200,12 @@ mod tests {
         let json = r#"{ "streams": [ { "index": 0, "codec_type": "video", "r_frame_rate": "0/0" } ] }"#;
         let info = parse_ffprobe_json(json).unwrap();
         assert_eq!(info.streams[0].r_frame_rate, None);
+    }
+
+    #[test]
+    fn parses_format_bitrate() {
+        let json = r#"{ "streams": [], "format": { "duration": "10", "bit_rate": "1500000" } }"#;
+        assert_eq!(parse_ffprobe_json(json).unwrap().bitrate_bps, Some(1_500_000));
     }
 
     #[test]

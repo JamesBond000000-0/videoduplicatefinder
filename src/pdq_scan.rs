@@ -114,6 +114,11 @@ pub fn scan_pdq(
                     fp_algorithm: PDQ_ALGORITHM,
                     fp_version: PDQ_VERSION,
                     thumbnail_count: expected.len() as u32,
+                    width: None,
+                    height: None,
+                    bitrate: None,
+                    codec: None,
+                    fps: None,
                 })?;
                 cache.put_pdq_samples(&path_key, &stored)?;
                 entries.push(PdqEntry {
@@ -241,6 +246,7 @@ mod tests {
             self.probe_calls.set(self.probe_calls.get() + 1);
             Ok(MediaInfo {
                 duration_seconds: 10.0,
+                bitrate_bps: None,
                 streams: Vec::new(),
             })
         }

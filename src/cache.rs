@@ -23,6 +23,16 @@ pub struct CachedFile {
     pub fp_version: u32,
     /// Number of sampled positions the cached frames were keyed by.
     pub thumbnail_count: u32,
+    /// Width of the first real video stream, when known.
+    pub width: Option<u32>,
+    /// Height of the first real video stream, when known.
+    pub height: Option<u32>,
+    /// Container bitrate in bits per second.
+    pub bitrate: Option<u64>,
+    /// Codec name of the first real video stream (e.g. "h264").
+    pub codec: Option<String>,
+    /// Frames per second of the first real video stream.
+    pub fps: Option<f64>,
 }
 
 impl CachedFile {
@@ -99,7 +109,12 @@ CREATE TABLE IF NOT EXISTS files(
     audio_fp BLOB,
     fp_algorithm INTEGER NOT NULL DEFAULT 0,
     fp_version INTEGER NOT NULL DEFAULT 0,
-    thumbnail_count INTEGER NOT NULL DEFAULT 0
+    thumbnail_count INTEGER NOT NULL DEFAULT 0,
+    width INTEGER,
+    height INTEGER,
+    bitrate INTEGER,
+    codec TEXT,
+    fps REAL
 );
 CREATE INDEX IF NOT EXISTS files_by_size ON files(size);
 CREATE INDEX IF NOT EXISTS files_by_hash ON files(content_hash);
@@ -123,7 +138,7 @@ CREATE TABLE IF NOT EXISTS pdq_samples(
 );
 "#;
 
-const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count";
+const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps";
 
 fn encode_words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
@@ -151,6 +166,11 @@ fn row_to_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFile> {
         fp_algorithm: row.get::<_, i64>(8)? as u32,
         fp_version: row.get::<_, i64>(9)? as u32,
         thumbnail_count: row.get::<_, i64>(10)? as u32,
+        width: row.get::<_, Option<i64>>(11)?.map(|value| value as u32),
+        height: row.get::<_, Option<i64>>(12)?.map(|value| value as u32),
+        bitrate: row.get::<_, Option<i64>>(13)?.map(|value| value as u64),
+        codec: row.get(14)?,
+        fps: row.get(15)?,
     })
 }
 
@@ -182,6 +202,11 @@ impl Cache {
             ("fp_algorithm", "INTEGER NOT NULL DEFAULT 0"),
             ("fp_version", "INTEGER NOT NULL DEFAULT 0"),
             ("thumbnail_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("width", "INTEGER"),
+            ("height", "INTEGER"),
+            ("bitrate", "INTEGER"),
+            ("codec", "TEXT"),
+            ("fps", "REAL"),
         ] {
             if !has_column(&conn, "files", column)? {
                 conn.execute(
@@ -209,8 +234,8 @@ impl Cache {
 
     pub fn upsert_file(&self, entry: &CachedFile) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT INTO files(path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO files(path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(path) DO UPDATE SET
                size = excluded.size,
                mtime = excluded.mtime,
@@ -221,7 +246,12 @@ impl Cache {
                audio_fp = excluded.audio_fp,
                fp_algorithm = excluded.fp_algorithm,
                fp_version = excluded.fp_version,
-               thumbnail_count = excluded.thumbnail_count",
+               thumbnail_count = excluded.thumbnail_count,
+               width = excluded.width,
+               height = excluded.height,
+               bitrate = excluded.bitrate,
+               codec = excluded.codec,
+               fps = excluded.fps",
             rusqlite::params![
                 entry.path,
                 entry.size as i64,
@@ -234,6 +264,11 @@ impl Cache {
                 entry.fp_algorithm,
                 entry.fp_version,
                 entry.thumbnail_count,
+                entry.width.map(|value| value as i64),
+                entry.height.map(|value| value as i64),
+                entry.bitrate.map(|value| value as i64),
+                entry.codec,
+                entry.fps,
             ],
         )?;
         Ok(())
@@ -450,6 +485,11 @@ mod tests {
             fp_algorithm: 0,
             fp_version: 0,
             thumbnail_count: 0,
+            width: None,
+            height: None,
+            bitrate: None,
+            codec: None,
+            fps: None,
         }
     }
 
@@ -492,6 +532,21 @@ mod tests {
         assert!(!entry.is_compatible(2, 2, 3), "algorithm change");
         assert!(!entry.is_compatible(1, 3, 3), "version change");
         assert!(!entry.is_compatible(1, 2, 1), "thumbnail count change");
+    }
+
+    #[test]
+    fn stores_media_attributes() {
+        let (_dir, cache) = temp_cache();
+        let entry = CachedFile {
+            width: Some(1920),
+            height: Some(1080),
+            bitrate: Some(4_000_000),
+            codec: Some("h264".into()),
+            fps: Some(29.97),
+            ..file("a.mp4", 10, 1, None)
+        };
+        cache.upsert_file(&entry).unwrap();
+        assert_eq!(cache.get_file("a.mp4").unwrap(), Some(entry));
     }
 
     #[test]

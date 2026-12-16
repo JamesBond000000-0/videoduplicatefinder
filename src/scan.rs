@@ -15,7 +15,7 @@ use crate::partial::{
     assign_partial_clip_groups, is_silent_fingerprint, sliding_window_compare,
     verify_partial_clip_visually, PartialMatch,
 };
-use crate::probe::EntryKind;
+use crate::probe::{EntryKind, MediaInfo};
 use crate::sample::FrameSource;
 
 pub const IMAGE_EXTENSIONS: &[&str] = &[
@@ -38,6 +38,16 @@ pub struct ScannedEntry {
     /// Size and modification time the entry was scanned at (TOCTTOU guard).
     pub size: u64,
     pub mtime: i64,
+    /// Width of the first real video stream, when known.
+    pub width: Option<u32>,
+    /// Height of the first real video stream, when known.
+    pub height: Option<u32>,
+    /// Container bitrate in bits per second.
+    pub bitrate: Option<u64>,
+    /// Codec name of the first real video stream (e.g. "h264").
+    pub codec: Option<String>,
+    /// Frames per second of the first real video stream.
+    pub fps: Option<f64>,
 }
 
 #[derive(Debug, Default)]
@@ -118,6 +128,49 @@ fn expected_positions(kind: EntryKind, positions: &[f32]) -> Vec<f64> {
     }
 }
 
+/// Resolution, codec, bitrate and fps of one file: filled from a probe or
+/// copied back out of the cache.
+#[derive(Debug, Clone, Default)]
+struct MediaAttributes {
+    width: Option<u32>,
+    height: Option<u32>,
+    bitrate: Option<u64>,
+    codec: Option<String>,
+    fps: Option<f64>,
+}
+
+impl MediaAttributes {
+    /// Takes the first real video stream (attached pictures excluded) plus the
+    /// container bitrate.
+    fn from_media_info(info: &MediaInfo) -> Self {
+        let stream = info
+            .streams
+            .iter()
+            .find(|stream| stream.codec_type == "video" && !stream.attached_pic);
+        Self {
+            width: stream
+                .and_then(|stream| stream.width)
+                .and_then(|width| u32::try_from(width).ok()),
+            height: stream
+                .and_then(|stream| stream.height)
+                .and_then(|height| u32::try_from(height).ok()),
+            bitrate: info.bitrate_bps,
+            codec: stream.and_then(|stream| stream.codec_name.clone()),
+            fps: stream.and_then(|stream| stream.r_frame_rate),
+        }
+    }
+
+    fn from_cached(cached: &CachedFile) -> Self {
+        Self {
+            width: cached.width,
+            height: cached.height,
+            bitrate: cached.bitrate,
+            codec: cached.codec.clone(),
+            fps: cached.fps,
+        }
+    }
+}
+
 fn scan_one(
     path: &Path,
     kind: EntryKind,
@@ -169,6 +222,7 @@ fn scan_one(
                 cache.touch_mtime(&path_key, mtime)?;
             }
             let cached = cached.expect("checked above");
+            let attributes = MediaAttributes::from_cached(&cached);
             let audio_fingerprint =
                 if config.enable_partial_clip_detection && kind == EntryKind::Video {
                     match cached.audio_fingerprint {
@@ -192,13 +246,26 @@ fn scan_one(
                 audio_fingerprint,
                 size,
                 mtime,
+                width: attributes.width,
+                height: attributes.height,
+                bitrate: attributes.bitrate,
+                codec: attributes.codec,
+                fps: attributes.fps,
             }))
         }
         _ => {
-            let duration = match kind {
-                EntryKind::Video => source.probe(path)?.duration_seconds,
-                EntryKind::Image => 0.0,
+            let media = match kind {
+                EntryKind::Video => Some(source.probe(path)?),
+                EntryKind::Image => None,
             };
+            let duration = media
+                .as_ref()
+                .map(|media| media.duration_seconds)
+                .unwrap_or(0.0);
+            let attributes = media
+                .as_ref()
+                .map(MediaAttributes::from_media_info)
+                .unwrap_or_default();
             let mut samples = Vec::new();
             for &position in &expected {
                 let timestamp = match kind {
@@ -237,6 +304,11 @@ fn scan_one(
                 fp_algorithm: crate::fingerprint::FINGERPRINT_ALGORITHM_GRAY_PHASH,
                 fp_version: crate::fingerprint::FINGERPRINT_VERSION,
                 thumbnail_count: expected.len() as u32,
+                width: attributes.width,
+                height: attributes.height,
+                bitrate: attributes.bitrate,
+                codec: attributes.codec.clone(),
+                fps: attributes.fps,
             })?;
             cache.put_samples(&path_key, &samples)?;
             let audio_fingerprint =
@@ -256,6 +328,11 @@ fn scan_one(
                 audio_fingerprint,
                 size,
                 mtime,
+                width: attributes.width,
+                height: attributes.height,
+                bitrate: attributes.bitrate,
+                codec: attributes.codec,
+                fps: attributes.fps,
             }))
         }
     }
@@ -300,6 +377,19 @@ pub fn scan(
     }
     outcome.entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(outcome)
+}
+
+/// Quality-relevant facts of one scanned entry, for the quality criteria.
+pub fn media_facts(entry: &ScannedEntry) -> crate::quality::MediaFacts {
+    crate::quality::MediaFacts {
+        width: entry.width,
+        height: entry.height,
+        bitrate: entry.bitrate,
+        codec: entry.codec.clone(),
+        fps: entry.fps,
+        duration: entry.duration,
+        modified_millis: Some(entry.mtime),
+    }
 }
 
 /// BK-tree neighborhood union over every sample position: a superset of the
@@ -580,7 +670,16 @@ mod tests {
             }
             Ok(MediaInfo {
                 duration_seconds: self.duration,
-                streams: Vec::new(),
+                bitrate_bps: Some(1_500_000),
+                streams: vec![crate::probe::StreamInfo {
+                    index: 0,
+                    codec_type: "video".to_string(),
+                    codec_name: Some("h264".to_string()),
+                    width: Some(320),
+                    height: Some(240),
+                    r_frame_rate: Some(30.0),
+                    attached_pic: false,
+                }],
             })
         }
 
@@ -642,6 +741,11 @@ mod tests {
             assert_eq!(entry.samples.len(), 1);
             assert_eq!(entry.samples[0].gray.len(), GRAY_LEN);
             assert_eq!(entry.samples[0].phash, phash(&entry.samples[0].gray));
+            assert_eq!(entry.width, Some(320));
+            assert_eq!(entry.height, Some(240));
+            assert_eq!(entry.bitrate, Some(1_500_000));
+            assert_eq!(entry.codec.as_deref(), Some("h264"));
+            assert_eq!(entry.fps, Some(30.0));
         }
     }
 
@@ -660,6 +764,11 @@ mod tests {
         assert_eq!(outcome.entries.len(), 1);
         assert_eq!(source.probe_calls.get(), probes, "probe must not rerun");
         assert_eq!(source.frame_calls.get(), frames, "sampling must not rerun");
+        assert_eq!(outcome.entries[0].width, Some(320), "cached width");
+        assert_eq!(outcome.entries[0].height, Some(240), "cached height");
+        assert_eq!(outcome.entries[0].bitrate, Some(1_500_000), "cached bitrate");
+        assert_eq!(outcome.entries[0].codec.as_deref(), Some("h264"), "cached codec");
+        assert_eq!(outcome.entries[0].fps, Some(30.0), "cached fps");
     }
 
     #[test]
@@ -812,7 +921,32 @@ mod tests {
             audio_fingerprint: None,
             size: 0,
             mtime: 0,
+            width: None,
+            height: None,
+            bitrate: None,
+            codec: None,
+            fps: None,
         }
+    }
+
+    #[test]
+    fn media_facts_carry_entry_attributes() {
+        let mut video = entry("a.mp4", 10.0, 128);
+        video.width = Some(1920);
+        video.height = Some(1080);
+        video.bitrate = Some(4_000_000);
+        video.codec = Some("h264".to_string());
+        video.fps = Some(29.97);
+        video.mtime = 42;
+
+        let facts = media_facts(&video);
+        assert_eq!(facts.width, Some(1920));
+        assert_eq!(facts.height, Some(1080));
+        assert_eq!(facts.bitrate, Some(4_000_000));
+        assert_eq!(facts.codec.as_deref(), Some("h264"));
+        assert_eq!(facts.fps, Some(29.97));
+        assert_eq!(facts.duration, 10.0);
+        assert_eq!(facts.modified_millis, Some(42));
     }
 
     #[test]

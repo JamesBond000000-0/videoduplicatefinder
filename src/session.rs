@@ -32,6 +32,16 @@ pub struct SessionEntry {
     pub mtime: i64,
     pub too_dark: bool,
     pub samples: Vec<SessionSample>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub bitrate: Option<u64>,
+    #[serde(default)]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub fps: Option<f64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -93,6 +103,11 @@ fn entry_from_runtime(entry: &ScannedEntry) -> SessionEntry {
                 phash: sample.phash,
             })
             .collect(),
+        width: entry.width,
+        height: entry.height,
+        bitrate: entry.bitrate,
+        codec: entry.codec.clone(),
+        fps: entry.fps,
     }
 }
 
@@ -195,6 +210,11 @@ mod tests {
             audio_fingerprint: None,
             size: 1_234_567,
             mtime: 1_700_000_000_000,
+            width: None,
+            height: None,
+            bitrate: None,
+            codec: None,
+            fps: None,
         }
     }
 
@@ -203,7 +223,7 @@ mod tests {
         Vec<NearDuplicateGroup>,
         Vec<PartialClipGroup>,
     ) {
-        let entries = vec![
+        let mut entries = vec![
             entry(
                 "C:/media/a.mp4",
                 EntryKind::Video,
@@ -215,6 +235,11 @@ mod tests {
                 vec![sample(0.0, 0x3333)],
             ),
         ];
+        entries[0].width = Some(1920);
+        entries[0].height = Some(1080);
+        entries[0].bitrate = Some(4_000_000);
+        entries[0].codec = Some("h264".to_string());
+        entries[0].fps = Some(29.97);
         let groups = vec![NearDuplicateGroup {
             paths: vec![
                 PathBuf::from("C:/media/a.mp4"),
@@ -249,6 +274,11 @@ mod tests {
         assert_eq!(loaded.root, "C:/media");
         assert_eq!(loaded.entries.len(), 2);
         assert_eq!(loaded.entries[0].samples.len(), 2);
+        assert_eq!(loaded.entries[0].width, Some(1920));
+        assert_eq!(loaded.entries[0].height, Some(1080));
+        assert_eq!(loaded.entries[0].bitrate, Some(4_000_000));
+        assert_eq!(loaded.entries[0].codec.as_deref(), Some("h264"));
+        assert_eq!(loaded.entries[0].fps, Some(29.97));
     }
 
     #[test]
@@ -273,6 +303,13 @@ mod tests {
         // Unknown kind strings fall back to video.
         assert_eq!(kind_from_name("audio"), EntryKind::Video);
         assert_eq!(kind_from_name(""), EntryKind::Video);
+    }
+
+    #[test]
+    fn old_sessions_without_media_attributes_still_load() {
+        let json = r#"{"root":"C:/v","entries":[{"path":"C:/v/a.mp4","kind":"video","duration":1.0,"size":1,"mtime":1,"too_dark":false,"samples":[]}],"groups":[],"partial_clips":[]}"#;
+        let session: SessionData = serde_json::from_str(json).unwrap();
+        assert_eq!(session.entries[0].width, None);
     }
 
     #[test]
