@@ -22,6 +22,7 @@ pub mod scan;
 pub mod search;
 pub mod selection;
 pub mod session;
+pub mod settings;
 pub mod text;
 
 pub use exact::{find_duplicates, is_video_file, DuplicateGroup};

@@ -1,5 +1,6 @@
 /// Matching configuration, mirroring VDF's defaults.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub thumbnail_count: usize,
     /// Similarity threshold in percent (VDF `Percent`, default 96).
@@ -205,5 +206,17 @@ mod tests {
         config.phash_required_matching_sample_ratio = 0.4;
         assert_eq!(config.required_phash_matches(5), 2);
         assert_eq!(config.required_phash_matches(1), 1);
+    }
+
+    #[test]
+    fn config_roundtrips_through_json() {
+        let config = Config {
+            percent: 88.0,
+            reference_folders: vec!["D:\\masters".into()],
+            ..Config::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back.percent, 88.0);
+        assert_eq!(back.reference_folders, vec![std::path::PathBuf::from("D:\\masters")]);
     }
 }
