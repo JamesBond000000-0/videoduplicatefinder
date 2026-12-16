@@ -195,6 +195,20 @@ fn cmp_f64(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b).unwrap_or(Ordering::Equal)
 }
 
+/// Rows to show: all of them, or with `dupes_only` every group's keeper row
+/// removed. A group without a keeper keeps all of its rows.
+pub fn visible_rows(rows: &[Row], dupes_only: bool, keepers: &[Option<PathBuf>]) -> Vec<Row> {
+    if !dupes_only {
+        return rows.to_vec();
+    }
+    rows.iter()
+        .filter(|row| {
+            keepers.get(row.group_index).and_then(Option::as_deref) != Some(row.path.as_path())
+        })
+        .cloned()
+        .collect()
+}
+
 /// Text of one column for one scanned entry; unknown values are "-".
 pub fn cell_text(column: Column, entry: &ScannedEntry) -> String {
     match column {
@@ -226,6 +240,57 @@ pub fn cell_text(column: Column, entry: &ScannedEntry) -> String {
             }
         }
     }
+}
+
+/// Signed difference between a row's entry and its group's keeper, for the
+/// numeric columns only; `None` for text columns or values that are unknown
+/// on either side.
+pub fn delta_text(column: Column, entry: &ScannedEntry, keeper: &ScannedEntry) -> Option<String> {
+    match column {
+        Column::Size => Some(signed_delta(
+            i128::from(entry.size) - i128::from(keeper.size),
+            human_size,
+        )),
+        Column::Duration => Some(format!("{:+.1}s", entry.duration - keeper.duration)),
+        // Resolution compares the pixel area, so a wider but shorter frame
+        // still shows a negative delta.
+        Column::Resolution => {
+            let area = |entry: &ScannedEntry| {
+                entry
+                    .width
+                    .zip(entry.height)
+                    .map(|(width, height)| u64::from(width) * u64::from(height))
+            };
+            match (area(entry), area(keeper)) {
+                (Some(entry_area), Some(keeper_area)) => Some(signed_delta(
+                    i128::from(entry_area) - i128::from(keeper_area),
+                    |value| format!("{value} px²"),
+                )),
+                _ => None,
+            }
+        }
+        Column::Bitrate => match (entry.bitrate, keeper.bitrate) {
+            (Some(entry_bitrate), Some(keeper_bitrate)) => Some(signed_delta(
+                i128::from(entry_bitrate) - i128::from(keeper_bitrate),
+                format_bitrate,
+            )),
+            _ => None,
+        },
+        Column::Fps => match (entry.fps, keeper.fps) {
+            (Some(entry_fps), Some(keeper_fps)) => Some(format!("{:+.2}", entry_fps - keeper_fps)),
+            _ => None,
+        },
+        // Similarity is a property of the group, not of one entry, so there is
+        // nothing to subtract here; the table renders it from the row.
+        Column::Similarity => None,
+        Column::Path | Column::Codec | Column::Modified => None,
+    }
+}
+
+/// `+rendered` for a positive difference, `-rendered` for a negative one.
+fn signed_delta(delta: i128, render: impl Fn(u64) -> String) -> String {
+    let sign = if delta < 0 { '-' } else { '+' };
+    format!("{sign}{}", render(delta.unsigned_abs() as u64))
 }
 
 /// Cell text of a row: entry columns come from [`cell_text`], the similarity
@@ -299,17 +364,23 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
 
     filter_bar(app, ui);
 
+    let effective = app.effective_keepers();
     let mut rows = build_rows(app);
+    sort_rows(&mut rows, app.sort_column, app.sort_descending);
+    rows = visible_rows(&rows, app.settings.dupes_only, &effective);
     if rows.is_empty() {
-        ui.label("No files match the filter.");
+        if app.settings.dupes_only {
+            ui.label("No duplicates to show.");
+        } else {
+            ui.label("No files match the filter.");
+        }
         return;
     }
-    sort_rows(&mut rows, app.sort_column, app.sort_descending);
 
-    let effective = app.effective_keepers();
     let best_members = app.best_members();
     let columns = app.settings.columns.clone();
     let compact = app.settings.compact_rows;
+    let show_delta = app.settings.show_delta;
     let scanning = app.scanning;
     let selected = &app.selected;
     let groups = &app.groups;
@@ -387,6 +458,7 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
                     .get(data.group_index)
                     .and_then(|keeper| keeper.as_deref());
                 let is_keeper = keeper == Some(data.path.as_path());
+                let keeper_entry = keeper.and_then(|path| entries_by_path.get(path).copied());
                 let is_best = best_members.get(data.group_index).copied().flatten()
                     == Some(data.entry_index);
 
@@ -440,7 +512,16 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
                         let entry = entries_by_path.get(data.path.as_path()).copied();
                         match column {
                             Column::Path => path_cell(ui, &data.path),
-                            _ => text_cell(ui, row_cell_text(data, column, entry)),
+                            _ => {
+                                // The keeper is the baseline: it has no delta.
+                                let delta = match (show_delta, is_keeper, entry, keeper_entry) {
+                                    (true, false, Some(entry), Some(keeper_entry)) => {
+                                        delta_text(column, entry, keeper_entry)
+                                    }
+                                    _ => None,
+                                };
+                                delta_cell(ui, row_cell_text(data, column, entry), delta);
+                            }
                         }
                     });
                 }
@@ -483,11 +564,13 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Gear menu that toggles the visible columns (and compact rows), saving the
-/// settings when anything changes.
+/// Toolbar above the table: the column menu, plus the delta and dupes-only
+/// toggles. Everything is saved with the settings when it changes.
 fn column_toolbar(app: &mut GuiApp, ui: &mut egui::Ui) {
     let mut columns = app.settings.columns.clone();
     let mut compact = app.settings.compact_rows;
+    let mut show_delta = app.settings.show_delta;
+    let mut dupes_only = app.settings.dupes_only;
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.menu_button("⚙ Columns", |ui| {
@@ -500,10 +583,20 @@ fn column_toolbar(app: &mut GuiApp, ui: &mut egui::Ui) {
             ui.separator();
             changed |= ui.checkbox(&mut compact, "Compact rows").changed();
         });
+        changed |= ui
+            .checkbox(&mut show_delta, "Show delta")
+            .on_hover_text("Show the difference to the keeper next to each value")
+            .changed();
+        changed |= ui
+            .checkbox(&mut dupes_only, "Dupes only")
+            .on_hover_text("Hide each group's keeper row")
+            .changed();
     });
     if changed {
         app.settings.columns = columns;
         app.settings.compact_rows = compact;
+        app.settings.show_delta = show_delta;
+        app.settings.dupes_only = dupes_only;
         app.persist_settings();
     }
 }
@@ -620,6 +713,16 @@ fn text_cell(ui: &mut egui::Ui, text: String) {
             .truncate()
             .show_tooltip_when_elided(true),
     );
+}
+
+/// A text cell followed by an optional signed difference to the keeper, drawn
+/// in the weaker text color.
+fn delta_cell(ui: &mut egui::Ui, text: String, delta: Option<String>) {
+    text_cell(ui, text);
+    if let Some(delta) = delta {
+        let color = ui.visuals().weak_text_color();
+        ui.add(egui::Label::new(egui::RichText::new(delta).small().color(color)).truncate());
+    }
 }
 
 /// The path column shows the file name; the full path is the tooltip (a
@@ -921,6 +1024,36 @@ mod tests {
         assert!(visible_entry(&filter, &entry_with_size("clip a.mp4", 1)));
         assert!(!visible_entry(&filter, &entry_with_size("other.mp4", 1)));
         assert!(!visible_entry(&filter, &entry_with_size("draft clip.mp4", 1)));
+    }
+
+    #[test]
+    fn delta_is_signed_and_only_for_numeric_columns() {
+        let small = entry_with_size("small.mp4", 1000);
+        let big = entry_with_size("big.mp4", 1500);
+        assert_eq!(
+            delta_text(Column::Size, &big, &small).as_deref(),
+            Some("+500 B")
+        );
+        assert_eq!(
+            delta_text(Column::Size, &small, &big).as_deref(),
+            Some("-500 B")
+        );
+        assert_eq!(delta_text(Column::Path, &big, &small), None);
+    }
+
+    #[test]
+    fn dupes_only_hides_the_keeper_row() {
+        let rows = vec![Row::test(0, "keep", 1), Row::test(0, "dupe", 2)];
+        let keepers = vec![Some(PathBuf::from("keep"))];
+        let visible = visible_rows(&rows, true, &keepers);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].path, PathBuf::from("dupe"));
+    }
+
+    #[test]
+    fn dupes_only_keeps_everything_when_group_has_no_keeper() {
+        let rows = vec![Row::test(0, "a", 1)];
+        assert_eq!(visible_rows(&rows, true, &vec![None]).len(), 1);
     }
 
     #[test]
