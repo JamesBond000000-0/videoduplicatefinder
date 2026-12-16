@@ -10,6 +10,7 @@ use eframe::egui;
 
 use crate::compare_view::{ThumbFrame, ThumbMessage, ThumbRequest};
 use crate::results_view::SortColumn;
+use crate::state::SelectionUndoStack;
 use videoduplicate::cache::Cache;
 use videoduplicate::config::Config;
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
@@ -154,6 +155,8 @@ pub struct GuiApp {
     pub(crate) groups: Vec<NearDuplicateGroup>,
     partial_groups: Vec<PartialClipGroup>,
     pub(crate) selected: HashSet<PathBuf>,
+    /// Selection as it was before each bulk change; Ctrl+Z pops it.
+    selection_undo: SelectionUndoStack,
     /// Explicit keeper per group index; groups without an entry use the
     /// best-quality member (or the first path when nothing is known).
     pub(crate) keepers: HashMap<usize, PathBuf>,
@@ -235,6 +238,7 @@ impl GuiApp {
             groups: Vec::new(),
             partial_groups: Vec::new(),
             selected: HashSet::new(),
+            selection_undo: SelectionUndoStack::new(50),
             keepers: HashMap::new(),
             sort_column: SortColumn::Group,
             sort_descending: false,
@@ -375,6 +379,9 @@ impl GuiApp {
                 self.forget_thumbnails();
                 self.selected
                     .retain(|path| self.entries.iter().any(|entry| &entry.path == path));
+                // The selection was reset wholesale: old snapshots would
+                // restore paths from a previous scan.
+                self.selection_undo.clear();
                 // A rescan may reorder or drop groups: keeper overrides only
                 // survive while their path is still a member of their group.
                 self.keepers.retain(|index, path| {
@@ -659,6 +666,7 @@ impl GuiApp {
                     .collect();
                 self.entries.clear();
                 self.selected.clear();
+                self.selection_undo.clear();
                 self.status = format!(
                     "Loaded {} from {}",
                     count_noun(self.groups.len(), "group", "groups"),
@@ -698,6 +706,9 @@ impl GuiApp {
         let Some(group) = self.groups.get(index) else {
             return;
         };
+        // Ignoring reshuffles the results, so the selection may change with
+        // the next scan: keep its current state undoable first.
+        self.selection_undo.push(&self.selected);
         let paths: Vec<String> = group
             .paths
             .iter()
@@ -831,6 +842,26 @@ impl GuiApp {
             .collect()
     }
 
+    /// Records the current selection so a later Ctrl+Z can restore it. Called
+    /// right before the results table applies manual checkbox toggles.
+    pub(crate) fn snapshot_selection(&mut self) {
+        self.selection_undo.push(&self.selected);
+    }
+
+    /// Restores the selection from before the last bulk change. Text fields
+    /// keep Ctrl+Z for their own editing history.
+    fn undo_selection_shortcut(&mut self, ctx: &egui::Context) {
+        // Only text edits consume Ctrl+Z: a focused checkbox or button must
+        // not block the selection undo.
+        if ctx.text_edit_focused() {
+            return;
+        }
+        let pressed = ctx.input(|i| i.key_pressed(egui::Key::Z) && i.modifiers.command);
+        if pressed {
+            self.selection_undo.undo(&mut self.selected);
+        }
+    }
+
     fn partial_section(&self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new(format!("Partial clips ({})", self.partial_groups.len()))
             .show(ui, |ui| {
@@ -858,6 +889,7 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_scan();
         self.poll_thumbs();
+        self.undo_selection_shortcut(ui.ctx());
         if self.scanning || !self.thumb_pending.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
@@ -926,7 +958,11 @@ impl eframe::App for GuiApp {
                 .clicked()
             {
                 let keepers = self.effective_keepers();
-                self.selected = select_all_but(&self.groups, &keepers);
+                let selection = select_all_but(&self.groups, &keepers);
+                if selection != self.selected {
+                    self.selection_undo.push(&self.selected);
+                    self.selected = selection;
+                }
             }
             if !self.last_moves.is_empty()
                 && ui.add_enabled(!self.scanning, egui::Button::new("Undo")).clicked()

@@ -536,6 +536,9 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
             app.sort_descending = false;
         }
     }
+    if !selection_toggles.is_empty() {
+        app.snapshot_selection();
+    }
     for (path, checked) in selection_toggles {
         if checked {
             app.selected.insert(path);
