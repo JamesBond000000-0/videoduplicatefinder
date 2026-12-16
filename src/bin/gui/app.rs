@@ -110,12 +110,15 @@ pub struct GuiApp {
     scanning: bool,
     scan_rx: Option<Receiver<Result<ScanPayload, String>>>,
     confirm_move: bool,
-    last_moves: Vec<MoveRecord>,
+    pub(crate) last_moves: Vec<MoveRecord>,
     pending_hardlink: Option<(PathBuf, PathBuf)>,
     session_path: String,
-    dark_mode: bool,
-    dark_mode_preference: Option<bool>,
-    settings: GuiSettings,
+    pub(crate) dark_mode: bool,
+    pub(crate) dark_mode_preference: Option<bool>,
+    pub(crate) settings: GuiSettings,
+    pub(crate) settings_open: bool,
+    pub(crate) settings_search: String,
+    pub(crate) ctx: egui::Context,
 }
 
 impl GuiApp {
@@ -167,6 +170,9 @@ impl GuiApp {
             dark_mode: dark_mode_preference.unwrap_or_else(|| ctx.theme() == egui::Theme::Dark),
             dark_mode_preference,
             settings,
+            settings_open: false,
+            settings_search: String::new(),
+            ctx: ctx.clone(),
         };
         app.start_scan();
         app.persist_settings();
@@ -175,20 +181,28 @@ impl GuiApp {
 
     /// Copies the live UI state back into the settings file, keeping the
     /// fields this screen does not edit (they were loaded as-is).
-    fn persist_settings(&mut self) {
+    pub(crate) fn persist_settings(&mut self) {
         self.settings.config = self.config.clone();
         self.settings.profile = Some(self.profile.key().to_string());
         self.settings.dark_mode = self.dark_mode_preference;
         self.settings.root_input = self.root_input.clone();
         self.settings.reference_input = self.reference_input.clone();
         self.settings.session_path = self.session_path.clone();
+        // A save problem becomes a warning: the scan status line stays intact.
         if let Err(err) = self.settings.save(&self.settings_path) {
-            self.status = format!("Cannot save settings: {err}");
+            self.settings_warning = Some(format!("Cannot save settings: {err}"));
+        }
+    }
+
+    /// Draws the settings window when it is open.
+    fn show_settings_window(&mut self) {
+        if self.settings_open {
+            crate::settings_ui::settings_window(self);
         }
     }
 
     /// Runs the scan pipeline on a worker thread so the UI stays responsive.
-    fn start_scan(&mut self) {
+    pub(crate) fn start_scan(&mut self) {
         if self.scanning {
             return;
         }
@@ -345,7 +359,7 @@ impl GuiApp {
         }
     }
 
-    fn undo_last_move(&mut self) {
+    pub(crate) fn undo_last_move(&mut self) {
         let records = std::mem::take(&mut self.last_moves);
         let mut errors: Vec<String> = Vec::new();
         for record in records.iter().rev() {
@@ -704,8 +718,12 @@ impl eframe::App for GuiApp {
                 });
                 self.persist_settings();
             }
+            if ui.button("Settings").clicked() {
+                self.settings_open = !self.settings_open;
+            }
         });
         self.reference_section(ui);
+        let mut dismiss_warning = false;
         ui.horizontal(|ui| {
             let can_move = !self.selected.is_empty() && !self.scanning;
             if ui
@@ -739,8 +757,14 @@ impl eframe::App for GuiApp {
             if let Some(warning) = &self.settings_warning {
                 ui.separator();
                 ui.colored_label(egui::Color32::from_rgb(230, 170, 60), warning);
+                if ui.small_button("Dismiss").clicked() {
+                    dismiss_warning = true;
+                }
             }
         });
+        if dismiss_warning {
+            self.settings_warning = None;
+        }
         ui.horizontal(|ui| {
             ui.label("Session:");
             ui.add(egui::TextEdit::singleline(&mut self.session_path).desired_width(240.0));
@@ -808,6 +832,8 @@ impl eframe::App for GuiApp {
                 self.pending_hardlink = None;
             }
         }
+
+        self.show_settings_window();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             self.duplicates_section(ui);

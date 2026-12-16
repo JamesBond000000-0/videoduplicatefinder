@@ -1,0 +1,316 @@
+//! Searchable settings window, opened from the toolbar's "Settings" button.
+
+use eframe::egui;
+
+use crate::app::GuiApp;
+
+/// Whether a settings row labelled `label` should be shown for `query`.
+/// Matching is case-insensitive and ignores surrounding spaces.
+pub fn matches_search(label: &str, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty() || label.to_lowercase().contains(&query)
+}
+
+/// One settings row: the widget draws the row and returns whether it changed
+/// a persisted setting.
+type RowFn = fn(&mut egui::Ui, &mut GuiApp, &egui::Context) -> bool;
+
+struct Section {
+    title: &'static str,
+    rows: &'static [(&'static str, RowFn)],
+}
+
+/// Every row the window can show. A section is skipped entirely when the
+/// search hides all of its rows.
+const SECTIONS: &[Section] = &[
+    Section {
+        title: "General",
+        rows: &[
+            ("Dark mode", dark_mode_row),
+            ("Compact rows", compact_rows_row),
+            ("Show delta", show_delta_row),
+        ],
+    },
+    Section {
+        title: "Scan",
+        rows: &[
+            ("Thumbnail position", thumbnail_position_row),
+            ("Thumbnail cache limit", thumbnail_cache_row),
+        ],
+    },
+    Section {
+        title: "Results",
+        rows: &[
+            ("Dupes only", dupes_only_row),
+            ("Filter: path contains", path_contains_row),
+            ("Filter: path excludes", path_excludes_row),
+            ("Filter: minimum size", min_size_row),
+            ("Filter: maximum size", max_size_row),
+        ],
+    },
+    Section {
+        title: "Actions",
+        rows: &[
+            ("Rescan", rescan_row),
+            ("Undo last move", undo_move_row),
+            ("Clear results filter", clear_filter_row),
+            ("Close settings", close_row),
+        ],
+    },
+];
+
+/// Draws the settings window. `GuiApp::settings_open` decides whether it is
+/// visible; closing it (X or the Close row) clears that flag.
+pub fn settings_window(app: &mut GuiApp) {
+    // The window is drawn from the root UI; the context handle is a cheap clone.
+    let ctx = app.ctx.clone();
+    let mut open = app.settings_open;
+    let mut changed = false;
+    egui::Window::new("Settings")
+        .open(&mut open)
+        .resizable(true)
+        .default_width(460.0)
+        .show(&ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Search:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.settings_search)
+                        .hint_text("Filter settings")
+                        .desired_width(260.0),
+                );
+                if ui.button("Clear").clicked() {
+                    app.settings_search.clear();
+                }
+            });
+            ui.separator();
+            let query = app.settings_search.clone();
+            egui::ScrollArea::vertical()
+                .max_height(440.0)
+                .show(ui, |ui| {
+                    for section in SECTIONS {
+                        changed |= section_ui(ui, section, &query, app, &ctx);
+                    }
+                });
+        });
+    if !open {
+        app.settings_open = false;
+    }
+    // Persist once per frame at most, even while a slider is dragged.
+    if changed {
+        app.persist_settings();
+    }
+}
+
+fn section_ui(
+    ui: &mut egui::Ui,
+    section: &Section,
+    query: &str,
+    app: &mut GuiApp,
+    ctx: &egui::Context,
+) -> bool {
+    if !section
+        .rows
+        .iter()
+        .any(|(label, _)| matches_search(label, query))
+    {
+        return false;
+    }
+    ui.add_space(4.0);
+    ui.heading(section.title);
+    let mut changed = false;
+    for &(label, draw) in section.rows {
+        if matches_search(label, query) {
+            ui.horizontal(|ui| changed |= draw(ui, app, ctx));
+        }
+    }
+    changed
+}
+
+fn dark_mode_row(ui: &mut egui::Ui, app: &mut GuiApp, ctx: &egui::Context) -> bool {
+    let mut changed = false;
+    if ui.checkbox(&mut app.dark_mode, "Dark mode").changed() {
+        app.dark_mode_preference = Some(app.dark_mode);
+        ctx.set_theme(egui::Theme::from_dark_mode(app.dark_mode));
+        changed = true;
+    }
+    if app.dark_mode_preference.is_none() {
+        ui.weak("(following the system theme)");
+    }
+    changed
+}
+
+fn compact_rows_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.checkbox(&mut app.settings.compact_rows, "Compact rows")
+        .changed()
+}
+
+fn show_delta_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.checkbox(&mut app.settings.show_delta, "Show delta")
+        .changed()
+}
+
+fn dupes_only_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.checkbox(&mut app.settings.dupes_only, "Dupes only")
+        .changed()
+}
+
+fn thumbnail_position_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    ui.label("Thumbnail position");
+    ui.add(
+        egui::Slider::new(&mut app.settings.thumbnail_position_percent, 0.0..=100.0)
+            .suffix("%")
+            .max_decimals(0),
+    )
+    .changed()
+}
+
+fn thumbnail_cache_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Thumbnail cache limit");
+    ui.add(
+        egui::DragValue::new(&mut app.settings.thumbnail_cache_limit)
+            .range(1..=100_000)
+            .speed(1.0),
+    )
+    .changed()
+}
+
+fn path_contains_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Path contains");
+    string_list(ui, &mut app.settings.filter.path_contains)
+}
+
+fn path_excludes_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Path excludes");
+    string_list(ui, &mut app.settings.filter.path_not_contains)
+}
+
+/// Edits a list of substrings: one text field per entry, plus add/remove.
+/// Returns whether the list changed.
+fn string_list(ui: &mut egui::Ui, list: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    let mut remove = None;
+    ui.vertical(|ui| {
+        for (index, entry) in list.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let response = ui.add(egui::TextEdit::singleline(entry).desired_width(180.0));
+                changed |= response.changed();
+                // An empty exclude entry would hide every file: drop it once
+                // the user leaves the field.
+                if response.lost_focus() && entry.trim().is_empty() {
+                    remove = Some(index);
+                }
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(index);
+                }
+            });
+        }
+        if ui.small_button("Add entry").clicked() {
+            list.push(String::new());
+        }
+    });
+    if let Some(index) = remove {
+        list.remove(index);
+        changed = true;
+    }
+    changed
+}
+
+fn min_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    option_size(ui, "Minimum size", &mut app.settings.filter.min_size)
+}
+
+fn max_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    option_size(ui, "Maximum size", &mut app.settings.filter.max_size)
+}
+
+/// An optional byte count: a checkbox enables the limit, a drag value edits it.
+fn option_size(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>) -> bool {
+    let mut changed = false;
+    let mut enabled = value.is_some();
+    if ui.checkbox(&mut enabled, label).changed() {
+        *value = enabled.then_some(0);
+        changed = true;
+    }
+    if let Some(bytes) = value {
+        changed |= ui
+            .add(egui::DragValue::new(bytes).speed(1.0).suffix(" B"))
+            .changed();
+    }
+    changed
+}
+
+fn rescan_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    if ui.button("Rescan").clicked() {
+        app.start_scan();
+    }
+    false
+}
+
+fn undo_move_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let can_undo = !app.last_moves.is_empty();
+    if ui
+        .add_enabled(can_undo, egui::Button::new("Undo last move"))
+        .clicked()
+    {
+        app.undo_last_move();
+    }
+    false
+}
+
+fn clear_filter_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    if ui.button("Clear results filter").clicked() {
+        app.settings.filter = Default::default();
+        return true;
+    }
+    false
+}
+
+fn close_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    if ui.button("Close").clicked() {
+        app.settings_open = false;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_is_case_insensitive_and_matches_substrings() {
+        assert!(matches_search("Thumbnail position", "thumb"));
+        assert!(matches_search("Thumbnail position", "THUMB"));
+        assert!(!matches_search("Thumbnail position", "codec"));
+    }
+
+    #[test]
+    fn empty_query_matches_everything() {
+        assert!(matches_search("anything", ""));
+    }
+
+    #[test]
+    fn surrounding_spaces_in_the_query_are_ignored() {
+        assert!(matches_search("Thumbnail position", " thumb "));
+    }
+
+    #[test]
+    fn sections_use_the_required_headings() {
+        let titles: Vec<&str> = SECTIONS.iter().map(|section| section.title).collect();
+        assert_eq!(titles, ["General", "Scan", "Results", "Actions"]);
+    }
+
+    #[test]
+    fn search_narrows_the_row_table() {
+        let visible: Vec<&str> = SECTIONS
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .filter(|(label, _)| matches_search(label, "thumb"))
+            .map(|(label, _)| *label)
+            .collect();
+        assert_eq!(visible, ["Thumbnail position", "Thumbnail cache limit"]);
+    }
+}
