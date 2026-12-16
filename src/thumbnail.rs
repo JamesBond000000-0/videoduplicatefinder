@@ -9,10 +9,11 @@ pub const THUMB_HEIGHT: usize = 180;
 
 /// Timestamp of the thumbnail inside a clip of `duration` seconds at `position_percent`.
 pub fn thumbnail_time(duration: f64, position_percent: f32) -> f64 {
-    if duration <= 0.0 {
+    if !duration.is_finite() || duration <= 0.0 {
         return 0.0;
     }
-    (duration * f64::from(position_percent) / 100.0).clamp(0.0, duration - 0.05)
+    let target = duration * f64::from(position_percent) / 100.0;
+    target.clamp(0.0, (duration - 0.05).max(0.0))
 }
 
 /// RGBA preview where each pixel's largest RGB change is amplified into red.
@@ -61,6 +62,8 @@ mod tests {
         assert_eq!(thumbnail_time(0.0, 50.0), 0.0);
         assert_eq!(thumbnail_time(100.0, -5.0), 0.0);
         assert_eq!(thumbnail_time(600.0, 10.0), 60.0);
+        assert_eq!(thumbnail_time(0.01, 50.0), 0.0);
+        assert_eq!(thumbnail_time(f64::NAN, 50.0), 0.0);
     }
 
     #[test]
