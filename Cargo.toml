@@ -22,5 +22,5 @@ gui = ["dep:eframe"]
 
 [[bin]]
 name = "videoduplicate-gui"
-path = "src/bin/gui.rs"
+path = "src/bin/gui/main.rs"
 required-features = ["gui"]
