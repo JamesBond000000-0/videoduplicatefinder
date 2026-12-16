@@ -9,6 +9,7 @@ mod metadata_view;
 mod results_view;
 mod settings_ui;
 mod state;
+mod widgets;
 
 use std::path::PathBuf;
 

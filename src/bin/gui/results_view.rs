@@ -18,6 +18,7 @@ use videoduplicate::scan::{NearDuplicateGroup, ScannedEntry};
 use videoduplicate::settings::{ColumnVisibility, ResultsFilter};
 
 use crate::app::{format_bitrate, format_timestamp, human_size, GuiApp};
+use crate::widgets;
 
 /// Green of the BEST badge, readable on both themes.
 const BEST_COLOR: egui::Color32 = egui::Color32::from_rgb(46, 160, 67);
@@ -544,7 +545,7 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
                     row.col(|ui| {
                         let entry = entries_by_path.get(data.path.as_path()).copied();
                         match column {
-                            Column::Path => path_cell(ui, &data.path),
+                            Column::Path => widgets::path_label(ui, &data.path),
                             _ => {
                                 // The keeper is the baseline: it has no delta.
                                 let delta = match (show_delta, is_keeper, entry, keeper_entry) {
@@ -799,21 +800,6 @@ fn delta_cell(ui: &mut egui::Ui, text: String, delta: Option<String>) {
         let color = ui.visuals().weak_text_color();
         ui.add(egui::Label::new(egui::RichText::new(delta).small().color(color)).truncate());
     }
-}
-
-/// The path column shows the file name; the full path is the tooltip (a
-/// truncated path would hide the most identifying part).
-fn path_cell(ui: &mut egui::Ui, path: &Path) {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
-    ui.add(
-        egui::Label::new(egui::RichText::new(name).small().monospace())
-            .truncate()
-            .show_tooltip_when_elided(false),
-    )
-    .on_hover_text(path.display().to_string());
 }
 
 /// Group actions chosen in a row menu, applied after the table is drawn.
