@@ -9,7 +9,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::compare_view::{ThumbFrame, ThumbMessage, ThumbRequest};
-use crate::results_view::SortColumn;
+use crate::results_view::{next_group_index, SortColumn};
 use crate::state::SelectionUndoStack;
 use videoduplicate::cache::Cache;
 use videoduplicate::config::Config;
@@ -163,6 +163,8 @@ pub struct GuiApp {
     /// Results-table sort key and direction.
     pub(crate) sort_column: SortColumn,
     pub(crate) sort_descending: bool,
+    /// Group the results keyboard shortcuts act on; clamped to the group list.
+    pub(crate) focused_group: Option<usize>,
     status: String,
     settings_warning: Option<String>,
     pub(crate) scanning: bool,
@@ -242,6 +244,7 @@ impl GuiApp {
             keepers: HashMap::new(),
             sort_column: SortColumn::Group,
             sort_descending: false,
+            focused_group: None,
             status: "Ready".to_string(),
             settings_warning: warning,
             scanning: false,
@@ -389,6 +392,7 @@ impl GuiApp {
                         .get(*index)
                         .is_some_and(|group| group.paths.contains(path))
                 });
+                self.clamp_focused_group();
                 self.scanning = false;
                 self.scan_rx = None;
             }
@@ -667,6 +671,7 @@ impl GuiApp {
                 self.entries.clear();
                 self.selected.clear();
                 self.selection_undo.clear();
+                self.clamp_focused_group();
                 self.status = format!(
                     "Loaded {} from {}",
                     count_noun(self.groups.len(), "group", "groups"),
@@ -860,6 +865,57 @@ impl GuiApp {
         if pressed {
             self.selection_undo.undo(&mut self.selected);
         }
+    }
+
+    /// Moves the results focus to the previous or next group, wrapping around.
+    pub(crate) fn move_group_focus(&mut self, forward: bool) {
+        self.focused_group = next_group_index(self.focused_group, self.groups.len(), forward);
+    }
+
+    /// Keeps the focused group's keeper and unchecks its other members, then
+    /// focuses the next group. The selection change is undoable with Ctrl+Z.
+    pub(crate) fn keep_focused_group_and_advance(&mut self) {
+        let group_count = self.groups.len();
+        if group_count == 0 {
+            self.focused_group = None;
+            return;
+        }
+        let index = self.focused_group.unwrap_or(0).min(group_count - 1);
+        let keeper = self.effective_keepers().get(index).cloned().flatten();
+        let to_uncheck: Vec<PathBuf> = self.groups[index]
+            .paths
+            .iter()
+            .filter(|path| keeper.as_deref() != Some(path.as_path()))
+            .filter(|path| self.selected.contains(*path))
+            .cloned()
+            .collect();
+        if !to_uncheck.is_empty() {
+            self.snapshot_selection();
+            for path in to_uncheck {
+                self.selected.remove(&path);
+            }
+        }
+        self.focused_group = next_group_index(Some(index), group_count, true);
+    }
+
+    /// Opens the move confirmation for the current selection, like the
+    /// toolbar button; nothing to confirm without a selection or mid-scan.
+    pub(crate) fn request_move_confirmation(&mut self) {
+        if !self.selected.is_empty() && !self.scanning {
+            self.confirm_move = true;
+        }
+    }
+
+    /// Keeps the focused group inside the group list after it changed.
+    fn clamp_focused_group(&mut self) {
+        let Some(index) = self.focused_group else {
+            return;
+        };
+        self.focused_group = if self.groups.is_empty() {
+            None
+        } else {
+            Some(index.min(self.groups.len() - 1))
+        };
     }
 
     fn partial_section(&self, ui: &mut egui::Ui) {

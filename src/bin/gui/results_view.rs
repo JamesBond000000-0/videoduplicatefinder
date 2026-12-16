@@ -209,6 +209,25 @@ pub fn visible_rows(rows: &[Row], dupes_only: bool, keepers: &[Option<PathBuf>])
         .collect()
 }
 
+/// Moves the focused group index by one, wrapping around the ends. `None`
+/// starts at the first group going forward and the last going backward; an
+/// empty group list has nothing to focus.
+pub fn next_group_index(
+    current: Option<usize>,
+    group_count: usize,
+    forward: bool,
+) -> Option<usize> {
+    if group_count == 0 {
+        return None;
+    }
+    Some(match current {
+        None if forward => 0,
+        None => group_count - 1,
+        Some(index) if forward => (index + 1) % group_count,
+        Some(index) => (index + group_count - 1) % group_count,
+    })
+}
+
 /// Text of one column for one scanned entry; unknown values are "-".
 pub fn cell_text(column: Column, entry: &ScannedEntry) -> String {
     match column {
@@ -364,6 +383,8 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
 
     filter_bar(app, ui);
 
+    let focus_moved = handle_shortcuts(app, ui.ctx());
+
     let effective = app.effective_keepers();
     let mut rows = build_rows(app);
     sort_rows(&mut rows, app.sort_column, app.sort_descending);
@@ -376,6 +397,15 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
         }
         return;
     }
+
+    // Scroll once to the group the shortcut moved the focus to; the user keeps
+    // free scrolling afterwards.
+    let scroll_to_row = if focus_moved {
+        app.focused_group
+            .and_then(|focused| rows.iter().position(|row| row.group_index == focused))
+    } else {
+        None
+    };
 
     let best_members = app.best_members();
     let columns = app.settings.columns.clone();
@@ -415,6 +445,9 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
         if column.visible(&columns) {
             table = table.column(column.table_column());
         }
+    }
+    if let Some(row) = scroll_to_row {
+        table = table.scroll_to_row(row, Some(egui::Align::Center));
     }
     table
         .header(20.0, |mut header| {
@@ -565,6 +598,46 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
     if let Some(index) = actions.metadata {
         app.metadata_group = Some(index);
     }
+}
+
+/// Applies the results shortcuts for this frame: Ctrl+Up/Down move the
+/// focused group, Alt+K keeps it and advances, Delete asks to move the
+/// selection. Ctrl+Z is handled by the app's selection undo. Reports whether
+/// the focus moved, so the table can scroll to it.
+fn handle_shortcuts(app: &mut GuiApp, ctx: &egui::Context) -> bool {
+    // A focused text field keeps every key for its own editing: arrows,
+    // Delete and Ctrl+Z must not double as results shortcuts there.
+    if ctx.text_edit_focused() {
+        return false;
+    }
+    let (previous, next, keep, delete) = ctx.input(|input| {
+        (
+            input.key_pressed(egui::Key::ArrowUp) && input.modifiers.command,
+            input.key_pressed(egui::Key::ArrowDown) && input.modifiers.command,
+            // AltGr reports as Ctrl+Alt on Windows: leave those to text input.
+            input.key_pressed(egui::Key::K)
+                && input.modifiers.alt
+                && !input.modifiers.command,
+            input.key_pressed(egui::Key::Delete),
+        )
+    });
+    let mut focus_moved = false;
+    if previous {
+        app.move_group_focus(false);
+        focus_moved = true;
+    }
+    if next {
+        app.move_group_focus(true);
+        focus_moved = true;
+    }
+    if keep {
+        app.keep_focused_group_and_advance();
+        focus_moved = true;
+    }
+    if delete {
+        app.request_move_confirmation();
+    }
+    focus_moved
 }
 
 /// Toolbar above the table: the column menu, plus the delta and dupes-only
@@ -1057,6 +1130,15 @@ mod tests {
     fn dupes_only_keeps_everything_when_group_has_no_keeper() {
         let rows = vec![Row::test(0, "a", 1)];
         assert_eq!(visible_rows(&rows, true, &vec![None]).len(), 1);
+    }
+
+    #[test]
+    fn group_navigation_wraps_and_handles_empty() {
+        assert_eq!(next_group_index(None, 3, true), Some(0));
+        assert_eq!(next_group_index(Some(1), 3, true), Some(2));
+        assert_eq!(next_group_index(Some(2), 3, true), Some(0));
+        assert_eq!(next_group_index(Some(0), 3, false), Some(2));
+        assert_eq!(next_group_index(Some(1), 0, true), None);
     }
 
     #[test]
