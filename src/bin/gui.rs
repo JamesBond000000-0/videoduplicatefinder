@@ -78,6 +78,51 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
+/// The app draws into the root UI, which has no panel background of its
+/// own: the window background comes from `App::clear_color`. Returning the
+/// panel fill keeps the background in sync with the active theme, so text
+/// stays readable in both themes (the default clear color is dark, which
+/// made light-theme text nearly invisible).
+fn clear_color_for(visuals: &egui::Visuals) -> [f32; 4] {
+    visuals.panel_fill.to_normalized_gamma_f32()
+}
+
+fn apply_style(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 4.0);
+        style.text_styles = [
+            (
+                egui::TextStyle::Heading,
+                egui::FontId::new(20.0, egui::FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Body,
+                egui::FontId::new(14.0, egui::FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Button,
+                egui::FontId::new(14.0, egui::FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Small,
+                egui::FontId::new(12.0, egui::FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Monospace,
+                egui::FontId::new(13.0, egui::FontFamily::Monospace),
+            ),
+        ]
+        .into();
+    });
+    // Theme-specific fills: light mode gets a soft panel and white inputs.
+    ctx.style_mut_of(egui::Theme::Light, |style| {
+        style.visuals.panel_fill = egui::Color32::from_gray(245);
+        style.visuals.window_fill = egui::Color32::WHITE;
+        style.visuals.extreme_bg_color = egui::Color32::WHITE;
+    });
+}
+
 fn main() -> eframe::Result {
     let root = std::env::args()
         .nth(1)
@@ -96,13 +141,17 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([920.0, 620.0])
             .with_min_inner_size([640.0, 400.0]),
+        renderer: eframe::Renderer::Glow,
         wgpu_options,
         ..Default::default()
     };
     eframe::run_native(
         "VideoDuplicate",
         options,
-        Box::new(move |_cc| Ok(Box::new(GuiApp::new(root)) as Box<dyn eframe::App>)),
+        Box::new(move |cc| {
+            apply_style(&cc.egui_ctx);
+            Ok(Box::new(GuiApp::new(root)) as Box<dyn eframe::App>)
+        }),
     )
 }
 
@@ -124,6 +173,7 @@ struct GuiApp {
     last_moves: Vec<MoveRecord>,
     pending_hardlink: Option<(PathBuf, PathBuf)>,
     session_path: String,
+    dark_mode: bool,
 }
 
 impl GuiApp {
@@ -149,6 +199,7 @@ impl GuiApp {
             last_moves: Vec::new(),
             pending_hardlink: None,
             session_path: "session.json".to_string(),
+            dark_mode: true,
         };
         app.start_scan();
         app
@@ -524,11 +575,8 @@ impl GuiApp {
                         ui.collapsing("Details", |ui| {
                             for path in &group.paths {
                                 if let Some(entry) = entries.iter().find(|entry| &entry.path == path) {
-                                    ui.label(format!(
-                                        "{}: {:.1}s, {}, {} sample(s)",
-                                        path.file_name()
-                                            .map(|name| name.to_string_lossy().into_owned())
-                                            .unwrap_or_default(),
+                                    ui.monospace(format!(
+                                        "{:.1}s  {}  {} sample(s)",
                                         entry.duration,
                                         human_size(entry.size),
                                         entry.samples.len()
@@ -546,7 +594,7 @@ impl GuiApp {
                                     if let (Some(fa), Some(fb)) =
                                         (a.samples.first(), b.samples.first())
                                     {
-                                        ui.label(format!(
+                                        ui.monospace(format!(
                                             "pair {}-{}: gray diff {:.2}%, pHash hamming {}",
                                             x + 1,
                                             y + 1,
@@ -631,6 +679,9 @@ impl eframe::App for GuiApp {
         if self.scanning {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
+        // The active theme follows the OS until the user picks one: read it
+        // back every frame so the checkbox always shows what is displayed.
+        self.dark_mode = ui.ctx().theme() == egui::Theme::Dark;
 
         ui.horizontal(|ui| {
             ui.label("Folder:");
@@ -658,6 +709,13 @@ impl eframe::App for GuiApp {
                 self.profile = chosen;
                 self.profile.apply(&mut self.config);
                 self.start_scan();
+            }
+            if ui.checkbox(&mut self.dark_mode, "Dark mode").changed() {
+                ui.ctx().set_theme(if self.dark_mode {
+                    egui::Theme::Dark
+                } else {
+                    egui::Theme::Light
+                });
             }
         });
         self.reference_section(ui);
@@ -766,5 +824,9 @@ impl eframe::App for GuiApp {
                 self.partial_section(ui);
             }
         });
+    }
+
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        clear_color_for(visuals)
     }
 }
