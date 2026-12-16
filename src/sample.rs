@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 
 use crate::fingerprint::GRAY_LEN;
 use crate::probe::{parse_ffprobe_json, MediaInfo};
+use crate::thumbnail::{THUMB_HEIGHT, THUMB_WIDTH};
 
 /// Where sampled frames and media info come from (FFmpeg CLI by default).
 pub trait FrameSource {
@@ -30,6 +31,15 @@ pub trait FrameSource {
         _timestamp_seconds: f64,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         anyhow::bail!("512x512 sampling is not supported by this source")
+    }
+
+    /// One THUMB_WIDTH x THUMB_HEIGHT RGB24 frame at `timestamp_seconds`, for thumbnails.
+    fn rgb_frame_at(
+        &self,
+        _path: &Path,
+        _timestamp_seconds: f64,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        anyhow::bail!("RGB thumbnail sampling is not supported by this source")
     }
 }
 
@@ -169,6 +179,38 @@ impl CliFfmpeg {
         ]));
         args
     }
+
+    /// Arguments for one RGB24 frame scaled to `width` x `height` (thumbnail input).
+    pub fn rgb_frame_args(
+        path: &Path,
+        timestamp: f64,
+        width: usize,
+        height: usize,
+    ) -> Vec<OsString> {
+        let mut args = os_args(&[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-ss",
+            &format_timestamp(timestamp),
+            "-i",
+        ]);
+        args.push(path.into());
+        let filter = format!("scale={width}:{height}:flags=bicubic,format=rgb24");
+        args.extend(os_args(&[
+            "-vf",
+            &filter,
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]));
+        args
+    }
 }
 
 fn run_capture(program: &OsStr, args: &[OsString]) -> anyhow::Result<Vec<u8>> {
@@ -221,6 +263,23 @@ impl FrameSource for CliFfmpeg {
             0 => Ok(None),
             PDQ_FRAME_LEN => Ok(Some(bytes)),
             other => anyhow::bail!("unexpected 512x512 frame size: {other} bytes"),
+        }
+    }
+
+    fn rgb_frame_at(
+        &self,
+        path: &Path,
+        timestamp_seconds: f64,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        const FRAME_LEN: usize = THUMB_WIDTH * THUMB_HEIGHT * 3;
+        let bytes = run_capture(
+            &self.ffmpeg,
+            &Self::rgb_frame_args(path, timestamp_seconds, THUMB_WIDTH, THUMB_HEIGHT),
+        )?;
+        match bytes.len() {
+            0 => Ok(None),
+            FRAME_LEN => Ok(Some(bytes)),
+            other => anyhow::bail!("unexpected thumbnail frame size: {other} bytes"),
         }
     }
 
@@ -346,6 +405,34 @@ mod tests {
             "fps=1/5:round=up,scale=224:224:flags=bicubic,format=rgb24",
             "-frames:v",
             "400",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn rgb_frame_args_match_vdf() {
+        let args = CliFfmpeg::rgb_frame_args(Path::new("in.mp4"), 2.5, 320, 180);
+        let expected: Vec<OsString> = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-ss",
+            "2.5",
+            "-i",
+            "in.mp4",
+            "-vf",
+            "scale=320:180:flags=bicubic,format=rgb24",
+            "-frames:v",
+            "1",
             "-f",
             "rawvideo",
             "-pix_fmt",
