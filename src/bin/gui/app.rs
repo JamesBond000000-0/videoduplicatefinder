@@ -26,7 +26,7 @@ use videoduplicate::selection::{
     effective_keeper, movable_paths_for, pair_allowed_by_reference, select_all_but,
 };
 use videoduplicate::session::SessionData;
-use videoduplicate::settings::{GuiSettings, SETTINGS_FILE_NAME};
+use videoduplicate::settings::{GuiSettings, LoadedSettings, SETTINGS_FILE_NAME};
 use videoduplicate::text::{count_noun, files};
 use videoduplicate::thumbnail::{thumbnail_time, ThumbKey};
 
@@ -143,6 +143,137 @@ fn spawn_thumb_worker(db: PathBuf, requests: Receiver<ThumbRequest>, out: Sender
     thread::spawn(move || crate::compare_view::run_thumb_worker(db, requests, out));
 }
 
+/// The scanned entries indexed by path, so per-frame lookups of group members
+/// are O(1) instead of a scan of the whole result list.
+pub(crate) fn entries_by_path(entries: &[ScannedEntry]) -> HashMap<&Path, &ScannedEntry> {
+    entries
+        .iter()
+        .map(|entry| (entry.path.as_path(), entry))
+        .collect()
+}
+
+/// Why a preview cannot be produced when the file is not in the results.
+pub const MISSING_ENTRY_REASON: &str = "Not in the scan results - rescan to preview";
+
+/// The scanned entry a thumbnail is decoded from. A loaded session clears the
+/// entries, so previews of its groups have nothing to decode: report that
+/// instead of leaving the column on "Loading…".
+fn thumbnail_entry<'a>(
+    entries: &'a [ScannedEntry],
+    path: &Path,
+) -> Result<&'a ScannedEntry, &'static str> {
+    entries
+        .iter()
+        .find(|entry| entry.path == path)
+        .ok_or(MISSING_ENTRY_REASON)
+}
+
+/// Memoized keeper/best-member resolution for the results table. The values
+/// are reused while the generation is unchanged and the quality criteria are
+/// the ones they were computed with; [`Self::invalidate`] is called whenever
+/// groups, keepers or entries change.
+#[derive(Default)]
+pub(crate) struct KeeperMemo {
+    generation: u64,
+    cached: Option<CachedKeeperResolution>,
+}
+
+struct CachedKeeperResolution {
+    generation: u64,
+    criteria: QualityCriteria,
+    effective: Vec<Option<PathBuf>>,
+    best: Vec<Option<usize>>,
+}
+
+impl KeeperMemo {
+    /// Marks the resolution stale after groups, keepers or entries changed.
+    pub(crate) fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Whether the cached values match the current generation and criteria.
+    pub(crate) fn is_valid(&self, criteria: &QualityCriteria) -> bool {
+        self.cached.as_ref().is_some_and(|cached| {
+            cached.generation == self.generation && &cached.criteria == criteria
+        })
+    }
+
+    pub(crate) fn store(
+        &mut self,
+        criteria: QualityCriteria,
+        effective: Vec<Option<PathBuf>>,
+        best: Vec<Option<usize>>,
+    ) {
+        self.cached = Some(CachedKeeperResolution {
+            generation: self.generation,
+            criteria,
+            effective,
+            best,
+        });
+    }
+
+    pub(crate) fn effective(&self) -> &[Option<PathBuf>] {
+        self.cached
+            .as_ref()
+            .map_or(&[], |cached| cached.effective.as_slice())
+    }
+
+    pub(crate) fn best(&self) -> &[Option<usize>] {
+        self.cached
+            .as_ref()
+            .map_or(&[], |cached| cached.best.as_slice())
+    }
+}
+
+/// Effective keeper and best-quality member of every group. Facts come from
+/// `entries_by_path` (a missing entry ranks as unknown), never from a scan of
+/// the whole entry list per member.
+pub(crate) fn resolve_keepers(
+    groups: &[NearDuplicateGroup],
+    keepers: &HashMap<usize, PathBuf>,
+    entries_by_path: &HashMap<&Path, &ScannedEntry>,
+    criteria: &QualityCriteria,
+) -> (Vec<Option<PathBuf>>, Vec<Option<usize>>) {
+    let mut effective = Vec::with_capacity(groups.len());
+    let mut best = Vec::with_capacity(groups.len());
+    for (index, group) in groups.iter().enumerate() {
+        let facts: Vec<MediaFacts> = group
+            .paths
+            .iter()
+            .map(|path| {
+                entries_by_path
+                    .get(path.as_path())
+                    .map(|entry| media_facts(entry))
+                    .unwrap_or_default()
+            })
+            .collect();
+        effective.push(effective_keeper(
+            &group.paths,
+            &facts,
+            criteria,
+            keepers.get(&index).map(PathBuf::as_path),
+        ));
+        best.push(criteria.best_index(&facts));
+    }
+    (effective, best)
+}
+
+/// LRU bookkeeping for the in-memory thumbnail cache: `order` lists paths
+/// from least to most recently used. Marks `path` as most recently used and
+/// returns the paths that no longer fit in `limit`, oldest first.
+pub(crate) fn touch_thumbnail_lru(
+    order: &mut Vec<PathBuf>,
+    path: &Path,
+    limit: usize,
+) -> Vec<PathBuf> {
+    if let Some(index) = order.iter().position(|cached| cached == path) {
+        order.remove(index);
+    }
+    order.push(path.to_path_buf());
+    let excess = order.len().saturating_sub(limit);
+    order.drain(..excess).collect()
+}
+
 pub struct GuiApp {
     root: PathBuf,
     root_input: String,
@@ -160,6 +291,8 @@ pub struct GuiApp {
     /// Explicit keeper per group index; groups without an entry use the
     /// best-quality member (or the first path when nothing is known).
     pub(crate) keepers: HashMap<usize, PathBuf>,
+    /// Keeper/best resolution of the results table, recomputed when stale.
+    pub(crate) keeper_memo: KeeperMemo,
     /// Results-table sort key and direction.
     pub(crate) sort_column: SortColumn,
     pub(crate) sort_descending: bool,
@@ -167,6 +300,9 @@ pub struct GuiApp {
     pub(crate) focused_group: Option<usize>,
     status: String,
     settings_warning: Option<String>,
+    /// The settings file held a newer schema or could not be parsed: back it
+    /// up before the first save overwrites it.
+    preserve_settings_file: bool,
     pub(crate) scanning: bool,
     scan_rx: Option<Receiver<Result<ScanPayload, String>>>,
     confirm_move: bool,
@@ -186,6 +322,9 @@ pub struct GuiApp {
     pub(crate) thumb_cache: HashMap<PathBuf, egui::TextureHandle>,
     /// Raw pixels behind `thumb_cache`, kept for the diff view.
     pub(crate) thumb_frames: HashMap<PathBuf, ThumbFrame>,
+    /// Thumbnail paths from least to most recently used, for LRU eviction
+    /// down to `settings.thumbnail_cache_limit`.
+    pub(crate) thumb_order: Vec<PathBuf>,
     /// Paths with an in-flight thumbnail request.
     pub(crate) thumb_pending: HashSet<PathBuf>,
     /// Last worker error per path, shown instead of an endless "Loading…".
@@ -208,7 +347,11 @@ impl GuiApp {
             .unwrap_or_default()
             .join("videoduplicate.db");
         let settings_path = db.with_file_name(SETTINGS_FILE_NAME);
-        let (settings, warning) = GuiSettings::load(&settings_path);
+        let LoadedSettings {
+            settings,
+            warning,
+            preserve_file,
+        } = GuiSettings::load(&settings_path);
 
         // An explicit folder argument wins; otherwise reopen the last folder.
         let root_input = match root {
@@ -242,11 +385,13 @@ impl GuiApp {
             selected: HashSet::new(),
             selection_undo: SelectionUndoStack::new(50),
             keepers: HashMap::new(),
+            keeper_memo: KeeperMemo::default(),
             sort_column: SortColumn::Group,
             sort_descending: false,
             focused_group: None,
             status: "Ready".to_string(),
             settings_warning: warning,
+            preserve_settings_file: preserve_file,
             scanning: false,
             scan_rx: None,
             confirm_move: false,
@@ -263,6 +408,7 @@ impl GuiApp {
             thumb_rx: None,
             thumb_cache: HashMap::new(),
             thumb_frames: HashMap::new(),
+            thumb_order: Vec::new(),
             thumb_pending: HashSet::new(),
             thumb_failed: HashMap::new(),
             diff_cache: HashMap::new(),
@@ -273,7 +419,6 @@ impl GuiApp {
             compare_show_diff: false,
         };
         app.start_scan();
-        app.persist_settings();
         app
     }
 
@@ -286,9 +431,22 @@ impl GuiApp {
         self.settings.root_input = self.root_input.clone();
         self.settings.reference_input = self.reference_input.clone();
         self.settings.session_path = self.session_path.clone();
+        // A file from a newer build or one that failed to parse is backed up
+        // before the first save overwrites it, so its fields are not lost.
+        let preserve = std::mem::take(&mut self.preserve_settings_file);
         // A save problem becomes a warning: the scan status line stays intact.
-        if let Err(err) = self.settings.save(&self.settings_path) {
-            self.settings_warning = Some(format!("Cannot save settings: {err}"));
+        match self.settings.save_preserving(&self.settings_path, preserve) {
+            Ok(Some(backup)) => {
+                let note = format!("Previous settings backed up to {}", backup.display());
+                self.settings_warning = Some(match self.settings_warning.take() {
+                    Some(warning) => format!("{warning} {note}"),
+                    None => note,
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.settings_warning = Some(format!("Cannot save settings: {err}"));
+            }
         }
     }
 
@@ -330,6 +488,9 @@ impl GuiApp {
                 })?;
                 let outcome = scan(&root, &config, &mut cache, &source)
                     .map_err(|err| format!("Scan failed: {err:#}. Check the folder and try again."))?;
+                // Thumbnails of vanished or changed files can never be reused:
+                // drop them so the SQLite cache does not grow without bound.
+                let _ = cache.prune_thumbnails();
                 // Pairs the user marked as "not a duplicate" never group again.
                 let ignored: std::collections::HashSet<(String, String)> = cache
                     .ignored_pairs()
@@ -393,6 +554,7 @@ impl GuiApp {
                         .is_some_and(|group| group.paths.contains(path))
                 });
                 self.clamp_focused_group();
+                self.keeper_memo.invalidate();
                 self.scanning = false;
                 self.scan_rx = None;
             }
@@ -432,29 +594,51 @@ impl GuiApp {
         self.thumb_pending.clear();
         self.thumb_cache.clear();
         self.thumb_frames.clear();
+        self.thumb_order.clear();
         self.thumb_failed.clear();
+        self.diff_cache.clear();
+    }
+
+    /// Drops the given thumbnails and the diff textures derived from them;
+    /// both are rebuilt lazily.
+    fn evict_thumbnails(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        for path in paths {
+            self.thumb_cache.remove(&path);
+            self.thumb_frames.remove(&path);
+        }
         self.diff_cache.clear();
     }
 
     /// Queues a thumbnail for `path` unless one is cached, in flight or failed.
     pub(crate) fn ensure_thumbnail(&mut self, path: &Path) {
-        let Some((size, mtime, duration)) = self
-            .entries
-            .iter()
-            .find(|entry| entry.path == path)
-            .map(|entry| (entry.size, entry.mtime, entry.duration))
-        else {
-            return;
+        let entry = match thumbnail_entry(&self.entries, path) {
+            Ok(entry) => entry,
+            Err(reason) => {
+                // Without an entry nothing can be decoded or shown: record the
+                // failure so the preview says why instead of "Loading…" forever.
+                self.thumb_failed.insert(path.to_path_buf(), reason.to_string());
+                return;
+            }
         };
+        let (size, mtime, duration) = (entry.size, entry.mtime, entry.duration);
         let at_seconds = thumbnail_time(duration, self.settings.thumbnail_position_percent);
         // A cached frame from another sample position is stale after a
         // settings change: request the new position instead.
-        if let Some(frame) = self.thumb_frames.get(path) {
-            if (frame.at_seconds - at_seconds).abs() < 1e-3 {
+        let cached_at = self.thumb_frames.get(path).map(|frame| frame.at_seconds);
+        if let Some(cached_at) = cached_at {
+            if (cached_at - at_seconds).abs() < 1e-3 {
+                // Still used: keep it at the recently-used end of the LRU.
+                let limit = self.settings.thumbnail_cache_limit;
+                let evicted = touch_thumbnail_lru(&mut self.thumb_order, path, limit);
+                self.evict_thumbnails(evicted);
                 return;
             }
             self.thumb_frames.remove(path);
             self.thumb_cache.remove(path);
+            self.thumb_order.retain(|cached| cached != path);
             self.diff_cache.clear();
         }
         if self.thumb_pending.contains(path) || self.thumb_failed.contains_key(path) {
@@ -534,7 +718,7 @@ impl GuiApp {
                 );
                 self.thumb_cache.insert(path.clone(), texture);
                 self.thumb_frames.insert(
-                    path,
+                    path.clone(),
                     ThumbFrame {
                         at_seconds,
                         width,
@@ -542,6 +726,10 @@ impl GuiApp {
                         rgba,
                     },
                 );
+                // Keep the in-memory textures bounded by the settings limit.
+                let limit = self.settings.thumbnail_cache_limit;
+                let evicted = touch_thumbnail_lru(&mut self.thumb_order, &path, limit);
+                self.evict_thumbnails(evicted);
                 self.diff_cache.clear();
             }
             ThumbMessage::Failed { path, reason } => {
@@ -566,7 +754,9 @@ impl GuiApp {
     /// log and remembers the moves for undo.
     fn execute_move(&mut self) {
         self.confirm_move = false;
-        let movable = movable_paths_for(&self.groups, &self.selected, &self.effective_keepers());
+        self.refresh_keeper_memo();
+        let movable =
+            movable_paths_for(&self.groups, &self.selected, self.keeper_memo.effective());
         if movable.is_empty() {
             self.status = "Nothing to move: every group keeps at least one file.".to_string();
             return;
@@ -671,6 +861,7 @@ impl GuiApp {
                 self.entries.clear();
                 self.selected.clear();
                 self.selection_undo.clear();
+                self.keeper_memo.invalidate();
                 self.clamp_focused_group();
                 self.status = format!(
                     "Loaded {} from {}",
@@ -797,54 +988,25 @@ impl GuiApp {
     }
 
     /// Quality criteria configured in the settings window.
-    fn quality_criteria(&self) -> QualityCriteria {
+    pub(crate) fn quality_criteria(&self) -> QualityCriteria {
         QualityCriteria {
             order: self.settings.quality_order.clone(),
             disabled: self.settings.quality_disabled.clone(),
         }
     }
 
-    /// Quality facts for one scanned path; unknown files rank as missing.
-    fn facts_for(&self, path: &Path) -> MediaFacts {
-        self.entries
-            .iter()
-            .find(|entry| entry.path == path)
-            .map(media_facts)
-            .unwrap_or_default()
-    }
-
-    /// Effective keeper of every group: the explicit choice when set, else the
-    /// best-quality member, else the first path.
-    pub(crate) fn effective_keepers(&self) -> Vec<Option<PathBuf>> {
+    /// Recomputes the keeper/best resolution when it went stale. The memo is
+    /// invalidated on group, keeper and entry changes; a changed quality
+    /// criteria is detected by comparing it.
+    pub(crate) fn refresh_keeper_memo(&mut self) {
         let criteria = self.quality_criteria();
-        self.groups
-            .iter()
-            .enumerate()
-            .map(|(index, group)| {
-                let facts: Vec<MediaFacts> =
-                    group.paths.iter().map(|path| self.facts_for(path)).collect();
-                effective_keeper(
-                    &group.paths,
-                    &facts,
-                    &criteria,
-                    self.keepers.get(&index).map(PathBuf::as_path),
-                )
-            })
-            .collect()
-    }
-
-    /// Index (inside the group's path list) of the best-quality member of
-    /// every group, for the BEST badge.
-    pub(crate) fn best_members(&self) -> Vec<Option<usize>> {
-        let criteria = self.quality_criteria();
-        self.groups
-            .iter()
-            .map(|group| {
-                let facts: Vec<MediaFacts> =
-                    group.paths.iter().map(|path| self.facts_for(path)).collect();
-                criteria.best_index(&facts)
-            })
-            .collect()
+        if self.keeper_memo.is_valid(&criteria) {
+            return;
+        }
+        let entries_by_path = entries_by_path(&self.entries);
+        let (effective, best) =
+            resolve_keepers(&self.groups, &self.keepers, &entries_by_path, &criteria);
+        self.keeper_memo.store(criteria, effective, best);
     }
 
     /// Records the current selection so a later Ctrl+Z can restore it. Called
@@ -881,7 +1043,8 @@ impl GuiApp {
             return;
         }
         let index = self.focused_group.unwrap_or(0).min(group_count - 1);
-        let keeper = self.effective_keepers().get(index).cloned().flatten();
+        self.refresh_keeper_memo();
+        let keeper = self.keeper_memo.effective().get(index).cloned().flatten();
         let to_uncheck: Vec<PathBuf> = self.groups[index]
             .paths
             .iter()
@@ -1013,8 +1176,8 @@ impl eframe::App for GuiApp {
                 .on_hover_text("Select every copy except the keeper of each group")
                 .clicked()
             {
-                let keepers = self.effective_keepers();
-                let selection = select_all_but(&self.groups, &keepers);
+                self.refresh_keeper_memo();
+                let selection = select_all_but(&self.groups, self.keeper_memo.effective());
                 if selection != self.selected {
                     self.selection_undo.push(&self.selected);
                     self.selected = selection;
@@ -1055,7 +1218,9 @@ impl eframe::App for GuiApp {
         ui.separator();
 
         if self.confirm_move {
-            let movable = movable_paths_for(&self.groups, &self.selected, &self.effective_keepers());
+            self.refresh_keeper_memo();
+            let movable =
+                movable_paths_for(&self.groups, &self.selected, self.keeper_memo.effective());
             let mut open = true;
             egui::Window::new("Move to quarantine?")
                 .collapsible(false)
@@ -1129,5 +1294,128 @@ impl eframe::App for GuiApp {
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         crate::clear_color_for(visuals)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use videoduplicate::probe::EntryKind;
+    use videoduplicate::quality::QualityCriterion;
+
+    fn entry(path: &str, size: u64) -> ScannedEntry {
+        ScannedEntry {
+            path: PathBuf::from(path),
+            kind: EntryKind::Video,
+            duration: 10.0,
+            samples: Vec::new(),
+            too_dark: false,
+            audio_fingerprint: None,
+            size,
+            mtime: 1,
+            width: None,
+            height: None,
+            bitrate: None,
+            codec: None,
+            fps: None,
+        }
+    }
+
+    #[test]
+    fn keeper_memo_reuses_until_invalidated_or_criteria_change() {
+        let criteria = QualityCriteria::default();
+        let mut memo = KeeperMemo::default();
+        assert!(!memo.is_valid(&criteria), "nothing cached yet");
+        assert!(memo.effective().is_empty());
+
+        memo.store(
+            criteria.clone(),
+            vec![Some(PathBuf::from("a"))],
+            vec![Some(0)],
+        );
+        assert!(memo.is_valid(&criteria));
+        // Same generation and criteria: the stored values are reused.
+        assert_eq!(memo.effective(), &[Some(PathBuf::from("a"))]);
+        assert_eq!(memo.best(), &[Some(0)]);
+
+        // A keeper/group/entry change invalidates through the generation.
+        memo.invalidate();
+        assert!(!memo.is_valid(&criteria));
+
+        memo.store(criteria.clone(), vec![None], vec![None]);
+        // A quality settings change invalidates without an explicit bump.
+        let changed = QualityCriteria {
+            disabled: vec![QualityCriterion::Resolution],
+            ..criteria.clone()
+        };
+        assert!(!memo.is_valid(&changed));
+        assert!(memo.is_valid(&criteria));
+    }
+
+    #[test]
+    fn resolve_keepers_uses_entry_facts_and_explicit_keepers() {
+        let mut low = entry("low.mp4", 10);
+        low.width = Some(640);
+        low.height = Some(480);
+        let mut high = entry("high.mp4", 20);
+        high.width = Some(1920);
+        high.height = Some(1080);
+        let entries = vec![low, high];
+        let by_path = entries_by_path(&entries);
+        let groups = vec![NearDuplicateGroup {
+            paths: vec![PathBuf::from("low.mp4"), PathBuf::from("high.mp4")],
+            difference: 0.1,
+        }];
+        let criteria = QualityCriteria::default();
+
+        let (effective, best) =
+            resolve_keepers(&groups, &HashMap::new(), &by_path, &criteria);
+        assert_eq!(effective, vec![Some(PathBuf::from("high.mp4"))]);
+        assert_eq!(best, vec![Some(1)]);
+
+        // An explicit keeper overrides the quality pick.
+        let keepers = HashMap::from([(0, PathBuf::from("low.mp4"))]);
+        let (effective, _) = resolve_keepers(&groups, &keepers, &by_path, &criteria);
+        assert_eq!(effective, vec![Some(PathBuf::from("low.mp4"))]);
+    }
+
+    #[test]
+    fn thumbnail_lru_keeps_the_most_recent_paths() {
+        let mut order = Vec::new();
+        assert!(touch_thumbnail_lru(&mut order, Path::new("a"), 2).is_empty());
+        assert!(touch_thumbnail_lru(&mut order, Path::new("b"), 2).is_empty());
+        // Touching a makes it newer than b.
+        assert!(touch_thumbnail_lru(&mut order, Path::new("a"), 2).is_empty());
+        assert_eq!(order, vec![PathBuf::from("b"), PathBuf::from("a")]);
+        // A third path evicts the least recently used one.
+        assert_eq!(
+            touch_thumbnail_lru(&mut order, Path::new("c"), 2),
+            vec![PathBuf::from("b")]
+        );
+        assert_eq!(order, vec![PathBuf::from("a"), PathBuf::from("c")]);
+    }
+
+    #[test]
+    fn thumbnail_lru_of_zero_limit_evicts_the_new_path_too() {
+        let mut order = vec![PathBuf::from("a")];
+        assert_eq!(
+            touch_thumbnail_lru(&mut order, Path::new("b"), 0),
+            vec![PathBuf::from("a"), PathBuf::from("b")]
+        );
+        assert!(order.is_empty());
+    }
+
+    #[test]
+    fn missing_entry_reports_a_preview_failure_reason() {
+        let entries = vec![entry("a.mp4", 7)];
+        assert_eq!(
+            thumbnail_entry(&entries, Path::new("a.mp4")).map(|entry| entry.size),
+            Ok(7)
+        );
+        assert_eq!(
+            thumbnail_entry(&entries, Path::new("gone.mp4")).unwrap_err(),
+            MISSING_ENTRY_REASON
+        );
+        assert!(MISSING_ENTRY_REASON.contains("rescan"));
     }
 }

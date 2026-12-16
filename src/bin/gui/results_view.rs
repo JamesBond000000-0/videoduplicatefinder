@@ -17,11 +17,57 @@ use egui_extras::{Column as TableColumn, TableBuilder};
 use videoduplicate::scan::{NearDuplicateGroup, ScannedEntry};
 use videoduplicate::settings::{ColumnVisibility, ResultsFilter};
 
-use crate::app::{format_bitrate, format_timestamp, human_size, GuiApp};
+use crate::app::{
+    entries_by_path, format_bitrate, format_timestamp, human_size, resolve_keepers, GuiApp,
+};
 use crate::widgets;
 
 /// Green of the BEST badge, readable on both themes.
 const BEST_COLOR: egui::Color32 = egui::Color32::from_rgb(46, 160, 67);
+
+/// Inner height of the table header row.
+const TABLE_HEADER_HEIGHT: f32 = 20.0;
+
+/// Geometry of the results table, used to compute where a body row lands so
+/// keyboard navigation can scroll to it even when the row is off-screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowMetrics {
+    pub row_height: f32,
+    pub cell_margin_y: f32,
+    pub row_line: f32,
+    pub header_height: f32,
+    pub header_line: f32,
+}
+
+impl RowMetrics {
+    /// Reads the metrics from the egui visuals for a table with `row_height`
+    /// inner body rows and a [`TABLE_HEADER_HEIGHT`] header.
+    pub fn from_visuals(visuals: &egui::Visuals, row_height: f32) -> Self {
+        Self {
+            row_height,
+            cell_margin_y: visuals.table.cell_margin.sum().y,
+            row_line: visuals.table.row_stroke.width,
+            header_height: TABLE_HEADER_HEIGHT,
+            header_line: visuals.table.header_stroke.width,
+        }
+    }
+
+    /// Outer stride of one body row: inner height, margins and the row line.
+    pub fn stride(&self) -> f32 {
+        self.row_height + self.cell_margin_y + self.row_line
+    }
+
+    /// Screen-space rect of body row `index` when the table starts at
+    /// `top_left`: the header block comes first, then uniform rows.
+    pub fn row_rect(&self, top_left: egui::Pos2, width: f32, index: usize) -> egui::Rect {
+        let y = top_left.y
+            + self.header_height
+            + self.cell_margin_y
+            + self.header_line
+            + index as f32 * self.stride();
+        egui::Rect::from_min_size(egui::pos2(top_left.x, y), egui::vec2(width, self.stride()))
+    }
+}
 
 /// One configurable column of the results table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,17 +243,16 @@ fn cmp_f64(a: f64, b: f64) -> Ordering {
 }
 
 /// Rows to show: all of them, or with `dupes_only` every group's keeper row
-/// removed. A group without a keeper keeps all of its rows.
-pub fn visible_rows(rows: &[Row], dupes_only: bool, keepers: &[Option<PathBuf>]) -> Vec<Row> {
-    if !dupes_only {
-        return rows.to_vec();
-    }
-    rows.iter()
-        .filter(|row| {
+/// removed. A group without a keeper keeps all of its rows. Takes the rows by
+/// value: they are built fresh every frame, so filtering happens in place
+/// instead of cloning them.
+pub fn visible_rows(mut rows: Vec<Row>, dupes_only: bool, keepers: &[Option<PathBuf>]) -> Vec<Row> {
+    if dupes_only {
+        rows.retain(|row| {
             keepers.get(row.group_index).and_then(Option::as_deref) != Some(row.path.as_path())
-        })
-        .cloned()
-        .collect()
+        });
+    }
+    rows
 }
 
 /// Moves the focused group index by one, wrapping around the ends. `None`
@@ -328,14 +373,10 @@ pub fn visible_entry(filter: &ResultsFilter, entry: &ScannedEntry) -> bool {
 }
 
 /// Flat rows of the current results that pass the filter, in group/member
-/// order.
-fn build_rows(app: &GuiApp) -> Vec<Row> {
+/// order. `entries_by_path` is shared with the keeper resolution so the entry
+/// index is built once per frame.
+fn build_rows(app: &GuiApp, entries_by_path: &HashMap<&Path, &ScannedEntry>) -> Vec<Row> {
     let filter = &app.settings.filter;
-    let entries_by_path: HashMap<&Path, &ScannedEntry> = app
-        .entries
-        .iter()
-        .map(|entry| (entry.path.as_path(), entry))
-        .collect();
     let mut rows = Vec::new();
     for (group_index, group) in app.groups.iter().enumerate() {
         for (entry_index, path) in group.paths.iter().enumerate() {
@@ -386,10 +427,18 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
 
     let focus_moved = handle_shortcuts(app, ui.ctx());
 
-    let effective = app.effective_keepers();
-    let mut rows = build_rows(app);
+    // One entry index per frame feeds both the row builder and the keeper
+    // resolution; the resolution itself is memoized across frames.
+    let entries_by_path = entries_by_path(&app.entries);
+    let criteria = app.quality_criteria();
+    if !app.keeper_memo.is_valid(&criteria) {
+        let (effective, best) =
+            resolve_keepers(&app.groups, &app.keepers, &entries_by_path, &criteria);
+        app.keeper_memo.store(criteria, effective, best);
+    }
+    let mut rows = build_rows(app, &entries_by_path);
     sort_rows(&mut rows, app.sort_column, app.sort_descending);
-    rows = visible_rows(&rows, app.settings.dupes_only, &effective);
+    rows = visible_rows(rows, app.settings.dupes_only, app.keeper_memo.effective());
     if rows.is_empty() {
         if app.settings.dupes_only {
             ui.label("No duplicates to show.");
@@ -408,18 +457,15 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
         None
     };
 
-    let best_members = app.best_members();
+    let effective = app.keeper_memo.effective();
+    let best_members = app.keeper_memo.best();
     let columns = app.settings.columns.clone();
     let compact = app.settings.compact_rows;
     let show_delta = app.settings.show_delta;
     let scanning = app.scanning;
+    let focused_group = app.focused_group;
     let selected = &app.selected;
     let groups = &app.groups;
-    let entries_by_path: HashMap<&Path, &ScannedEntry> = app
-        .entries
-        .iter()
-        .map(|entry| (entry.path.as_path(), entry))
-        .collect();
     let active_sort = app.sort_column;
     let descending = app.sort_descending;
 
@@ -431,6 +477,9 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
     let mut actions = GroupActions::default();
 
     let row_height = if compact { 18.0 } else { 26.0 };
+    let row_metrics = RowMetrics::from_visuals(ui.visuals(), row_height);
+    let table_top_left = ui.cursor().min;
+    let table_width = ui.available_width();
     let mut table = TableBuilder::new(ui)
         .id_salt("results_table")
         .striped(true)
@@ -447,11 +496,8 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
             table = table.column(column.table_column());
         }
     }
-    if let Some(row) = scroll_to_row {
-        table = table.scroll_to_row(row, Some(egui::Align::Center));
-    }
     table
-        .header(20.0, |mut header| {
+        .header(TABLE_HEADER_HEIGHT, |mut header| {
             header.col(|_ui| {});
             header.col(|ui| {
                 ui.small("Keep");
@@ -487,6 +533,8 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
                 previous_group = Some(data.group_index);
                 // A line opens every group but the first.
                 row.set_overline(group_changed);
+                // The group the keyboard focus is on stays visibly marked.
+                row.set_selected(focused_group == Some(data.group_index));
 
                 let keeper = effective
                     .get(data.group_index)
@@ -562,6 +610,16 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
             });
         });
 
+    // The table disables its own vertical scrolling (the whole section lives in
+    // an outer scroll area), so its scroll_to_row would be dropped: scroll the
+    // outer area to the row's computed position instead.
+    if let Some(index) = scroll_to_row {
+        ui.scroll_to_rect(
+            row_metrics.row_rect(table_top_left, table_width, index),
+            Some(egui::Align::Center),
+        );
+    }
+
     if let Some(clicked) = sort_click {
         if app.sort_column == clicked {
             app.sort_descending = !app.sort_descending;
@@ -580,8 +638,12 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
             app.selected.remove(&path);
         }
     }
-    for (group_index, path) in keeper_picks {
-        app.keepers.insert(group_index, path);
+    if !keeper_picks.is_empty() {
+        for (group_index, path) in keeper_picks {
+            app.keepers.insert(group_index, path);
+        }
+        // The keeper changed: the memoized resolution is stale.
+        app.keeper_memo.invalidate();
     }
     if let Some(pair) = actions.hardlink {
         app.pending_hardlink = Some(pair);
@@ -1107,7 +1169,7 @@ mod tests {
     fn dupes_only_hides_the_keeper_row() {
         let rows = vec![Row::test(0, "keep", 1), Row::test(0, "dupe", 2)];
         let keepers = vec![Some(PathBuf::from("keep"))];
-        let visible = visible_rows(&rows, true, &keepers);
+        let visible = visible_rows(rows, true, &keepers);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].path, PathBuf::from("dupe"));
     }
@@ -1115,7 +1177,26 @@ mod tests {
     #[test]
     fn dupes_only_keeps_everything_when_group_has_no_keeper() {
         let rows = vec![Row::test(0, "a", 1)];
-        assert_eq!(visible_rows(&rows, true, &vec![None]).len(), 1);
+        assert_eq!(visible_rows(rows, true, &vec![None]).len(), 1);
+    }
+
+    #[test]
+    fn row_rect_stacks_rows_below_the_header() {
+        let metrics = RowMetrics {
+            row_height: 20.0,
+            cell_margin_y: 2.0,
+            row_line: 1.0,
+            header_height: 20.0,
+            header_line: 1.0,
+        };
+        // Stride: 20 + 2 + 1 = 23; first row starts below header + margin + line.
+        assert_eq!(metrics.stride(), 23.0);
+        let top_left = egui::pos2(10.0, 100.0);
+        let first = metrics.row_rect(top_left, 400.0, 0);
+        assert_eq!(first.min, egui::pos2(10.0, 123.0));
+        assert_eq!(first.size(), egui::vec2(400.0, 23.0));
+        let third = metrics.row_rect(top_left, 400.0, 2);
+        assert_eq!(third.top(), 123.0 + 2.0 * 23.0);
     }
 
     #[test]

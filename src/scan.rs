@@ -169,6 +169,16 @@ impl MediaAttributes {
             fps: cached.fps,
         }
     }
+
+    /// True when nothing is known: rows migrated from an older database have
+    /// no media attributes yet.
+    fn is_empty(&self) -> bool {
+        self.width.is_none()
+            && self.height.is_none()
+            && self.bitrate.is_none()
+            && self.codec.is_none()
+            && self.fps.is_none()
+    }
 }
 
 fn scan_one(
@@ -222,7 +232,22 @@ fn scan_one(
                 cache.touch_mtime(&path_key, mtime)?;
             }
             let cached = cached.expect("checked above");
-            let attributes = MediaAttributes::from_cached(&cached);
+            let mut attributes = MediaAttributes::from_cached(&cached);
+            // Rows migrated from an older database keep the attributes unset:
+            // probe once, store the result and reuse it from then on.
+            if kind == EntryKind::Video && attributes.is_empty() {
+                let info = source.probe(path)?;
+                attributes = MediaAttributes::from_media_info(&info);
+                cache.upsert_file(&CachedFile {
+                    mtime,
+                    width: attributes.width,
+                    height: attributes.height,
+                    bitrate: attributes.bitrate,
+                    codec: attributes.codec.clone(),
+                    fps: attributes.fps,
+                    ..cached.clone()
+                })?;
+            }
             let audio_fingerprint =
                 if config.enable_partial_clip_detection && kind == EntryKind::Video {
                     match cached.audio_fingerprint {
@@ -769,6 +794,50 @@ mod tests {
         assert_eq!(outcome.entries[0].bitrate, Some(1_500_000), "cached bitrate");
         assert_eq!(outcome.entries[0].codec.as_deref(), Some("h264"), "cached codec");
         assert_eq!(outcome.entries[0].fps, Some(30.0), "cached fps");
+    }
+
+    #[test]
+    fn cache_hit_without_media_attributes_probes_once_and_stores_them() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        write_file(&media.join("a.mp4"), b"video-a");
+        let path_key = media.join("a.mp4").to_string_lossy().to_string();
+
+        let source = FakeSource::new(128);
+        scan(&media, &Config::default(), &mut cache, &source).unwrap();
+
+        // Simulate a row migrated from an older database: no media attributes.
+        let mut migrated = cache.get_file(&path_key).unwrap().unwrap();
+        migrated.width = None;
+        migrated.height = None;
+        migrated.bitrate = None;
+        migrated.codec = None;
+        migrated.fps = None;
+        cache.upsert_file(&migrated).unwrap();
+        source.probe_calls.set(0);
+
+        let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
+        assert_eq!(
+            source.probe_calls.get(),
+            1,
+            "a cache hit without attributes must probe once"
+        );
+        assert_eq!(outcome.entries[0].width, Some(320));
+        let stored = cache.get_file(&path_key).unwrap().unwrap();
+        assert_eq!(stored.width, Some(320));
+        assert_eq!(stored.height, Some(240));
+        assert_eq!(stored.bitrate, Some(1_500_000));
+        assert_eq!(stored.codec.as_deref(), Some("h264"));
+        assert_eq!(stored.fps, Some(30.0));
+
+        // The attributes are stored now: the next scan reuses them.
+        scan(&media, &Config::default(), &mut cache, &source).unwrap();
+        assert_eq!(
+            source.probe_calls.get(),
+            1,
+            "a filled cache row must not be probed again"
+        );
     }
 
     #[test]

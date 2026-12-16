@@ -134,20 +134,37 @@ impl Default for GuiSettings {
     }
 }
 
+/// Result of reading the settings file.
+pub struct LoadedSettings {
+    pub settings: GuiSettings,
+    /// Human-readable problem with the file, shown in the toolbar.
+    pub warning: Option<String>,
+    /// True when the file must not be overwritten silently: it was written by
+    /// a newer schema version or could not be read/parsed, so it may hold
+    /// fields this build would drop.
+    pub preserve_file: bool,
+}
+
 impl GuiSettings {
     /// Reads the settings file. A missing file is not an error; an unreadable
-    /// file or a newer schema version is reported through the warning string.
-    pub fn load(path: &Path) -> (Self, Option<String>) {
+    /// file or a newer schema version is reported through the warning string
+    /// and marks the file as one to preserve.
+    pub fn load(path: &Path) -> LoadedSettings {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return (Self::default(), None);
+                return LoadedSettings {
+                    settings: Self::default(),
+                    warning: None,
+                    preserve_file: false,
+                };
             }
             Err(err) => {
-                return (
-                    Self::default(),
-                    Some(format!("Cannot read the settings file: {err}")),
-                );
+                return LoadedSettings {
+                    settings: Self::default(),
+                    warning: Some(format!("Cannot read the settings file: {err}")),
+                    preserve_file: true,
+                };
             }
         };
         match serde_json::from_str::<Self>(&text) {
@@ -156,25 +173,62 @@ impl GuiSettings {
                     "The settings file was written by a newer version ({}); some settings may be ignored.",
                     settings.version
                 );
-                (settings, Some(warning))
+                LoadedSettings {
+                    settings,
+                    warning: Some(warning),
+                    preserve_file: true,
+                }
             }
-            Ok(settings) => (settings, None),
-            Err(err) => (
-                Self::default(),
-                Some(format!("Cannot read the settings file: {err}")),
-            ),
+            Ok(settings) => LoadedSettings {
+                settings,
+                warning: None,
+                preserve_file: false,
+            },
+            Err(err) => LoadedSettings {
+                settings: Self::default(),
+                warning: Some(format!("Cannot read the settings file: {err}")),
+                preserve_file: true,
+            },
         }
     }
 
+    /// Copies the settings file to `<name>.bak` before it is overwritten.
+    /// Returns the backup path, or `None` when there was no file to keep.
+    pub fn backup(path: &Path) -> std::io::Result<Option<std::path::PathBuf>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let backup = path.with_extension("json.bak");
+        std::fs::copy(path, &backup)?;
+        Ok(Some(backup))
+    }
+
+    /// Writes the settings with this build's schema version stamped on them,
+    /// after backing the existing file up when `preserve` says it holds
+    /// content this build must not silently overwrite (a newer schema or an
+    /// unparsable file).
+    pub fn save_preserving(
+        &self,
+        path: &Path,
+        preserve: bool,
+    ) -> std::io::Result<Option<std::path::PathBuf>> {
+        let backup = if preserve { Self::backup(path)? } else { None };
+        self.save(path)?;
+        Ok(backup)
+    }
+
     /// Writes the settings atomically: a temporary file is renamed over the
-    /// target so a crash never leaves a half-written file.
+    /// target so a crash never leaves a half-written file. The written file
+    /// always carries this build's schema version.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let mut settings = self.clone();
+        settings.version = SETTINGS_VERSION;
+        let json = serde_json::to_string_pretty(&settings).map_err(std::io::Error::other)?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json)?;
         if let Err(err) = std::fs::rename(&tmp, path) {
@@ -192,12 +246,21 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
+    /// Writes a settings file carrying a newer schema version, by hand: the
+    /// save path always stamps this build's version.
+    fn write_newer_settings_file(path: &Path) {
+        let mut value = serde_json::to_value(GuiSettings::default()).unwrap();
+        value["version"] = serde_json::json!(SETTINGS_VERSION + 1);
+        std::fs::write(path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    }
+
     #[test]
     fn missing_settings_file_gives_defaults_without_warning() {
         let dir = tempfile::tempdir().unwrap();
-        let (settings, warning) = GuiSettings::load(&dir.path().join(SETTINGS_FILE_NAME));
-        assert_eq!(settings, GuiSettings::default());
-        assert!(warning.is_none());
+        let loaded = GuiSettings::load(&dir.path().join(SETTINGS_FILE_NAME));
+        assert_eq!(loaded.settings, GuiSettings::default());
+        assert!(loaded.warning.is_none());
+        assert!(!loaded.preserve_file);
     }
 
     #[test]
@@ -205,21 +268,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SETTINGS_FILE_NAME);
         std::fs::write(&path, "{ not json").unwrap();
-        let (settings, warning) = GuiSettings::load(&path);
-        assert_eq!(settings, GuiSettings::default());
-        assert!(warning.is_some());
+        let loaded = GuiSettings::load(&path);
+        assert_eq!(loaded.settings, GuiSettings::default());
+        assert!(loaded.warning.is_some());
+        assert!(
+            loaded.preserve_file,
+            "a file that cannot be parsed must not be overwritten silently"
+        );
     }
 
     #[test]
     fn newer_settings_version_is_reported_but_still_readable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SETTINGS_FILE_NAME);
-        let mut settings = GuiSettings::default();
-        settings.version = SETTINGS_VERSION + 1;
-        settings.save(&path).unwrap();
-        let (loaded, warning) = GuiSettings::load(&path);
-        assert!(warning.unwrap().contains("version"));
-        assert_eq!(loaded.config, Config::default());
+        write_newer_settings_file(&path);
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.unwrap().contains("version"));
+        assert_eq!(loaded.settings.config, Config::default());
+        assert!(loaded.preserve_file);
     }
 
     #[test]
@@ -235,9 +301,58 @@ mod tests {
             ..GuiSettings::default()
         };
         settings.save(&path).unwrap();
-        let (loaded, warning) = GuiSettings::load(&path);
-        assert!(warning.is_none());
-        assert_eq!(loaded, settings);
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings, settings);
+    }
+
+    #[test]
+    fn save_stamps_the_current_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            version: SETTINGS_VERSION + 5,
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["version"], SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn save_preserving_backs_up_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        write_newer_settings_file(&path);
+        let original = std::fs::read_to_string(&path).unwrap();
+
+        let loaded = GuiSettings::load(&path);
+        let backup = loaded
+            .settings
+            .save_preserving(&path, loaded.preserve_file)
+            .unwrap()
+            .expect("a newer-version file must be backed up");
+
+        assert_eq!(backup, path.with_extension("json.bak"));
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["version"], SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn save_preserving_leaves_no_backup_without_preserve() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        GuiSettings::default().save(&path).unwrap();
+        assert_eq!(
+            GuiSettings::default()
+                .save_preserving(&path, false)
+                .unwrap(),
+            None
+        );
+        assert!(!path.with_extension("json.bak").exists());
     }
 
     #[test]
@@ -260,11 +375,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SETTINGS_FILE_NAME);
         std::fs::write(&path, r#"{"compact_rows": true, "unknown_key": 7}"#).unwrap();
-        let (settings, warning) = GuiSettings::load(&path);
-        assert!(warning.is_none());
-        assert!(settings.compact_rows);
-        assert_eq!(settings.version, SETTINGS_VERSION);
-        assert_eq!(settings.config, Config::default());
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert!(!loaded.preserve_file);
+        assert!(loaded.settings.compact_rows);
+        assert_eq!(loaded.settings.version, SETTINGS_VERSION);
+        assert_eq!(loaded.settings.config, Config::default());
     }
 
     #[test]
