@@ -2,12 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
 
+use crate::compare_view::{ThumbFrame, ThumbMessage, ThumbRequest};
 use videoduplicate::cache::Cache;
 use videoduplicate::config::Config;
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
@@ -25,6 +26,7 @@ use videoduplicate::selection::{
 use videoduplicate::session::SessionData;
 use videoduplicate::settings::{GuiSettings, SETTINGS_FILE_NAME};
 use videoduplicate::text::{count_noun, files};
+use videoduplicate::thumbnail::{thumbnail_time, ThumbKey};
 
 type ScanPayload = (Vec<ScannedEntry>, Vec<NearDuplicateGroup>, Vec<PartialClipGroup>);
 
@@ -96,6 +98,12 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
+/// Starts the thumbnail worker: it opens its own cache connection and decodes
+/// frames with ffmpeg, so the UI thread never blocks on either.
+fn spawn_thumb_worker(db: PathBuf, requests: Receiver<ThumbRequest>, out: Sender<ThumbMessage>) {
+    thread::spawn(move || crate::compare_view::run_thumb_worker(db, requests, out));
+}
+
 pub struct GuiApp {
     root: PathBuf,
     root_input: String,
@@ -125,6 +133,25 @@ pub struct GuiApp {
     pub(crate) settings_open: bool,
     pub(crate) settings_search: String,
     pub(crate) ctx: egui::Context,
+    /// Background thumbnail worker channels, spawned on first use.
+    pub(crate) thumb_tx: Option<Sender<ThumbRequest>>,
+    pub(crate) thumb_rx: Option<Receiver<ThumbMessage>>,
+    /// Decoded thumbnails keyed by source path, for the comparison window.
+    pub(crate) thumb_cache: HashMap<PathBuf, egui::TextureHandle>,
+    /// Raw pixels behind `thumb_cache`, kept for the diff view.
+    pub(crate) thumb_frames: HashMap<PathBuf, ThumbFrame>,
+    /// Paths with an in-flight thumbnail request.
+    pub(crate) thumb_pending: HashSet<PathBuf>,
+    /// Last worker error per path, shown instead of an endless "Loading…".
+    pub(crate) thumb_failed: HashMap<PathBuf, String>,
+    /// Diff previews against the first member of the open group.
+    pub(crate) diff_cache: HashMap<PathBuf, egui::TextureHandle>,
+    /// Group whose comparison window is open.
+    pub(crate) compare_group: Option<usize>,
+    pub(crate) compare_zoom: f32,
+    /// Per-member pan in UV units, clamped by `clamp_pan`.
+    pub(crate) compare_pan: HashMap<PathBuf, egui::Vec2>,
+    pub(crate) compare_show_diff: bool,
 }
 
 impl GuiApp {
@@ -180,6 +207,17 @@ impl GuiApp {
             settings_open: false,
             settings_search: String::new(),
             ctx: ctx.clone(),
+            thumb_tx: None,
+            thumb_rx: None,
+            thumb_cache: HashMap::new(),
+            thumb_frames: HashMap::new(),
+            thumb_pending: HashSet::new(),
+            thumb_failed: HashMap::new(),
+            diff_cache: HashMap::new(),
+            compare_group: None,
+            compare_zoom: 1.0,
+            compare_pan: HashMap::new(),
+            compare_show_diff: false,
         };
         app.start_scan();
         app.persist_settings();
@@ -288,6 +326,7 @@ impl GuiApp {
                 self.entries = entries;
                 self.groups = groups;
                 self.partial_groups = partial_groups;
+                self.forget_thumbnails();
                 self.selected
                     .retain(|path| self.entries.iter().any(|entry| &entry.path == path));
                 // A rescan may reorder or drop groups: keeper overrides only
@@ -312,6 +351,152 @@ impl GuiApp {
                 self.scan_rx = None;
             }
         }
+    }
+
+    /// Starts the thumbnail worker on first use; one thread serves the app
+    /// until a rescan resets it.
+    fn ensure_thumb_worker(&mut self) {
+        if self.thumb_tx.is_some() {
+            return;
+        }
+        let (request_tx, request_rx) = mpsc::channel();
+        let (message_tx, message_rx) = mpsc::channel();
+        spawn_thumb_worker(self.db.clone(), request_rx, message_tx);
+        self.thumb_tx = Some(request_tx);
+        self.thumb_rx = Some(message_rx);
+    }
+
+    /// Drops thumbnail state after a rescan: cached frames may describe files
+    /// that changed on disk, and dropping the channels discards in-flight
+    /// replies so they cannot resurrect stale textures.
+    fn forget_thumbnails(&mut self) {
+        self.thumb_tx = None;
+        self.thumb_rx = None;
+        self.thumb_pending.clear();
+        self.thumb_cache.clear();
+        self.thumb_frames.clear();
+        self.thumb_failed.clear();
+        self.diff_cache.clear();
+    }
+
+    /// Queues a thumbnail for `path` unless one is cached, in flight or failed.
+    pub(crate) fn ensure_thumbnail(&mut self, path: &Path) {
+        let Some((size, mtime, duration)) = self
+            .entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| (entry.size, entry.mtime, entry.duration))
+        else {
+            return;
+        };
+        let at_seconds = thumbnail_time(duration, self.settings.thumbnail_position_percent);
+        // A cached frame from another sample position is stale after a
+        // settings change: request the new position instead.
+        if let Some(frame) = self.thumb_frames.get(path) {
+            if (frame.at_seconds - at_seconds).abs() < 1e-3 {
+                return;
+            }
+            self.thumb_frames.remove(path);
+            self.thumb_cache.remove(path);
+            self.diff_cache.clear();
+        }
+        if self.thumb_pending.contains(path) || self.thumb_failed.contains_key(path) {
+            return;
+        }
+        let key = ThumbKey {
+            path: path.to_string_lossy().into_owned(),
+            mtime,
+            size,
+            at_seconds_millis: (at_seconds * 1000.0).round() as i64,
+        };
+        self.ensure_thumb_worker();
+        let sent = self.thumb_tx.as_ref().is_some_and(|tx| {
+            tx.send(ThumbRequest {
+                path: path.to_path_buf(),
+                key,
+                at_seconds,
+            })
+            .is_ok()
+        });
+        if sent {
+            self.thumb_pending.insert(path.to_path_buf());
+        }
+    }
+
+    /// Drains worker replies and turns them into textures.
+    pub(crate) fn poll_thumbs(&mut self) {
+        let mut messages = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.thumb_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(message) => messages.push(message),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for message in messages {
+            self.handle_thumb_message(message);
+        }
+        if disconnected {
+            self.thumb_rx = None;
+            self.thumb_tx = None;
+            for path in std::mem::take(&mut self.thumb_pending) {
+                self.thumb_failed.insert(
+                    path,
+                    "The thumbnail worker stopped unexpectedly".to_string(),
+                );
+            }
+        }
+    }
+
+    fn handle_thumb_message(&mut self, message: ThumbMessage) {
+        match message {
+            ThumbMessage::Done {
+                path,
+                at_seconds,
+                rgba,
+                width,
+                height,
+            } => {
+                self.thumb_pending.remove(&path);
+                if width == 0 || height == 0 || rgba.len() != width * height * 4 {
+                    self.thumb_failed
+                        .insert(path, format!("Unexpected frame size: {width}x{height}"));
+                    return;
+                }
+                let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                let texture = self.ctx.load_texture(
+                    format!("thumb {} at {at_seconds:.1}s", path.display()),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.thumb_cache.insert(path.clone(), texture);
+                self.thumb_frames.insert(
+                    path,
+                    ThumbFrame {
+                        at_seconds,
+                        width,
+                        height,
+                        rgba,
+                    },
+                );
+                self.diff_cache.clear();
+            }
+            ThumbMessage::Failed { path, reason } => {
+                self.thumb_pending.remove(&path);
+                self.thumb_failed.insert(path, reason);
+            }
+        }
+    }
+
+    /// Paths of a duplicate group, for the comparison window.
+    pub(crate) fn group_paths(&self, index: usize) -> Option<Vec<PathBuf>> {
+        self.groups.get(index).map(|group| group.paths.clone())
     }
 
     /// Moves the selected files after re-checking that each one is unchanged
@@ -586,6 +771,7 @@ impl GuiApp {
         // Deferred hardlink request: the list closures only borrow self fields,
         // so the file operation runs after those borrows end.
         let mut hardlink: Option<(PathBuf, PathBuf)> = None;
+        let mut preview_group: Option<usize> = None;
         let scanning = self.scanning;
         let criteria = self.quality_criteria();
         // Effective keeper and best-quality member per group, computed once per
@@ -629,6 +815,13 @@ impl GuiApp {
                                 .clicked()
                             {
                                 ignore_group = Some(index);
+                            }
+                            if ui
+                                .button("Preview")
+                                .on_hover_text("Compare the members' thumbnails side by side")
+                                .clicked()
+                            {
+                                preview_group = Some(index);
                             }
                         });
                         for (member_index, path) in group.paths.iter().enumerate() {
@@ -749,6 +942,13 @@ impl GuiApp {
         if let Some(index) = ignore_group {
             self.ignore_group(index);
         }
+        if let Some(index) = preview_group {
+            // Fresh comparison state for the newly opened group.
+            self.compare_group = Some(index);
+            self.compare_zoom = 1.0;
+            self.compare_pan.clear();
+            self.diff_cache.clear();
+        }
     }
 
     fn partial_section(&self, ui: &mut egui::Ui) {
@@ -777,7 +977,8 @@ impl GuiApp {
 impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_scan();
-        if self.scanning {
+        self.poll_thumbs();
+        if self.scanning || !self.thumb_pending.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
         // The active theme follows the OS until the user picks one: read it
@@ -945,6 +1146,10 @@ impl eframe::App for GuiApp {
                 self.partial_section(ui);
             }
         });
+
+        if let Some(index) = self.compare_group {
+            crate::compare_view::compare_window(self, ui, index);
+        }
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {

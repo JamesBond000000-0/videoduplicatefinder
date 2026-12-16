@@ -4,6 +4,7 @@
 //! Build/run with: `cargo run --features gui --bin videoduplicate-gui -- <folder>`
 
 mod app;
+mod compare_view;
 mod settings_ui;
 mod state;
 
