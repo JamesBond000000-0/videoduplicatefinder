@@ -1,0 +1,35 @@
+name: Windows 64-bit
+
+on: [pull_request]
+
+jobs:
+  build:
+
+    runs-on: windows-latest
+
+    steps:
+    - uses: actions/checkout@v5
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: '11.0.x'
+    - name: Build GUI
+      run: dotnet publish VDF.GUI/VDF.GUI.csproj -c Release -v q --self-contained -r win-x64
+    - name: Build CLI
+      run: dotnet publish VDF.CLI/VDF.CLI.csproj -c Release -v q --self-contained -r win-x64
+    - name: Build Web
+      run: dotnet publish VDF.Web/VDF.Web.csproj -c Release -v q --self-contained -r win-x64
+    - name: Run Unit Tests
+      run: dotnet test VDF.Core.Tests/VDF.Core.Tests.csproj -c Release -v q
+    - name: Run CLI Tests
+      run: dotnet test VDF.CLI.Tests/VDF.CLI.Tests.csproj -c Release -v q
+    - name: Run GUI Tests
+      run: dotnet test VDF.GUI.Tests/VDF.GUI.Tests.csproj -c Release -v q
+    - name: Run GUI Headless Tests
+      run: dotnet test VDF.GUI.HeadlessTests/VDF.GUI.HeadlessTests.csproj -c Release -v q
+    - name: Run Web Tests
+      run: dotnet test VDF.Web.Tests/VDF.Web.Tests.csproj -c Release -v q
+    - name: Install FFmpeg
+      run: choco install ffmpeg -y --no-progress
+    - name: Run Integration Tests
+      run: dotnet test VDF.IntegrationTests/VDF.IntegrationTests.csproj -c Release -v normal

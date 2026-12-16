@@ -1,0 +1,110 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ApplicationIcon>Assets\icon.ico</ApplicationIcon>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Avalonia 12 compiles bindings by default; our views use reflection bindings
+         without x:DataType. Keep the v11 behavior until views are annotated. -->
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <!-- Native AOT publish: IL2104/IL3053 are per-assembly rollups for third-party
+         libraries (MemoryPack, ReactiveUI, ActiPro, DynamicExpresso, Microsoft.CSharp,
+         System.Linq.Expressions) saying they contain members the trimmer can't prove
+         safe. Triaged 2026-06: our usage of all of them is covered (MemoryPack
+         formatters registered statically; DynamicExpresso needs the reflection roots
+         declared on Utils/SelectionExpression.Compile - see #844).
+         Our own code publishes without IL warnings. -->
+    <NoWarn>$(NoWarn);IL2104;IL3053</NoWarn>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
+    <PlatformTargets>x64;arm64</PlatformTargets>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|AnyCPU'">
+    <PlatformTargets>x64;arm64</PlatformTargets>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Update="**\*.xaml.cs">
+      <DependentUpon>%(Filename)</DependentUpon>
+    </Compile>
+    <AvaloniaResource Include="**\*.xaml">
+      <SubType>Designer</SubType>
+    </AvaloniaResource>
+    <AvaloniaResource Include="Assets\**" />
+  </ItemGroup>
+  <ItemGroup>
+    <AvaloniaResource Remove="Properties\**" />
+    <AvaloniaXaml Remove="Properties\**" />
+    <Compile Remove="Properties\**" />
+    <EmbeddedResource Remove="Properties\**" />
+    <None Remove="Properties\**" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="VDF.GUI.Tests" />
+    <InternalsVisibleTo Include="VDF.GUI.HeadlessTests" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="ActiproSoftware.Controls.Avalonia" Version="26.2.0" />
+    <PackageReference Include="Avalonia" Version="12.1.6" />
+<PackageReference Include="Avalonia.Desktop" Version="12.1.6" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.6" />
+    <PackageReference Include="DynamicExpresso.Core" Version="2.19.6" />
+    <!-- Held at 12.0.3 (ReactiveUI 23) on purpose, it supports Avalonia 12.1. ReactiveUI.Avalonia 12.1.x
+         brings ReactiveUI 26, which replaces System.Reactive and DynamicData with its own primitives:
+         a migration of every ReactiveCommand<Unit, Unit> (356 build errors in 24 files), not an update. -->
+    <PackageReference Include="ReactiveUI.Avalonia" Version="12.0.3" />
+    <!-- SkiaSharp is pinned ABOVE Avalonia.Skia's transitive 3.119.4 on purpose. 3.x SKStream.Read has no
+         GC.KeepAlive, so while Avalonia reads a whole font file for a synthetic bold/oblique face the
+         finalizer can destroy the native stream mid-copy (AV in libSkiaSharp, #902 / #830). 4.x keeps the
+         wrapper alive for the duration of every native call. Avalonia.Skia 12.1.6 is binary-compatible
+         with 4.156.1 (all 440 member/type references verified). Keep both lines on the same version. -->
+    <PackageReference Include="SkiaSharp" Version="4.156.1" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.156.1" />
+    <PackageReference Include="System.CommandLine" Version="2.0.15" />
+    <PackageReference Include="System.IO.Hashing" Version="11.0.0" />
+    <PackageReference Include="Xaml.Behaviors.Avalonia" Version="12.1.5" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\VDF.Core\VDF.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <AvaloniaResource Update="Assets\Locales\en.json">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </AvaloniaResource>
+    <AvaloniaResource Update="Assets\Locales\de.json">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </AvaloniaResource>
+    <AvaloniaResource Update="Assets\Locales\es.json">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </AvaloniaResource>
+    <AvaloniaResource Update="Assets\Locales\fr.json">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </AvaloniaResource>
+    <AvaloniaResource Update="Assets\Locales\ko.json">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </AvaloniaResource>
+    <AvaloniaResource Update="Assets\Locales\pt.json">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </AvaloniaResource>
+    <AvaloniaResource Update="Assets\Locales\ru.json">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </AvaloniaResource>
+    <AvaloniaResource Update="Assets\Locales\zh-Hans.json">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </AvaloniaResource>
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Update="Views\QualityOrderDialog.xaml.cs">
+      <DependentUpon>QualityOrderDialog.xaml</DependentUpon>
+    </Compile>
+    <Compile Update="Views\DatabaseViewer.xaml.cs">
+      <DependentUpon>DatabaseViewer.xaml</DependentUpon>
+    </Compile>
+    <Compile Update="Views\CustomSelectionView.xaml.cs">
+      <DependentUpon>CustomSelectionView.xaml</DependentUpon>
+    </Compile>
+    <Compile Update="Views\ThumbnailComparer.xaml.cs">
+      <DependentUpon>ThumbnailComparer.xaml</DependentUpon>
+    </Compile>
+  </ItemGroup>
+</Project>
