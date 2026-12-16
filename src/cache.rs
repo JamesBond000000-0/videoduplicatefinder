@@ -3,6 +3,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use crate::probe::EntryKind;
+use crate::thumbnail::ThumbKey;
 
 /// One cached file entry.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +58,15 @@ pub struct CachedSample {
     /// 32x32 gray frame (1024 bytes).
     pub gray: Vec<u8>,
     pub phash: u64,
+}
+
+/// One cached decoded thumbnail frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedThumbnail {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA pixels, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
 }
 
 /// What to do with a file that is already (or not yet) in the cache.
@@ -136,6 +146,16 @@ CREATE TABLE IF NOT EXISTS pdq_samples(
     hash BLOB NOT NULL,
     PRIMARY KEY(path, position)
 );
+CREATE TABLE IF NOT EXISTS thumbnails(
+    path TEXT NOT NULL,
+    mtime INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    at_seconds REAL NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    rgba BLOB NOT NULL,
+    PRIMARY KEY(path, mtime, size, at_seconds)
+);
 "#;
 
 const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps";
@@ -149,6 +169,11 @@ fn decode_words(bytes: &[u8]) -> Vec<u32> {
         .chunks_exact(4)
         .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
+}
+
+/// Thumbnail keys carry milliseconds, the schema stores seconds.
+fn thumb_seconds(key: &ThumbKey) -> f64 {
+    key.at_seconds_millis as f64 / 1000.0
 }
 
 fn row_to_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFile> {
@@ -296,6 +321,7 @@ impl Cache {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM samples WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM pdq_samples WHERE path = ?1", [path])?;
+        tx.execute("DELETE FROM thumbnails WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
         tx.commit()
     }
@@ -417,6 +443,7 @@ impl Cache {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM samples", [])?;
         tx.execute("DELETE FROM pdq_samples", [])?;
+        tx.execute("DELETE FROM thumbnails", [])?;
         tx.execute("DELETE FROM files", [])?;
         tx.commit()
     }
@@ -459,6 +486,91 @@ impl Cache {
             Ok((position, hash))
         })?;
         rows.collect()
+    }
+
+    /// Cached thumbnail for exactly this file state and timestamp, if present.
+    pub fn get_thumbnail(&self, key: &ThumbKey) -> rusqlite::Result<Option<CachedThumbnail>> {
+        self.conn
+            .query_row(
+                "SELECT width, height, rgba FROM thumbnails
+                 WHERE path = ?1 AND mtime = ?2 AND size = ?3 AND at_seconds = ?4",
+                rusqlite::params![key.path, key.mtime, key.size as i64, thumb_seconds(key)],
+                |row| {
+                    Ok(CachedThumbnail {
+                        width: row.get::<_, i64>(0)? as u32,
+                        height: row.get::<_, i64>(1)? as u32,
+                        rgba: row.get(2)?,
+                    })
+                },
+            )
+            .map(Some)
+            .or_else(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+    }
+
+    /// Stores a thumbnail under `key`, replacing the row with the same key.
+    pub fn put_thumbnail(&self, key: &ThumbKey, thumb: &CachedThumbnail) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO thumbnails(path, mtime, size, at_seconds, width, height, rgba)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path, mtime, size, at_seconds) DO UPDATE SET
+               width = excluded.width,
+               height = excluded.height,
+               rgba = excluded.rgba",
+            rusqlite::params![
+                key.path,
+                key.mtime,
+                key.size as i64,
+                thumb_seconds(key),
+                thumb.width,
+                thumb.height,
+                thumb.rgba,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes thumbnails of vanished files or of files whose mtime/size changed;
+    /// returns the number of rows removed. Untracked paths that still exist are kept.
+    pub fn prune_thumbnails(&self) -> rusqlite::Result<usize> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, mtime, size FROM thumbnails")?;
+        let rows: Vec<(String, i64, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut removed = 0usize;
+        for (path, mtime, size) in rows {
+            let stored: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT mtime, size FROM files WHERE path = ?1",
+                    [&path],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map(Some)
+                .or_else(|err| match err {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })?;
+            let stale = !Path::new(&path).exists()
+                || stored.is_some_and(|(file_mtime, file_size)| {
+                    file_mtime != mtime || file_size != size
+                });
+            if stale {
+                tx.execute(
+                    "DELETE FROM thumbnails WHERE path = ?1 AND mtime = ?2 AND size = ?3",
+                    rusqlite::params![path, mtime, size],
+                )?;
+                removed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 }
 
@@ -704,6 +816,58 @@ mod tests {
         assert!(cache.get_file(&present_key).unwrap().is_some());
         assert_eq!(cache.get_file(&gone_key).unwrap(), None);
         assert!(cache.get_samples(&gone_key).unwrap().is_empty());
+    }
+
+    #[test]
+    fn thumbnails_roundtrip_and_respect_the_key() {
+        let (_dir, cache) = temp_cache();
+        let key = ThumbKey { path: "a.mp4".into(), mtime: 1, size: 10, at_seconds_millis: 5000 };
+        assert_eq!(cache.get_thumbnail(&key).unwrap(), None);
+        let thumb = CachedThumbnail { width: 320, height: 180, rgba: vec![7; 320 * 180 * 4] };
+        cache.put_thumbnail(&key, &thumb).unwrap();
+        assert_eq!(cache.get_thumbnail(&key).unwrap(), Some(thumb));
+        let other_mtime = ThumbKey { mtime: 2, ..key };
+        assert_eq!(cache.get_thumbnail(&other_mtime).unwrap(), None);
+    }
+
+    #[test]
+    fn prune_thumbnails_drops_rows_of_changed_files() {
+        let (dir, cache) = temp_cache();
+        let present = dir.path().join("present.mp4");
+        std::fs::write(&present, b"x").unwrap();
+        let key = ThumbKey { path: present.to_string_lossy().into(), mtime: 1, size: 1, at_seconds_millis: 0 };
+        cache.put_thumbnail(&key, &CachedThumbnail { width: 1, height: 1, rgba: vec![0; 4] }).unwrap();
+        assert_eq!(cache.prune_thumbnails().unwrap(), 0);
+        cache.delete_file(&key.path).unwrap();
+        assert_eq!(cache.get_thumbnail(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn prune_thumbnails_drops_rows_when_stored_metadata_differs() {
+        let (dir, cache) = temp_cache();
+        let present = dir.path().join("present.mp4");
+        std::fs::write(&present, b"x").unwrap();
+        let path = present.to_string_lossy().to_string();
+        cache.upsert_file(&file(&path, 1, 1, None)).unwrap();
+        let key = ThumbKey { path: path.clone(), mtime: 1, size: 1, at_seconds_millis: 500 };
+        cache
+            .put_thumbnail(&key, &CachedThumbnail { width: 1, height: 1, rgba: vec![0; 4] })
+            .unwrap();
+        assert_eq!(cache.prune_thumbnails().unwrap(), 0);
+        cache.touch_mtime(&path, 2).unwrap();
+        assert_eq!(cache.prune_thumbnails().unwrap(), 1);
+        assert_eq!(cache.get_thumbnail(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn clear_removes_thumbnails() {
+        let (_dir, cache) = temp_cache();
+        let key = ThumbKey { path: "a.mp4".into(), mtime: 1, size: 1, at_seconds_millis: 0 };
+        cache
+            .put_thumbnail(&key, &CachedThumbnail { width: 1, height: 1, rgba: vec![0; 4] })
+            .unwrap();
+        cache.clear().unwrap();
+        assert_eq!(cache.get_thumbnail(&key).unwrap(), None);
     }
 
     #[test]
