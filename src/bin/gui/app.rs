@@ -83,7 +83,7 @@ impl Profile {
     }
 }
 
-fn human_size(bytes: u64) -> String {
+pub(crate) fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -148,6 +148,8 @@ pub struct GuiApp {
     pub(crate) diff_cache: HashMap<PathBuf, egui::TextureHandle>,
     /// Group whose comparison window is open.
     pub(crate) compare_group: Option<usize>,
+    /// Group whose metadata window is open.
+    pub(crate) metadata_group: Option<usize>,
     pub(crate) compare_zoom: f32,
     /// Per-member pan in UV units, clamped by `clamp_pan`.
     pub(crate) compare_pan: HashMap<PathBuf, egui::Vec2>,
@@ -215,6 +217,7 @@ impl GuiApp {
             thumb_failed: HashMap::new(),
             diff_cache: HashMap::new(),
             compare_group: None,
+            metadata_group: None,
             compare_zoom: 1.0,
             compare_pan: HashMap::new(),
             compare_show_diff: false,
@@ -499,6 +502,11 @@ impl GuiApp {
         self.groups.get(index).map(|group| group.paths.clone())
     }
 
+    /// The scanned entry for `path`, when it is part of the current results.
+    pub(crate) fn entry_for(&self, path: &Path) -> Option<&ScannedEntry> {
+        self.entries.iter().find(|entry| entry.path == path)
+    }
+
     /// Moves the selected files after re-checking that each one is unchanged
     /// since it was scanned, keeps at least one file per group, writes an audit
     /// log and remembers the moves for undo.
@@ -772,6 +780,7 @@ impl GuiApp {
         // so the file operation runs after those borrows end.
         let mut hardlink: Option<(PathBuf, PathBuf)> = None;
         let mut preview_group: Option<usize> = None;
+        let mut metadata_group: Option<usize> = None;
         let scanning = self.scanning;
         let criteria = self.quality_criteria();
         // Effective keeper and best-quality member per group, computed once per
@@ -822,6 +831,15 @@ impl GuiApp {
                                 .clicked()
                             {
                                 preview_group = Some(index);
+                            }
+                            if ui
+                                .button("Metadata")
+                                .on_hover_text(
+                                    "Compare duration, size, codec and other file properties",
+                                )
+                                .clicked()
+                            {
+                                metadata_group = Some(index);
                             }
                         });
                         for (member_index, path) in group.paths.iter().enumerate() {
@@ -948,6 +966,9 @@ impl GuiApp {
             self.compare_zoom = 1.0;
             self.compare_pan.clear();
             self.diff_cache.clear();
+        }
+        if let Some(index) = metadata_group {
+            self.metadata_group = Some(index);
         }
     }
 
@@ -1149,6 +1170,9 @@ impl eframe::App for GuiApp {
 
         if let Some(index) = self.compare_group {
             crate::compare_view::compare_window(self, ui, index);
+        }
+        if let Some(index) = self.metadata_group {
+            crate::metadata_view::metadata_window(self, ui, index);
         }
     }
 
