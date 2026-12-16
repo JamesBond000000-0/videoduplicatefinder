@@ -226,7 +226,7 @@ fn save_then_load_roundtrips() {
 
 #[test]
 fn filter_matches_path_and_size() {
-    let filter = ResultsResultsFilter { path_contains: vec!["clip".into()], path_not_contains: vec!["draft".into()], min_size: Some(10), max_size: Some(100), ..Default::default() };
+    let filter = ResultsFilter { path_contains: vec!["clip".into()], path_not_contains: vec!["draft".into()], min_size: Some(10), max_size: Some(100), ..Default::default() };
     assert!(filter.matches(Path::new("C:/v/clip a.mp4"), 50));
     assert!(!filter.matches(Path::new("C:/v/clip a.mp4"), 5));
     assert!(!filter.matches(Path::new("C:/v/draft clip.mp4"), 50));
@@ -241,7 +241,7 @@ Expected: FAIL(モジュール未定義)。
 
 - [ ] **Step 3: 実装する**
 
-`GuiSettings` は `#[serde(default)]` で未知キーと欠落キーに耐える。`save` は `path.with_extension("json.tmp")` に書いてから `rename` する(原子的)。`load` はファイル無し→(default, None)、パース失敗→(default, Some("設定ファイルを読めませんでした…")), `version > SETTINGS_VERSION` → Some(警告)。`ResultsFilter::matches` はパス文字列を `#[cfg(windows)]` では小文字化して比較する。`GuiApp::new` は `GuiSettings::load` の結果を各フィールドへ適用し、`persist_settings()` で保存する。
+`GuiSettings` は `#[serde(default)]` で未知キーと欠落キーに耐える。`Default` は `version` を `SETTINGS_VERSION` にする。`save` は `path.with_extension("json.tmp")` に書いてから `rename` する(原子的)。`load` はファイル無し→(default, None)、パース失敗→(default, Some("設定ファイルを読めませんでした…")), `version > SETTINGS_VERSION` → Some(警告)。`ResultsFilter::matches` はパス文字列を `#[cfg(windows)]` では小文字化して比較する。`GuiApp::new` は `GuiSettings::load` の結果を各フィールドへ適用し、`persist_settings()` で保存する。
 
 - [ ] **Step 4: テストが通ることを確認する**
 
@@ -379,7 +379,7 @@ git commit -m "feat(core): carry resolution, codec, bitrate and fps through prob
 ### Task 6: 実効キーパーのモデル(U-1c)
 
 **Files:**
-- Modify: `src/selection.rs`, `src/session.rs`(`SessionGroup.keeper`), `src/bin/gui/app.rs`(`keepers: HashMap<usize, PathBuf>`)、`src/bin/gui/results_view.rs`(キーパーのラジオとBESTバッジ。Task 11で作るファイル。このタスクでは既存のグループ表示にラジオを足す)
+- Modify: `src/selection.rs`, `src/session.rs`(`SessionGroup.keeper`), `src/bin/gui/app.rs`(`keepers: HashMap<usize, PathBuf>` と、既存のグループ表示へのキーパーラジオ+BESTバッジ。Task 11 でこの表示は `results_view.rs` へ移る)
 - Test: `src/selection.rs`, `src/session.rs`
 
 **Interfaces:**
@@ -710,7 +710,7 @@ git commit -m "feat(gui): metadata comparison window per duplicate group"
   - `pub enum Column { Path, Size, Duration, Resolution, Codec, Bitrate, Fps, Similarity, Modified }`
   - `impl Column { pub fn label(self) -> &'static str; pub fn visible(self, columns: &ColumnVisibility) -> bool }`
   - `pub enum SortColumn { Group, Path, Size, Duration, Similarity, Modified }`
-  - `pub fn sort_rows(rows: &mut [Row], sort: SortColumn, descending: bool)`(`Row { group_index, path, entry_index }`)
+  - `pub fn sort_rows(rows: &mut [Row], sort: SortColumn, descending: bool)`(`Row { group_index: usize, entry_index: usize, path: PathBuf, entry_size: u64 }`。`Row::test(group_index, path, entry_size)` はテスト用コンストラクタ)
   - `pub fn cell_text(column: Column, entry: &ScannedEntry) -> String`
 
 - [ ] **Step 1: 失敗するテストを書く**
@@ -888,7 +888,7 @@ git commit -m "feat(gui): delta values and dupes-only toggles"
 - Consumes: `HashSet<PathBuf>`
 - Produces:
   - `pub struct SelectionUndoStack { snapshots: Vec<HashSet<PathBuf>>, limit: usize }`(`limit` 既定50)
-  - `impl SelectionUndoStack { pub fn push(&mut self, current: &HashSet<PathBuf>); pub fn undo(&mut self, current: &mut HashSet<PathBuf>) -> bool; pub fn clear(&mut self) }`
+  - `impl SelectionUndoStack { pub fn new(limit: usize) -> Self; pub fn push(&mut self, current: &HashSet<PathBuf>); pub fn undo(&mut self, current: &mut HashSet<PathBuf>) -> bool; pub fn clear(&mut self) }`
 
 - [ ] **Step 1: 失敗するテストを書く**
 
