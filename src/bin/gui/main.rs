@@ -6,6 +6,7 @@
 mod app;
 mod compare_view;
 mod metadata_view;
+mod results_view;
 mod settings_ui;
 mod state;
 

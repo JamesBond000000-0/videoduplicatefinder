@@ -12,13 +12,14 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 anyhow = "1.0.105"
 ort = { version = "2.0.0-rc.15", optional = true, features = ["download-binaries"] }
 eframe = { version = "0.38.1", optional = true, features = ["glow"] }
+egui_extras = { version = "0.38", optional = true, features = [] }
 
 [dev-dependencies]
 tempfile = "3"
 
 [features]
 onnx = ["dep:ort"]
-gui = ["dep:eframe"]
+gui = ["dep:eframe", "dep:egui_extras"]
 
 [[bin]]
 name = "videoduplicate-gui"

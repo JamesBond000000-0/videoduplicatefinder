@@ -9,47 +9,10 @@ use eframe::egui;
 use videoduplicate::probe::EntryKind;
 use videoduplicate::scan::ScannedEntry;
 
-use crate::app::{human_size, GuiApp};
+use crate::app::{format_bitrate, format_timestamp, human_size, GuiApp};
 
 /// One row of the comparison table: the label and one value per member.
 type MetadataRow = (String, Vec<String>);
-
-/// Civil date from days since the Unix epoch (Howard Hinnant's algorithm).
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097); // Day of era: [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // Year of era: [0, 399]
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // Day of year: [0, 365]
-    let mp = (5 * doy + 2) / 153; // Month index with March = 0: [0, 11]
-    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    (if month <= 2 { year + 1 } else { year }, month, day)
-}
-
-/// Formats milliseconds since the Unix epoch as `YYYY-MM-DD HH:MM:SS` (UTC).
-fn format_timestamp(millis: i64) -> String {
-    let seconds = millis.div_euclid(1000);
-    let days = seconds.div_euclid(86_400);
-    let seconds_of_day = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let hour = seconds_of_day / 3_600;
-    let minute = (seconds_of_day % 3_600) / 60;
-    let second = seconds_of_day % 60;
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
-}
-
-/// Bitrate with a unit that keeps the number readable.
-fn format_bitrate(bits_per_second: u64) -> String {
-    if bits_per_second >= 1_000_000 {
-        format!("{:.1} Mbps", bits_per_second as f64 / 1_000_000.0)
-    } else if bits_per_second >= 1_000 {
-        format!("{:.0} kbps", bits_per_second as f64 / 1_000.0)
-    } else {
-        format!("{bits_per_second} bps")
-    }
-}
 
 fn kind_label(kind: EntryKind) -> &'static str {
     match kind {

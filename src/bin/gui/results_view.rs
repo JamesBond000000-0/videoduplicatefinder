@@ -1,0 +1,799 @@
+//! Results table for the duplicate groups: configurable columns, sorting and
+//! compact rows, drawn with `egui_extras::TableBuilder`.
+//!
+//! Every member of every group is one flat row. The group column carries the
+//! group number and its best difference (a separator line opens each group),
+//! the keeper radio and the quality badges live in their own column, and the
+//! group actions (preview, metadata, ignore, details, hardlink) are in the
+//! menu at the start of each group.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use eframe::egui;
+use egui_extras::{Column as TableColumn, TableBuilder};
+
+use videoduplicate::scan::{NearDuplicateGroup, ScannedEntry};
+use videoduplicate::settings::ColumnVisibility;
+
+use crate::app::{format_bitrate, format_timestamp, human_size, GuiApp};
+
+/// Green of the BEST badge, readable on both themes.
+const BEST_COLOR: egui::Color32 = egui::Color32::from_rgb(46, 160, 67);
+
+/// One configurable column of the results table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Path,
+    Size,
+    Duration,
+    Resolution,
+    Codec,
+    Bitrate,
+    Fps,
+    Similarity,
+    Modified,
+}
+
+impl Column {
+    /// Every column, in display order.
+    pub const ALL: [Column; 9] = [
+        Column::Path,
+        Column::Size,
+        Column::Duration,
+        Column::Resolution,
+        Column::Codec,
+        Column::Bitrate,
+        Column::Fps,
+        Column::Similarity,
+        Column::Modified,
+    ];
+
+    /// Header text of the column.
+    pub fn label(self) -> &'static str {
+        match self {
+            Column::Path => "Path",
+            Column::Size => "Size",
+            Column::Duration => "Duration",
+            Column::Resolution => "Resolution",
+            Column::Codec => "Codec",
+            Column::Bitrate => "Bitrate",
+            Column::Fps => "FPS",
+            Column::Similarity => "Similarity",
+            Column::Modified => "Modified",
+        }
+    }
+
+    /// Whether the column is enabled in the saved settings.
+    pub fn visible(self, columns: &ColumnVisibility) -> bool {
+        match self {
+            Column::Path => columns.path,
+            Column::Size => columns.size,
+            Column::Duration => columns.duration,
+            Column::Resolution => columns.resolution,
+            Column::Codec => columns.codec,
+            Column::Bitrate => columns.bitrate,
+            Column::Fps => columns.fps,
+            Column::Similarity => columns.similarity,
+            Column::Modified => columns.modified,
+        }
+    }
+
+    /// The visibility flag itself, for the column menu.
+    fn flag(self, columns: &mut ColumnVisibility) -> &mut bool {
+        match self {
+            Column::Path => &mut columns.path,
+            Column::Size => &mut columns.size,
+            Column::Duration => &mut columns.duration,
+            Column::Resolution => &mut columns.resolution,
+            Column::Codec => &mut columns.codec,
+            Column::Bitrate => &mut columns.bitrate,
+            Column::Fps => &mut columns.fps,
+            Column::Similarity => &mut columns.similarity,
+            Column::Modified => &mut columns.modified,
+        }
+    }
+
+    /// Sort key this column maps to; `None` for columns without an order.
+    fn sort_column(self) -> Option<SortColumn> {
+        match self {
+            Column::Path => Some(SortColumn::Path),
+            Column::Size => Some(SortColumn::Size),
+            Column::Duration => Some(SortColumn::Duration),
+            Column::Similarity => Some(SortColumn::Similarity),
+            Column::Modified => Some(SortColumn::Modified),
+            Column::Resolution | Column::Codec | Column::Bitrate | Column::Fps => None,
+        }
+    }
+
+    /// Width policy of the column in the table.
+    fn table_column(self) -> TableColumn {
+        match self {
+            Column::Path => TableColumn::remainder().at_least(90.0).clip(true),
+            Column::Modified => TableColumn::initial(130.0).at_least(70.0).clip(true),
+            Column::Size | Column::Bitrate => TableColumn::auto().at_least(56.0).clip(true),
+            _ => TableColumn::auto().at_least(44.0).clip(true),
+        }
+    }
+}
+
+/// Column the results are sorted by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortColumn {
+    #[default]
+    Group,
+    Path,
+    Size,
+    Duration,
+    Similarity,
+    Modified,
+}
+
+/// One table row: a member of a duplicate group.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub group_index: usize,
+    /// Index of the member inside its group, in the group's path order.
+    pub entry_index: usize,
+    pub path: PathBuf,
+    pub entry_size: u64,
+    /// Best difference of the group (0..1), for the similarity sort and cell.
+    pub similarity: f32,
+    /// Duration of the member in seconds.
+    pub duration: f64,
+    /// Modification time in milliseconds since the Unix epoch.
+    pub modified_millis: i64,
+}
+
+impl Row {
+    /// Test constructor: only the fields the sorting tests need.
+    #[cfg(test)]
+    pub fn test(group_index: usize, path: impl Into<PathBuf>, entry_size: u64) -> Self {
+        Self {
+            group_index,
+            entry_index: 0,
+            path: path.into(),
+            entry_size,
+            similarity: 0.0,
+            duration: 0.0,
+            modified_millis: 0,
+        }
+    }
+}
+
+/// Sorts rows in place; `descending` flips the chosen column's order.
+pub fn sort_rows(rows: &mut [Row], sort: SortColumn, descending: bool) {
+    rows.sort_by(|a, b| {
+        let ordering = match sort {
+            SortColumn::Group => a
+                .group_index
+                .cmp(&b.group_index)
+                .then(a.entry_index.cmp(&b.entry_index)),
+            SortColumn::Path => a.path.cmp(&b.path),
+            SortColumn::Size => a.entry_size.cmp(&b.entry_size),
+            SortColumn::Duration => cmp_f64(a.duration, b.duration),
+            SortColumn::Similarity => cmp_f64(f64::from(a.similarity), f64::from(b.similarity)),
+            SortColumn::Modified => a.modified_millis.cmp(&b.modified_millis),
+        };
+        let ordering = if descending {
+            ordering.reverse()
+        } else {
+            ordering
+        };
+        // Equal keys keep the table's natural group/member order.
+        ordering.then_with(|| {
+            a.group_index
+                .cmp(&b.group_index)
+                .then(a.entry_index.cmp(&b.entry_index))
+        })
+    });
+}
+
+/// Total order on floats: NaN counts as equal.
+fn cmp_f64(a: f64, b: f64) -> Ordering {
+    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+}
+
+/// Text of one column for one scanned entry; unknown values are "-".
+pub fn cell_text(column: Column, entry: &ScannedEntry) -> String {
+    match column {
+        Column::Path => entry.path.display().to_string(),
+        Column::Size => human_size(entry.size),
+        Column::Duration => format!("{:.1}s", entry.duration),
+        Column::Resolution => match (entry.width, entry.height) {
+            (Some(width), Some(height)) => format!("{width}x{height}"),
+            _ => "-".to_string(),
+        },
+        Column::Codec => entry.codec.clone().unwrap_or_else(|| "-".to_string()),
+        Column::Bitrate => entry
+            .bitrate
+            .map(format_bitrate)
+            .unwrap_or_else(|| "-".to_string()),
+        Column::Fps => entry
+            .fps
+            .map(|fps| format!("{fps:.2}"))
+            .unwrap_or_else(|| "-".to_string()),
+        // Similarity is a property of the group, not of one file: the table
+        // renders it from the row.
+        Column::Similarity => "-".to_string(),
+        // 0 is the scan's sentinel for a missing modification time.
+        Column::Modified => {
+            if entry.mtime == 0 {
+                "-".to_string()
+            } else {
+                format_timestamp(entry.mtime)
+            }
+        }
+    }
+}
+
+/// Cell text of a row: entry columns come from [`cell_text`], the similarity
+/// column from the group's difference.
+fn row_cell_text(row: &Row, column: Column, entry: Option<&ScannedEntry>) -> String {
+    match column {
+        Column::Similarity => format!("{:.2}%", f64::from(row.similarity) * 100.0),
+        _ => entry.map_or_else(|| "-".to_string(), |entry| cell_text(column, entry)),
+    }
+}
+
+/// Flat rows of the current results, in group/member order.
+fn build_rows(app: &GuiApp) -> Vec<Row> {
+    let entries_by_path: HashMap<&Path, &ScannedEntry> = app
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_path(), entry))
+        .collect();
+    let mut rows = Vec::new();
+    for (group_index, group) in app.groups.iter().enumerate() {
+        for (entry_index, path) in group.paths.iter().enumerate() {
+            let entry = entries_by_path.get(path.as_path()).copied();
+            rows.push(Row {
+                group_index,
+                entry_index,
+                path: path.clone(),
+                entry_size: entry.map_or(0, |entry| entry.size),
+                similarity: group.difference,
+                duration: entry.map_or(0.0, |entry| entry.duration),
+                modified_millis: entry.map_or(0, |entry| entry.mtime),
+            });
+        }
+    }
+    rows
+}
+
+/// Draws the duplicates section: column toolbar and results table.
+pub fn results_section(app: &mut GuiApp, ui: &mut egui::Ui) {
+    egui::CollapsingHeader::new(format!("Duplicates ({})", app.groups.len()))
+        .default_open(true)
+        .show(ui, |ui| results_body(app, ui));
+}
+
+fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
+    if app.groups.is_empty() && !app.scanning {
+        ui.label("No near-duplicates found.");
+        ui.label("Try another folder, or enable Partial clips.");
+    }
+
+    column_toolbar(app, ui);
+
+    if app.groups.is_empty() {
+        return;
+    }
+
+    let mut rows = build_rows(app);
+    sort_rows(&mut rows, app.sort_column, app.sort_descending);
+
+    let effective = app.effective_keepers();
+    let best_members = app.best_members();
+    let columns = app.settings.columns.clone();
+    let compact = app.settings.compact_rows;
+    let scanning = app.scanning;
+    let selected = &app.selected;
+    let groups = &app.groups;
+    let entries_by_path: HashMap<&Path, &ScannedEntry> = app
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_path(), entry))
+        .collect();
+    let active_sort = app.sort_column;
+    let descending = app.sort_descending;
+
+    // Clicks are collected while the table borrows the app and applied once
+    // it is done, so no closure has to hold a mutable borrow of the app.
+    let mut sort_click: Option<SortColumn> = None;
+    let mut selection_toggles: Vec<(PathBuf, bool)> = Vec::new();
+    let mut keeper_picks: Vec<(usize, PathBuf)> = Vec::new();
+    let mut actions = GroupActions::default();
+
+    let row_height = if compact { 18.0 } else { 26.0 };
+    let mut table = TableBuilder::new(ui)
+        .id_salt("results_table")
+        .striped(true)
+        .resizable(true)
+        .vscroll(false)
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        // Select and keeper/badges.
+        .column(TableColumn::exact(18.0))
+        .column(TableColumn::exact(104.0))
+        // Group label, actions and the separator between groups.
+        .column(TableColumn::initial(180.0).at_least(120.0).clip(true));
+    for column in Column::ALL {
+        if column.visible(&columns) {
+            table = table.column(column.table_column());
+        }
+    }
+    table
+        .header(20.0, |mut header| {
+            header.col(|_ui| {});
+            header.col(|ui| {
+                ui.small("Keep");
+            });
+            header.col(|ui| {
+                if sort_header(ui, "Group", SortColumn::Group, active_sort, descending) {
+                    sort_click = Some(SortColumn::Group);
+                }
+            });
+            for column in Column::ALL {
+                if !column.visible(&columns) {
+                    continue;
+                }
+                header.col(|ui| match column.sort_column() {
+                    Some(sort) => {
+                        if sort_header(ui, column.label(), sort, active_sort, descending) {
+                            sort_click = Some(sort);
+                        }
+                    }
+                    None => {
+                        ui.small(column.label());
+                    }
+                });
+            }
+        })
+        .body(|body| {
+            let mut previous_group: Option<usize> = None;
+            body.rows(row_height, rows.len(), |mut row| {
+                let data = &rows[row.index()];
+                let group_changed =
+                    previous_group.is_some_and(|group| group != data.group_index);
+                let first_of_group = previous_group != Some(data.group_index);
+                previous_group = Some(data.group_index);
+                // A line opens every group but the first.
+                row.set_overline(group_changed);
+
+                let keeper = effective
+                    .get(data.group_index)
+                    .and_then(|keeper| keeper.as_deref());
+                let is_keeper = keeper == Some(data.path.as_path());
+                let is_best = best_members.get(data.group_index).copied().flatten()
+                    == Some(data.entry_index);
+
+                row.col(|ui| {
+                    let mut checked = selected.contains(&data.path);
+                    if ui.checkbox(&mut checked, "").changed() {
+                        selection_toggles.push((data.path.clone(), checked));
+                    }
+                });
+                row.col(|ui| {
+                    if ui
+                        .radio(is_keeper, "")
+                        .on_hover_text("Keep this copy; never move it")
+                        .clicked()
+                    {
+                        keeper_picks.push((data.group_index, data.path.clone()));
+                    }
+                    if is_keeper {
+                        ui.small("KEEP");
+                    }
+                    if is_best {
+                        ui.label(
+                            egui::RichText::new("BEST")
+                                .small()
+                                .strong()
+                                .color(BEST_COLOR),
+                        )
+                        .on_hover_text("Best quality with the current quality order");
+                    }
+                });
+                row.col(|ui| {
+                    ui.small(format!("Group {}", data.group_index + 1));
+                    ui.small(format!("· {:.2}%", f64::from(data.similarity) * 100.0));
+                    if first_of_group {
+                        group_menu(
+                            ui,
+                            data.group_index,
+                            groups,
+                            &entries_by_path,
+                            keeper,
+                            scanning,
+                            &mut actions,
+                        );
+                    }
+                });
+                for column in Column::ALL {
+                    if !column.visible(&columns) {
+                        continue;
+                    }
+                    row.col(|ui| {
+                        let entry = entries_by_path.get(data.path.as_path()).copied();
+                        match column {
+                            Column::Path => path_cell(ui, &data.path),
+                            _ => text_cell(ui, row_cell_text(data, column, entry)),
+                        }
+                    });
+                }
+            });
+        });
+
+    if let Some(clicked) = sort_click {
+        if app.sort_column == clicked {
+            app.sort_descending = !app.sort_descending;
+        } else {
+            app.sort_column = clicked;
+            app.sort_descending = false;
+        }
+    }
+    for (path, checked) in selection_toggles {
+        if checked {
+            app.selected.insert(path);
+        } else {
+            app.selected.remove(&path);
+        }
+    }
+    for (group_index, path) in keeper_picks {
+        app.keepers.insert(group_index, path);
+    }
+    if let Some(pair) = actions.hardlink {
+        app.pending_hardlink = Some(pair);
+    }
+    if let Some(index) = actions.ignore {
+        app.ignore_group(index);
+    }
+    if let Some(index) = actions.preview {
+        // Fresh comparison state for the newly opened group.
+        app.compare_group = Some(index);
+        app.compare_zoom = 1.0;
+        app.compare_pan.clear();
+        app.diff_cache.clear();
+    }
+    if let Some(index) = actions.metadata {
+        app.metadata_group = Some(index);
+    }
+}
+
+/// Gear menu that toggles the visible columns (and compact rows), saving the
+/// settings when anything changes.
+fn column_toolbar(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let mut columns = app.settings.columns.clone();
+    let mut compact = app.settings.compact_rows;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.menu_button("⚙ Columns", |ui| {
+            ui.set_min_width(180.0);
+            for column in Column::ALL {
+                changed |= ui
+                    .checkbox(column.flag(&mut columns), column.label())
+                    .changed();
+            }
+            ui.separator();
+            changed |= ui.checkbox(&mut compact, "Compact rows").changed();
+        });
+    });
+    if changed {
+        app.settings.columns = columns;
+        app.settings.compact_rows = compact;
+        app.persist_settings();
+    }
+}
+
+/// Clickable header cell: shows the sort arrow of the active column and
+/// reports whether it was clicked.
+fn sort_header(
+    ui: &mut egui::Ui,
+    label: &str,
+    sort: SortColumn,
+    active: SortColumn,
+    descending: bool,
+) -> bool {
+    let is_active = active == sort;
+    let arrow = if is_active {
+        if descending { " ▼" } else { " ▲" }
+    } else {
+        ""
+    };
+    let response = ui.add(
+        egui::Button::new(egui::RichText::new(format!("{label}{arrow}")).small()).frame(false),
+    );
+    response
+        .on_hover_text("Sort by this column; click again to reverse")
+        .clicked()
+}
+
+/// One text cell: small font, truncated instead of wrapping, with the full
+/// text as a tooltip when it does not fit.
+fn text_cell(ui: &mut egui::Ui, text: String) {
+    ui.add(
+        egui::Label::new(egui::RichText::new(text).small())
+            .truncate()
+            .show_tooltip_when_elided(true),
+    );
+}
+
+/// The path column shows the file name; the full path is the tooltip (a
+/// truncated path would hide the most identifying part).
+fn path_cell(ui: &mut egui::Ui, path: &Path) {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    ui.add(
+        egui::Label::new(egui::RichText::new(name).small().monospace())
+            .truncate()
+            .show_tooltip_when_elided(false),
+    )
+    .on_hover_text(path.display().to_string());
+}
+
+/// Group actions chosen in a row menu, applied after the table is drawn.
+#[derive(Default)]
+struct GroupActions {
+    ignore: Option<usize>,
+    preview: Option<usize>,
+    metadata: Option<usize>,
+    hardlink: Option<(PathBuf, PathBuf)>,
+}
+
+/// The "⋯" menu of one group: window openers, ignore, member details and the
+/// hardlink replacement buttons.
+fn group_menu(
+    ui: &mut egui::Ui,
+    group_index: usize,
+    groups: &[NearDuplicateGroup],
+    entries_by_path: &HashMap<&Path, &ScannedEntry>,
+    keeper: Option<&Path>,
+    scanning: bool,
+    actions: &mut GroupActions,
+) {
+    ui.menu_button("⋯", |ui| {
+        ui.set_min_width(380.0);
+        if ui.button("Preview").clicked() {
+            actions.preview = Some(group_index);
+            ui.close();
+        }
+        if ui.button("Metadata").clicked() {
+            actions.metadata = Some(group_index);
+            ui.close();
+        }
+        if ui.button("Not a duplicate").clicked() {
+            actions.ignore = Some(group_index);
+            ui.close();
+        }
+        let Some(group) = groups.get(group_index) else {
+            return;
+        };
+        ui.separator();
+        for path in &group.paths {
+            match entries_by_path.get(path.as_path()) {
+                Some(entry) => ui.monospace(format!(
+                    "{:.1}s  {}  {} sample(s)",
+                    entry.duration,
+                    human_size(entry.size),
+                    entry.samples.len()
+                )),
+                None => ui.monospace(format!("{}  (not in the scan results)", path.display())),
+            };
+        }
+        for x in 0..group.paths.len() {
+            for y in x + 1..group.paths.len() {
+                let (Some(a), Some(b)) = (
+                    entries_by_path.get(group.paths[x].as_path()),
+                    entries_by_path.get(group.paths[y].as_path()),
+                ) else {
+                    continue;
+                };
+                if let (Some(fa), Some(fb)) = (a.samples.first(), b.samples.first()) {
+                    ui.monospace(format!(
+                        "pair {}-{}: gray diff {:.2}%, pHash hamming {}",
+                        x + 1,
+                        y + 1,
+                        videoduplicate::fingerprint::percentage_difference(&fa.gray, &fb.gray)
+                            * 100.0,
+                        (fa.phash ^ fb.phash).count_ones()
+                    ));
+                }
+            }
+        }
+        // The effective keeper is never replaced.
+        let Some(keeper) = keeper else {
+            return;
+        };
+        ui.separator();
+        for member in &group.paths {
+            if member.as_path() == keeper {
+                continue;
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    member
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| member.display().to_string()),
+                );
+                let button = ui.add_enabled(
+                    !scanning,
+                    egui::Button::new("Replace with hardlink to keeper"),
+                );
+                let button = if scanning {
+                    button.on_disabled_hover_text("Wait for the scan to finish")
+                } else {
+                    button.on_hover_text(format!(
+                        "{} becomes a hardlink to {}",
+                        member.display(),
+                        keeper.display()
+                    ))
+                };
+                if button.clicked() {
+                    actions.hardlink = Some((keeper.to_path_buf(), member.clone()));
+                    ui.close();
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use videoduplicate::probe::EntryKind;
+    use videoduplicate::settings::ColumnVisibility;
+
+    /// A scanned entry with every optional attribute unset.
+    fn entry(path: &str) -> ScannedEntry {
+        ScannedEntry {
+            path: PathBuf::from(path),
+            kind: EntryKind::Video,
+            duration: 0.0,
+            samples: Vec::new(),
+            too_dark: false,
+            audio_fingerprint: None,
+            size: 0,
+            mtime: 0,
+            width: None,
+            height: None,
+            bitrate: None,
+            codec: None,
+            fps: None,
+        }
+    }
+
+    #[test]
+    fn sorting_by_size_is_numeric_not_lexical() {
+        let mut rows = vec![
+            Row::test(0, "a", 1000),
+            Row::test(1, "b", 900),
+            Row::test(2, "c", 100_000),
+        ];
+        sort_rows(&mut rows, SortColumn::Size, false);
+        let sizes: Vec<u64> = rows.iter().map(|row| row.entry_size).collect();
+        assert_eq!(sizes, vec![900, 1000, 100_000]);
+    }
+
+    #[test]
+    fn sorting_descending_reverses() {
+        let mut rows = vec![Row::test(0, "a", 1), Row::test(1, "b", 2)];
+        sort_rows(&mut rows, SortColumn::Size, true);
+        assert_eq!(rows[0].entry_size, 2);
+    }
+
+    #[test]
+    fn missing_resolution_renders_as_dash() {
+        let entry = entry("a.mp4");
+        assert_eq!(cell_text(Column::Resolution, &entry), "-");
+    }
+
+    #[test]
+    fn missing_attributes_render_as_dash() {
+        let entry = entry("a.mp4");
+        assert_eq!(cell_text(Column::Codec, &entry), "-");
+        assert_eq!(cell_text(Column::Bitrate, &entry), "-");
+        assert_eq!(cell_text(Column::Fps, &entry), "-");
+        // 0 is the scan's sentinel for an unknown modification time.
+        assert_eq!(cell_text(Column::Modified, &entry), "-");
+        // Similarity is a group value, rendered from the row, not the entry.
+        assert_eq!(cell_text(Column::Similarity, &entry), "-");
+    }
+
+    #[test]
+    fn known_attributes_render_formatted() {
+        let mut entry = entry("a.mp4");
+        entry.size = 2048;
+        entry.duration = 12.34;
+        entry.width = Some(1920);
+        entry.height = Some(1080);
+        entry.codec = Some("h264".to_string());
+        entry.bitrate = Some(4_000_000);
+        entry.fps = Some(29.97);
+        entry.mtime = 1_000;
+        assert_eq!(cell_text(Column::Path, &entry), "a.mp4");
+        assert_eq!(cell_text(Column::Size, &entry), "2.0 KB");
+        assert_eq!(cell_text(Column::Duration, &entry), "12.3s");
+        assert_eq!(cell_text(Column::Resolution, &entry), "1920x1080");
+        assert_eq!(cell_text(Column::Codec, &entry), "h264");
+        assert_eq!(cell_text(Column::Bitrate, &entry), "4.0 Mbps");
+        assert_eq!(cell_text(Column::Fps, &entry), "29.97");
+        assert_ne!(cell_text(Column::Modified, &entry), "-");
+    }
+
+    #[test]
+    fn every_column_has_a_unique_label() {
+        let labels: Vec<&str> = Column::ALL.iter().map(|column| column.label()).collect();
+        let unique: std::collections::HashSet<&&str> = labels.iter().collect();
+        assert_eq!(labels.len(), 9);
+        assert_eq!(unique.len(), labels.len());
+    }
+
+    #[test]
+    fn column_visibility_reads_the_settings() {
+        let mut columns = ColumnVisibility::default();
+        assert!(Column::Path.visible(&columns));
+        assert!(Column::Codec.visible(&columns));
+        columns.codec = false;
+        assert!(!Column::Codec.visible(&columns));
+        assert!(Column::Size.visible(&columns));
+    }
+
+    #[test]
+    fn sorting_by_path_is_lexical() {
+        let mut rows = vec![Row::test(0, "b.mp4", 1), Row::test(0, "a.mp4", 2)];
+        sort_rows(&mut rows, SortColumn::Path, false);
+        let paths: Vec<String> = rows
+            .iter()
+            .map(|row| row.path.display().to_string())
+            .collect();
+        assert_eq!(paths, vec!["a.mp4", "b.mp4"]);
+    }
+
+    #[test]
+    fn sorting_by_group_orders_groups_then_members() {
+        let mut rows = vec![
+            Row {
+                group_index: 1,
+                entry_index: 1,
+                ..Row::test(1, "c", 0)
+            },
+            Row {
+                group_index: 0,
+                entry_index: 0,
+                ..Row::test(0, "a", 0)
+            },
+            Row {
+                group_index: 1,
+                entry_index: 0,
+                ..Row::test(1, "b", 0)
+            },
+        ];
+        sort_rows(&mut rows, SortColumn::Group, false);
+        let keys: Vec<(usize, usize)> = rows
+            .iter()
+            .map(|row| (row.group_index, row.entry_index))
+            .collect();
+        assert_eq!(keys, vec![(0, 0), (1, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn similarity_sort_uses_the_group_difference() {
+        let mut rows = vec![
+            Row {
+                similarity: 0.9,
+                ..Row::test(0, "a", 0)
+            },
+            Row {
+                similarity: 0.1,
+                ..Row::test(1, "b", 0)
+            },
+        ];
+        sort_rows(&mut rows, SortColumn::Similarity, false);
+        assert_eq!(rows[0].similarity, 0.1);
+    }
+}

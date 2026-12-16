@@ -9,6 +9,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::compare_view::{ThumbFrame, ThumbMessage, ThumbRequest};
+use crate::results_view::SortColumn;
 use videoduplicate::cache::Cache;
 use videoduplicate::config::Config;
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
@@ -98,6 +99,43 @@ pub(crate) fn human_size(bytes: u64) -> String {
     }
 }
 
+/// Civil date from days since the Unix epoch (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097); // Day of era: [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // Year of era: [0, 399]
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // Day of year: [0, 365]
+    let mp = (5 * doy + 2) / 153; // Month index with March = 0: [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// Formats milliseconds since the Unix epoch as `YYYY-MM-DD HH:MM:SS` (UTC).
+pub(crate) fn format_timestamp(millis: i64) -> String {
+    let seconds = millis.div_euclid(1000);
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+/// Bitrate with a unit that keeps the number readable.
+pub(crate) fn format_bitrate(bits_per_second: u64) -> String {
+    if bits_per_second >= 1_000_000 {
+        format!("{:.1} Mbps", bits_per_second as f64 / 1_000_000.0)
+    } else if bits_per_second >= 1_000 {
+        format!("{:.0} kbps", bits_per_second as f64 / 1_000.0)
+    } else {
+        format!("{bits_per_second} bps")
+    }
+}
+
 /// Starts the thumbnail worker: it opens its own cache connection and decodes
 /// frames with ffmpeg, so the UI thread never blocks on either.
 fn spawn_thumb_worker(db: PathBuf, requests: Receiver<ThumbRequest>, out: Sender<ThumbMessage>) {
@@ -112,20 +150,23 @@ pub struct GuiApp {
     settings_path: PathBuf,
     config: Config,
     profile: Profile,
-    entries: Vec<ScannedEntry>,
-    groups: Vec<NearDuplicateGroup>,
+    pub(crate) entries: Vec<ScannedEntry>,
+    pub(crate) groups: Vec<NearDuplicateGroup>,
     partial_groups: Vec<PartialClipGroup>,
-    selected: HashSet<PathBuf>,
+    pub(crate) selected: HashSet<PathBuf>,
     /// Explicit keeper per group index; groups without an entry use the
     /// best-quality member (or the first path when nothing is known).
-    keepers: HashMap<usize, PathBuf>,
+    pub(crate) keepers: HashMap<usize, PathBuf>,
+    /// Results-table sort key and direction.
+    pub(crate) sort_column: SortColumn,
+    pub(crate) sort_descending: bool,
     status: String,
     settings_warning: Option<String>,
-    scanning: bool,
+    pub(crate) scanning: bool,
     scan_rx: Option<Receiver<Result<ScanPayload, String>>>,
     confirm_move: bool,
     pub(crate) last_moves: Vec<MoveRecord>,
-    pending_hardlink: Option<(PathBuf, PathBuf)>,
+    pub(crate) pending_hardlink: Option<(PathBuf, PathBuf)>,
     session_path: String,
     pub(crate) dark_mode: bool,
     pub(crate) dark_mode_preference: Option<bool>,
@@ -195,6 +236,8 @@ impl GuiApp {
             partial_groups: Vec::new(),
             selected: HashSet::new(),
             keepers: HashMap::new(),
+            sort_column: SortColumn::Group,
+            sort_descending: false,
             status: "Ready".to_string(),
             settings_warning: warning,
             scanning: false,
@@ -651,7 +694,7 @@ impl GuiApp {
         }
     }
 
-    fn ignore_group(&mut self, index: usize) {
+    pub(crate) fn ignore_group(&mut self, index: usize) {
         let Some(group) = self.groups.get(index) else {
             return;
         };
@@ -756,7 +799,7 @@ impl GuiApp {
 
     /// Effective keeper of every group: the explicit choice when set, else the
     /// best-quality member, else the first path.
-    fn effective_keepers(&self) -> Vec<Option<PathBuf>> {
+    pub(crate) fn effective_keepers(&self) -> Vec<Option<PathBuf>> {
         let criteria = self.quality_criteria();
         self.groups
             .iter()
@@ -774,202 +817,18 @@ impl GuiApp {
             .collect()
     }
 
-    fn duplicates_section(&mut self, ui: &mut egui::Ui) {
-        let mut ignore_group: Option<usize> = None;
-        // Deferred hardlink request: the list closures only borrow self fields,
-        // so the file operation runs after those borrows end.
-        let mut hardlink: Option<(PathBuf, PathBuf)> = None;
-        let mut preview_group: Option<usize> = None;
-        let mut metadata_group: Option<usize> = None;
-        let scanning = self.scanning;
+    /// Index (inside the group's path list) of the best-quality member of
+    /// every group, for the BEST badge.
+    pub(crate) fn best_members(&self) -> Vec<Option<usize>> {
         let criteria = self.quality_criteria();
-        // Effective keeper and best-quality member per group, computed once per
-        // frame: the row widgets only mutate the explicit overrides.
-        let effective = self.effective_keepers();
-        let best_members: Vec<Option<usize>> = self
-            .groups
+        self.groups
             .iter()
             .map(|group| {
                 let facts: Vec<MediaFacts> =
                     group.paths.iter().map(|path| self.facts_for(path)).collect();
                 criteria.best_index(&facts)
             })
-            .collect();
-        egui::CollapsingHeader::new(format!("Duplicates ({})", self.groups.len()))
-            .default_open(true)
-            .show(ui, |ui| {
-                if self.groups.is_empty() && !self.scanning {
-                    ui.label("No near-duplicates found.");
-                    ui.label("Try another folder, or enable Partial clips.");
-                }
-                // Disjoint field borrows so the row closures can mutate the
-                // selection and the keeper overrides.
-                let groups = &self.groups;
-                let selected = &mut self.selected;
-                let entries = &self.entries;
-                let keepers = &mut self.keepers;
-                for (index, group) in groups.iter().enumerate() {
-                    let keeper = effective[index].as_deref();
-                    let best = best_members[index];
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.strong(format!(
-                                "Group {} - best difference {:.2}%",
-                                index + 1,
-                                group.difference * 100.0
-                            ));
-                            if ui
-                                .button("Not a duplicate")
-                                .on_hover_text("Never report this group again")
-                                .clicked()
-                            {
-                                ignore_group = Some(index);
-                            }
-                            if ui
-                                .button("Preview")
-                                .on_hover_text("Compare the members' thumbnails side by side")
-                                .clicked()
-                            {
-                                preview_group = Some(index);
-                            }
-                            if ui
-                                .button("Metadata")
-                                .on_hover_text(
-                                    "Compare duration, size, codec and other file properties",
-                                )
-                                .clicked()
-                            {
-                                metadata_group = Some(index);
-                            }
-                        });
-                        for (member_index, path) in group.paths.iter().enumerate() {
-                            let mut checked = selected.contains(path);
-                            let name = path
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string());
-                            ui.horizontal(|ui| {
-                                // One keeper per group: the radio picks the copy
-                                // that is never moved.
-                                if ui
-                                    .radio(keeper == Some(path.as_path()), "Keep")
-                                    .on_hover_text("Keep this copy; never move it")
-                                    .clicked()
-                                {
-                                    keepers.insert(index, path.clone());
-                                }
-                                if ui
-                                    .checkbox(&mut checked, name)
-                                    .on_hover_text(path.display().to_string())
-                                    .changed()
-                                {
-                                    if checked {
-                                        selected.insert(path.clone());
-                                    } else {
-                                        selected.remove(path);
-                                    }
-                                }
-                                if best == Some(member_index) {
-                                    ui.label(
-                                        egui::RichText::new("BEST")
-                                            .small()
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(46, 160, 67)),
-                                    )
-                                    .on_hover_text("Best quality with the current quality order");
-                                }
-                            });
-                        }
-                        ui.collapsing("Details", |ui| {
-                            for path in &group.paths {
-                                if let Some(entry) = entries.iter().find(|entry| &entry.path == path) {
-                                    ui.monospace(format!(
-                                        "{:.1}s  {}  {} sample(s)",
-                                        entry.duration,
-                                        human_size(entry.size),
-                                        entry.samples.len()
-                                    ));
-                                }
-                            }
-                            for x in 0..group.paths.len() {
-                                for y in x + 1..group.paths.len() {
-                                    let (Some(a), Some(b)) = (
-                                        entries.iter().find(|entry| entry.path == group.paths[x]),
-                                        entries.iter().find(|entry| entry.path == group.paths[y]),
-                                    ) else {
-                                        continue;
-                                    };
-                                    if let (Some(fa), Some(fb)) =
-                                        (a.samples.first(), b.samples.first())
-                                    {
-                                        ui.monospace(format!(
-                                            "pair {}-{}: gray diff {:.2}%, pHash hamming {}",
-                                            x + 1,
-                                            y + 1,
-                                            videoduplicate::fingerprint::percentage_difference(
-                                                &fa.gray, &fb.gray
-                                            ) * 100.0,
-                                            (fa.phash ^ fb.phash).count_ones()
-                                        ));
-                                    }
-                                }
-                            }
-                            // The effective keeper is never replaced.
-                            if let Some(keeper) = keeper {
-                                ui.separator();
-                                for member in &group.paths {
-                                    if member.as_path() == keeper {
-                                        continue;
-                                    }
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            member
-                                                .file_name()
-                                                .map(|name| name.to_string_lossy().into_owned())
-                                                .unwrap_or_else(|| member.display().to_string()),
-                                        );
-                                        let button = ui.add_enabled(
-                                            !scanning,
-                                            egui::Button::new("Replace with hardlink to keeper"),
-                                        );
-                                        let button = if scanning {
-                                            button.on_disabled_hover_text(
-                                                "Wait for the scan to finish",
-                                            )
-                                        } else {
-                                            button.on_hover_text(format!(
-                                                "{} becomes a hardlink to {}",
-                                                member.display(),
-                                                keeper.display()
-                                            ))
-                                        };
-                                        if button.clicked() {
-                                            hardlink =
-                                                Some((keeper.to_path_buf(), member.clone()));
-                                        }
-                                    });
-                                }
-                            }
-                        });
-                    });
-                }
-            });
-        if let Some(pair) = hardlink {
-            self.pending_hardlink = Some(pair);
-        }
-        if let Some(index) = ignore_group {
-            self.ignore_group(index);
-        }
-        if let Some(index) = preview_group {
-            // Fresh comparison state for the newly opened group.
-            self.compare_group = Some(index);
-            self.compare_zoom = 1.0;
-            self.compare_pan.clear();
-            self.diff_cache.clear();
-        }
-        if let Some(index) = metadata_group {
-            self.metadata_group = Some(index);
-        }
+            .collect()
     }
 
     fn partial_section(&self, ui: &mut egui::Ui) {
@@ -1162,7 +1021,7 @@ impl eframe::App for GuiApp {
         self.show_settings_window();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            self.duplicates_section(ui);
+            crate::results_view::results_section(self, ui);
             if self.config.enable_partial_clip_detection {
                 self.partial_section(ui);
             }
