@@ -158,8 +158,9 @@ CREATE TABLE IF NOT EXISTS ignored_pairs(
 CREATE TABLE IF NOT EXISTS pdq_samples(
     path TEXT NOT NULL,
     position REAL NOT NULL,
+    rotation INTEGER NOT NULL DEFAULT 0,
     hash BLOB NOT NULL,
-    PRIMARY KEY(path, position)
+    PRIMARY KEY(path, position, rotation)
 );
 CREATE TABLE IF NOT EXISTS pdq_files(
     path TEXT PRIMARY KEY,
@@ -194,6 +195,18 @@ fn decode_words(bytes: &[u8]) -> Vec<u32> {
         .chunks_exact(4)
         .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
+}
+
+fn encode_pdq_hash(hash: &[u64; 4]) -> Vec<u8> {
+    hash.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+fn decode_pdq_hash(bytes: &[u8]) -> [u64; 4] {
+    let mut hash = [0u64; 4];
+    for (i, chunk) in bytes.chunks_exact(8).take(4).enumerate() {
+        hash[i] = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+    }
+    hash
 }
 
 /// Thumbnail keys carry milliseconds, the schema stores seconds.
@@ -281,6 +294,26 @@ impl Cache {
                     [],
                 )?;
             }
+        }
+        // `pdq_samples` gained a rotation column: rebuild the table once,
+        // keeping every old hash at rotation 0.
+        if !has_column(&conn, "pdq_samples", "rotation")? {
+            conn.execute_batch(
+                "BEGIN;
+                 DROP TABLE IF EXISTS pdq_samples_new;
+                 CREATE TABLE pdq_samples_new(
+                     path TEXT NOT NULL,
+                     position REAL NOT NULL,
+                     rotation INTEGER NOT NULL DEFAULT 0,
+                     hash BLOB NOT NULL,
+                     PRIMARY KEY(path, position, rotation)
+                 );
+                 INSERT INTO pdq_samples_new(path, position, rotation, hash)
+                     SELECT path, position, 0, hash FROM pdq_samples;
+                 DROP TABLE pdq_samples;
+                 ALTER TABLE pdq_samples_new RENAME TO pdq_samples;
+                 COMMIT;",
+            )?;
         }
         Ok(Self {
             conn,
@@ -505,7 +538,7 @@ impl Cache {
         Ok(())
     }
 
-    /// Replaces all PDQ hashes of `path`.
+    /// Replaces all PDQ hashes of `path` with rotation-0 hashes.
     pub fn put_pdq_samples(
         &mut self,
         path: &str,
@@ -514,28 +547,58 @@ impl Cache {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM pdq_samples WHERE path = ?1", [path])?;
         {
-            let mut stmt = tx
-                .prepare("INSERT INTO pdq_samples(path, position, hash) VALUES (?1, ?2, ?3)")?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO pdq_samples(path, position, rotation, hash) VALUES (?1, ?2, 0, ?3)",
+            )?;
             for (position, hash) in samples {
-                let bytes: Vec<u8> = hash.iter().flat_map(|word| word.to_le_bytes()).collect();
-                stmt.execute(rusqlite::params![path, position, bytes])?;
+                stmt.execute(rusqlite::params![path, position, encode_pdq_hash(hash)])?;
             }
         }
         tx.commit()
     }
 
+    /// Rotation-0 hashes of `path`, ordered by position.
     pub fn get_pdq_samples(&self, path: &str) -> rusqlite::Result<Vec<(f64, [u64; 4])>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT position, hash FROM pdq_samples WHERE path = ?1 ORDER BY position")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT position, hash FROM pdq_samples WHERE path = ?1 AND rotation = 0 ORDER BY position",
+        )?;
         let rows = stmt.query_map([path], |row| {
             let position: f64 = row.get(0)?;
             let bytes: Vec<u8> = row.get(1)?;
-            let mut hash = [0u64; 4];
-            for (i, chunk) in bytes.chunks_exact(8).take(4).enumerate() {
-                hash[i] = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
-            }
-            Ok((position, hash))
+            Ok((position, decode_pdq_hash(&bytes)))
+        })?;
+        rows.collect()
+    }
+
+    /// Stores one hash for one (position, rotation), replacing that row.
+    pub fn put_pdq_sample(
+        &self,
+        path: &str,
+        position: f64,
+        rotation: u32,
+        hash: [u64; 4],
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO pdq_samples(path, position, rotation, hash) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(path, position, rotation) DO UPDATE SET hash = excluded.hash",
+            rusqlite::params![path, position, rotation, encode_pdq_hash(&hash)],
+        )?;
+        Ok(())
+    }
+
+    /// Every stored hash as (position, rotation, hash), ordered by position and rotation.
+    pub fn get_pdq_samples_rotated(
+        &self,
+        path: &str,
+    ) -> rusqlite::Result<Vec<(f64, u32, [u64; 4])>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT position, rotation, hash FROM pdq_samples WHERE path = ?1 ORDER BY position, rotation",
+        )?;
+        let rows = stmt.query_map([path], |row| {
+            let position: f64 = row.get(0)?;
+            let rotation: u32 = row.get(1)?;
+            let bytes: Vec<u8> = row.get(2)?;
+            Ok((position, rotation, decode_pdq_hash(&bytes)))
         })?;
         rows.collect()
     }
@@ -979,6 +1042,32 @@ mod tests {
         assert_eq!(cache.get_pdq_samples("a.mp4").unwrap(), vec![(0.5, [9, 9, 9, 9])]);
         cache.delete_file("a.mp4").unwrap();
         assert!(cache.get_pdq_samples("a.mp4").unwrap().is_empty());
+    }
+
+    #[test]
+    fn old_pdq_table_is_migrated_with_rotation_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE pdq_samples(path TEXT NOT NULL, position REAL NOT NULL, hash BLOB NOT NULL, PRIMARY KEY(path, position));
+                 INSERT INTO pdq_samples VALUES('a.mp4', 0.5, x'0102030405060708');",
+            ).unwrap();
+        }
+        let cache = Cache::open(&path).unwrap();
+        assert_eq!(cache.get_pdq_samples("a.mp4").unwrap().len(), 1);
+        assert_eq!(cache.get_pdq_samples_rotated("a.mp4").unwrap()[0].1, 0);
+    }
+
+    #[test]
+    fn rotated_pdq_samples_roundtrip() {
+        let (_dir, mut cache) = temp_cache();
+        cache.put_pdq_sample("a.mp4", 0.5, 0, [1, 2, 3, 4]).unwrap();
+        cache.put_pdq_sample("a.mp4", 0.5, 1, [5, 6, 7, 8]).unwrap();
+        let rows = cache.get_pdq_samples_rotated("a.mp4").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().find(|r| r.1 == 1).unwrap().2, [5, 6, 7, 8]);
     }
 
     #[test]

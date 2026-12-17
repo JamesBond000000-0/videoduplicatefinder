@@ -1882,6 +1882,7 @@ mod tests {
             path: PathBuf::from(path),
             duration: 10.0,
             hashes: vec![PdqHash([hash; 4])],
+            rotations: Vec::new(),
         }
     }
 

@@ -64,6 +64,13 @@ pub fn generate_image(dir: &Path, name: &str, source_filter: &str) -> PathBuf {
     out
 }
 
+/// Runs ffmpeg with the given arguments, panicking when it fails.
+pub fn run_ffmpeg(args: &[&str]) {
+    let mut cmd = ffmpeg();
+    cmd.args(args);
+    finish(&mut cmd);
+}
+
 fn ffmpeg() -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
