@@ -296,7 +296,10 @@ fn ai_similarity_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) 
             !app.scanning,
             egui::Checkbox::new(&mut app.config.enable_ai_similarity, "AI similarity"),
         )
-        .on_hover_text("Compare whole videos with the AI embedding model as an extra pair source")
+        .on_hover_text(format!(
+            "Compare whole videos with the AI embedding model ({}) as an extra pair source",
+            crate::app::AI_MODEL_PATH
+        ))
         .on_disabled_hover_text("Wait for the scan to finish")
         .changed();
     if changed {

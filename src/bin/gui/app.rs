@@ -23,9 +23,13 @@ use videoduplicate::quarantine::{
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    compare_entries_with, find_partial_clips, media_facts, mtime_millis, scan, BrokenMedia,
-    NearDuplicateGroup, PartialClipGroup, ScannedEntry,
+    find_partial_clips, media_facts, mtime_millis, scan, BrokenMedia, NearDuplicateGroup,
+    PartialClipGroup, ScannedEntry,
 };
+#[cfg(feature = "onnx")]
+use videoduplicate::scan::compare_entries_with_ai;
+#[cfg(not(feature = "onnx"))]
+use videoduplicate::scan::compare_entries_with;
 use videoduplicate::selection::{
     effective_keeper, movable_paths_for, pair_allowed_by_reference, select_all_but,
 };
@@ -153,11 +157,82 @@ fn pdq_note(errors: &[(PathBuf, String)]) -> Option<String> {
     ))
 }
 
-/// Why the AI similarity pass cannot contribute: PDQ groups on its own hashes
-/// instead of the pair comparator the AI source feeds.
-fn ai_pdq_note(config: &Config) -> Option<&'static str> {
-    (config.enable_ai_similarity && config.fingerprint == FingerprintKind::PDQ)
-        .then_some("AI similarity is not used with the PDQ fingerprint")
+/// Note for the AI similarity setting: why the pass cannot run (PDQ groups on
+/// its own hashes, or a load/embedding failure), or `None` when it is off or
+/// ran cleanly.
+fn ai_status_note(config: &Config, failure: Option<&str>) -> Option<String> {
+    if !config.enable_ai_similarity {
+        return None;
+    }
+    if config.fingerprint == FingerprintKind::PDQ {
+        return Some("AI similarity is not used with the PDQ fingerprint".to_string());
+    }
+    failure.map(|reason| format!("AI similarity skipped: {reason}"))
+}
+
+/// The ONNX model the AI similarity pass loads, relative to the working
+/// directory (the CLI's default).
+#[cfg(feature = "onnx")]
+pub(crate) const AI_MODEL_PATH: &str = "models/dinov2-small-int8.onnx";
+
+/// Whole-video AI embeddings for a scan, or why they are unavailable. A
+/// model-load or embedding failure never aborts the scan: it only becomes a
+/// status note and the grouping falls back to the visual comparison. Per-file
+/// embedding errors are not fatal either; those files just contribute no AI
+/// pairs.
+#[cfg(feature = "onnx")]
+fn ai_embeddings_for(
+    config: &Config,
+    entries: &[ScannedEntry],
+    cache: &mut Cache,
+    source: &CliFfmpeg,
+) -> (Option<videoduplicate::scan::AiEmbeddings>, Option<String>) {
+    let model_path = Path::new(AI_MODEL_PATH);
+    let mut embedder = match videoduplicate::ai_onnx::OnnxEmbedder::with_spec(
+        model_path,
+        &config.ai_model_spec,
+    ) {
+        Ok(embedder) => embedder,
+        Err(err) => {
+            return (
+                None,
+                Some(format!("cannot load {}: {err:#}", model_path.display())),
+            )
+        }
+    };
+    match videoduplicate::scan::embed_ai_frames(entries, config, cache, source, &mut embedder) {
+        Ok((embeddings, _errors)) => (Some(embeddings), None),
+        Err(err) => (None, Some(format!("{err:#}"))),
+    }
+}
+
+/// Groups entries with the pair comparator, adding whole-video AI pairs when
+/// this ONNX build has the pass enabled. Returns the groups plus an optional
+/// status note about the AI pass.
+#[cfg_attr(not(feature = "onnx"), allow(unused_variables))]
+fn compare_entries_for_gui(
+    entries: &[ScannedEntry],
+    config: &Config,
+    pair_allowed: impl Fn(&Path, &Path) -> bool,
+    cache: &mut Cache,
+    source: &CliFfmpeg,
+) -> (Vec<NearDuplicateGroup>, Option<String>) {
+    #[cfg(feature = "onnx")]
+    {
+        let (ai, failure) = if config.enable_ai_similarity {
+            ai_embeddings_for(config, entries, cache, source)
+        } else {
+            (None, None)
+        };
+        (
+            compare_entries_with_ai(entries, config, pair_allowed, ai.as_ref()),
+            ai_status_note(config, failure.as_deref()),
+        )
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        (compare_entries_with(entries, config, pair_allowed), None)
+    }
 }
 
 /// Files currently in `dir`, or nothing when it does not exist yet.
@@ -702,14 +777,19 @@ impl GuiApp {
                 // pair-comparison ones. The normal entries stay, so metadata and
                 // keeper lookups still work. Both pipelines share the pair
                 // filter, so ignored pairs and two-master pairs never group.
-                let mut note = None;
-                let groups = if config.fingerprint == FingerprintKind::PDQ {
+                let (groups, note) = if config.fingerprint == FingerprintKind::PDQ {
                     let pdq = scan_pdq_collect(&root, &config, &mut cache, &source)
                         .map_err(|err| format!("PDQ scan failed: {err:#}"))?;
-                    note = pdq_note(&pdq.errors);
-                    compare_pdq_entries_with(&pdq.entries, &config, pair_allowed)
+                    let groups = compare_pdq_entries_with(&pdq.entries, &config, pair_allowed);
+                    (groups, pdq_note(&pdq.errors))
                 } else {
-                    compare_entries_with(&outcome.entries, &config, pair_allowed)
+                    compare_entries_for_gui(
+                        &outcome.entries,
+                        &config,
+                        pair_allowed,
+                        &mut cache,
+                        &source,
+                    )
                 };
                 let partial_groups = if config.enable_partial_clip_detection {
                     find_partial_clips(&outcome.entries, &config, &source)
@@ -1658,7 +1738,7 @@ impl eframe::App for GuiApp {
             // the current status when navigating to it. No request_repaint is
             // needed: a changed label is painted on the next frame anyway.
             ui.label(&self.status);
-            if let Some(note) = ai_pdq_note(&self.config) {
+            if let Some(note) = ai_status_note(&self.config, None) {
                 ui.separator();
                 ui.weak(note);
             }
@@ -1883,25 +1963,29 @@ mod tests {
     }
 
     #[test]
-    fn ai_similarity_note_only_shows_for_pdq() {
+    fn ai_status_note_covers_pdq_and_failure_cases() {
         let config = Config {
             enable_ai_similarity: true,
             ..Config::default()
         };
-        assert_eq!(ai_pdq_note(&config), None, "the gray pipeline uses AI");
+        assert_eq!(ai_status_note(&config, None), None, "the gray pipeline uses AI");
+        assert_eq!(
+            ai_status_note(&config, Some("boom")).as_deref(),
+            Some("AI similarity skipped: boom")
+        );
         let config = Config {
             fingerprint: FingerprintKind::PDQ,
             ..config
         };
         assert_eq!(
-            ai_pdq_note(&config),
+            ai_status_note(&config, None).as_deref(),
             Some("AI similarity is not used with the PDQ fingerprint")
         );
         let config = Config {
             enable_ai_similarity: false,
             ..config
         };
-        assert_eq!(ai_pdq_note(&config), None, "off is not a conflict");
+        assert_eq!(ai_status_note(&config, Some("boom")), None, "off wins");
     }
 
     #[test]
