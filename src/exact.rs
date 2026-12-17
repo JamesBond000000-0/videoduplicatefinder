@@ -104,7 +104,7 @@ pub fn find_duplicates(root: &Path) -> std::io::Result<Vec<DuplicateGroup>> {
 pub fn find_duplicates_with(root: &Path, config: &Config) -> std::io::Result<Vec<DuplicateGroup>> {
     let mut paths: Vec<PathBuf> = walk_files(root, config)
         .into_iter()
-        .filter(|path| is_video_file(path))
+        .filter(|path| config.exact_include_all_files || is_video_file(path))
         .collect();
     if config.treat_hardlinks_as_one {
         paths = fold_hardlinks(paths).0;
@@ -204,6 +204,16 @@ mod tests {
         fs::write(dir.path().join("b.mp4"), b"two").unwrap();
 
         assert!(find_duplicates(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn all_files_mode_includes_non_video_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"same").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"same").unwrap();
+        assert!(find_duplicates_with(dir.path(), &Config::default()).unwrap().is_empty());
+        let config = Config { exact_include_all_files: true, ..Config::default() };
+        assert_eq!(find_duplicates_with(dir.path(), &config).unwrap().len(), 1);
     }
 
     #[test]
