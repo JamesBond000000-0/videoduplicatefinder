@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::quarantine::{move_file, move_to_quarantine_if_unchanged};
-use crate::scan::NearDuplicateGroup;
+use crate::scan::{mtime_millis, NearDuplicateGroup};
 
 /// What should happen to one planned file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +119,15 @@ fn apply(root: &Path, planned: &PlannedAction) -> Result<(), String> {
                 .map_err(|err| err.to_string())
         }
         FileAction::Trash => trash::delete(&planned.path).map_err(|err| err.to_string()),
-        FileAction::Delete => std::fs::remove_file(&planned.path).map_err(|err| err.to_string()),
+        // Permanent deletion is not recoverable: re-verify the file is still
+        // the one that was previewed before removing it.
+        FileAction::Delete => {
+            let metadata = std::fs::metadata(&planned.path).map_err(|err| err.to_string())?;
+            if metadata.len() != planned.size || mtime_millis(&metadata) != planned.mtime {
+                return Err("changed since it was planned; preview again".to_string());
+            }
+            std::fs::remove_file(&planned.path).map_err(|err| err.to_string())
+        }
         FileAction::MoveTo(destination) => {
             if let Some(parent) = destination.parent() {
                 std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
@@ -174,13 +182,15 @@ mod tests {
         let b = dir.path().join("b.mp4");
         std::fs::write(&a, b"data").unwrap();
         std::fs::write(&b, b"data").unwrap();
-        // b's own metadata: comparing b against a's mtime would be flaky.
-        let meta = std::fs::metadata(&b).unwrap();
+        // Each file's own metadata: both actions re-verify size and mtime.
+        let a_meta = std::fs::metadata(&a).unwrap();
+        let b_meta = std::fs::metadata(&b).unwrap();
         let plan = ActionPlan {
             actions: vec![
-                PlannedAction { path: a.clone(), action: FileAction::Delete, size: 4, mtime: 0 },
+                PlannedAction { path: a.clone(), action: FileAction::Delete,
+                                size: a_meta.len(), mtime: crate::scan::mtime_millis(&a_meta) },
                 PlannedAction { path: b.clone(), action: FileAction::MoveToQuarantine, size: 4,
-                                mtime: crate::scan::mtime_millis(&meta) },
+                                mtime: crate::scan::mtime_millis(&b_meta) },
             ],
             reclaimed_bytes: 8,
         };
@@ -203,6 +213,25 @@ mod tests {
         let report = execute(dir.path(), &plan, false);
         assert_eq!(report.failed.len(), 1);
         assert!(file.exists());
+    }
+
+    #[test]
+    fn changed_delete_is_refused_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mp4");
+        std::fs::write(&file, b"data").unwrap();
+        // A stale plan: the size no longer matches the file on disk.
+        let plan = ActionPlan {
+            actions: vec![PlannedAction { path: file.clone(), action: FileAction::Delete, size: 999, mtime: 0 }],
+            reclaimed_bytes: 999,
+        };
+        let report = execute(dir.path(), &plan, false);
+        assert!(file.exists(), "a changed file must not be permanently deleted");
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, file);
+        assert!(report.failed[0].1.contains("changed since it was planned"), "{}", report.failed[0].1);
+        assert!(report.done.is_empty());
+        assert_eq!(report.reclaimed_bytes, 0);
     }
 
     #[test]
@@ -265,10 +294,12 @@ mod tests {
         let missing = dir.path().join("missing.mp4");
         let existing = dir.path().join("existing.mp4");
         std::fs::write(&existing, b"data").unwrap();
+        let meta = std::fs::metadata(&existing).unwrap();
         let plan = ActionPlan {
             actions: vec![
                 PlannedAction { path: missing.clone(), action: FileAction::Delete, size: 4, mtime: 0 },
-                PlannedAction { path: existing.clone(), action: FileAction::Delete, size: 4, mtime: 0 },
+                PlannedAction { path: existing.clone(), action: FileAction::Delete,
+                                size: meta.len(), mtime: crate::scan::mtime_millis(&meta) },
             ],
             reclaimed_bytes: 8,
         };

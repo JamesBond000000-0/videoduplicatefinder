@@ -100,6 +100,14 @@ impl Profile {
             use_phashing: matches!(self, Profile::PHash | Profile::Combined),
             combine_grayscale_and_phash: self == Profile::Combined,
             enable_partial_clip_detection: self == Profile::PartialClips,
+            // The profile owns the visual fingerprint too: PHash selects the
+            // pHash comparator (and its BK-tree reduction), the others the
+            // legacy grayscale path.
+            fingerprint: if self == Profile::PHash {
+                FingerprintKind::PHash
+            } else {
+                FingerprintKind::Gray
+            },
             ..Config::default()
         };
 
@@ -243,6 +251,12 @@ fn without_reference_actions(plan: ActionPlan, reference_folders: &[PathBuf]) ->
         reclaimed_bytes: actions.iter().map(|planned| planned.size).sum(),
         actions,
     }
+}
+
+/// Whether a stored cleanup preview still matches the plan derived from the
+/// current keepers, selection and criteria.
+fn preview_is_current(preview: &ActionPlan, fresh: &ActionPlan) -> bool {
+    preview == fresh
 }
 
 /// Civil date from days since the Unix epoch (Howard Hinnant's algorithm).
@@ -1112,12 +1126,19 @@ impl GuiApp {
     /// Runs the previewed plan. Permanent deletion must have been checked
     /// explicitly in the confirmation step.
     fn execute_cleanup_action(&mut self) {
-        let Some(plan) = self.action_preview.take() else {
+        let Some(preview) = self.action_preview.take() else {
             return;
         };
         self.action_confirm = false;
-        // Re-check the masters: the preview may predate a reference change.
-        let plan = without_reference_actions(plan, &self.config.reference_folders);
+        // Re-derive the plan from the current state: changing the keeper,
+        // selection or criteria after the preview must never delete the newly
+        // chosen keeper. Only the fresh plan is executed.
+        let plan = self.plan_cleanup();
+        if !preview_is_current(&preview, &plan) {
+            self.delete_confirmed = false;
+            self.status = "The cleanup plan changed since the preview; preview again.".to_string();
+            return;
+        }
         let deleting = plan
             .actions
             .iter()
@@ -1756,6 +1777,12 @@ mod tests {
         };
         Profile::PHash.apply(&mut config);
         assert!(config.use_phashing);
+        assert_eq!(config.fingerprint, FingerprintKind::PHash);
+        for profile in [Profile::Default, Profile::Combined, Profile::PartialClips] {
+            let mut other = Config::default();
+            profile.apply(&mut other);
+            assert_eq!(other.fingerprint, FingerprintKind::Gray, "{profile:?}");
+        }
         assert_eq!(config.excluded_dirs, vec!["exports".to_string()]);
         assert_eq!(config.min_file_size, Some(10));
         assert_eq!(config.scan_threads, 1);
@@ -1923,6 +1950,35 @@ mod tests {
             vec![PathBuf::from("C:/downloads/c.mp4")]
         );
         assert_eq!(plan.reclaimed_bytes, 20, "reclaimed bytes follow the kept actions");
+    }
+
+    #[test]
+    fn preview_is_stale_after_a_keeper_change() {
+        let groups = vec![NearDuplicateGroup {
+            paths: vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")],
+            difference: 0.0,
+        }];
+        let selected: HashSet<PathBuf> = groups[0].paths.iter().cloned().collect();
+        let facts = HashMap::new();
+        let preview = actions::plan(
+            &groups,
+            &[Some(PathBuf::from("a.mp4"))],
+            &selected,
+            FileAction::MoveToQuarantine,
+            &facts,
+        );
+        let fresh = actions::plan(
+            &groups,
+            &[Some(PathBuf::from("b.mp4"))],
+            &selected,
+            FileAction::MoveToQuarantine,
+            &facts,
+        );
+        // The keeper move swapped which file is the cleanup target.
+        assert_eq!(preview.actions[0].path, PathBuf::from("b.mp4"));
+        assert_eq!(fresh.actions[0].path, PathBuf::from("a.mp4"));
+        assert!(!preview_is_current(&preview, &fresh));
+        assert!(preview_is_current(&preview, &preview.clone()));
     }
 
     #[test]

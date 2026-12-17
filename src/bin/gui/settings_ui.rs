@@ -189,13 +189,19 @@ fn fingerprint_label(kind: FingerprintKind) -> &'static str {
 fn fingerprint_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     ui.label("Visual fingerprint");
     let mut chosen = app.config.fingerprint;
-    egui::ComboBox::from_id_salt("fingerprint_kind")
-        .selected_text(fingerprint_label(chosen))
-        .show_ui(ui, |ui| {
-            for kind in FINGERPRINTS {
-                ui.selectable_value(&mut chosen, kind, fingerprint_label(kind));
-            }
-        });
+    // The running scan already grouped with the old fingerprint: a change
+    // now would silently disagree with the results on screen.
+    ui.add_enabled_ui(!app.scanning, |ui| {
+        egui::ComboBox::from_id_salt("fingerprint_kind")
+            .selected_text(fingerprint_label(chosen))
+            .show_ui(ui, |ui| {
+                for kind in FINGERPRINTS {
+                    ui.selectable_value(&mut chosen, kind, fingerprint_label(kind));
+                }
+            });
+    })
+    .response
+    .on_disabled_hover_text("Wait for the scan to finish");
     if chosen == app.config.fingerprint {
         return false;
     }
@@ -211,11 +217,12 @@ fn rotated_compare_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context
 }
 
 fn min_file_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    option_size(ui, "Minimum file size", &mut app.config.min_file_size)
+    option_size(ui, "Minimum file size", &mut app.config.min_file_size, 0)
 }
 
 fn max_file_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    option_size(ui, "Maximum file size", &mut app.config.max_file_size)
+    // A newly enabled maximum must not start at 0 B, which would exclude every file.
+    option_size(ui, "Maximum file size", &mut app.config.max_file_size, 1 << 30)
 }
 
 fn excluded_folders_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
@@ -327,19 +334,25 @@ fn string_list(ui: &mut egui::Ui, list: &mut Vec<String>) -> bool {
 }
 
 fn min_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    option_size(ui, "Minimum size", &mut app.settings.filter.min_size)
+    option_size(ui, "Minimum size", &mut app.settings.filter.min_size, 0)
 }
 
 fn max_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    option_size(ui, "Maximum size", &mut app.settings.filter.max_size)
+    option_size(ui, "Maximum size", &mut app.settings.filter.max_size, 1 << 30)
+}
+
+/// The value a byte bound gets when its checkbox is toggled: the row's
+/// default while enabled, no bound at all while disabled.
+fn enabled_value(enabled: bool, default: u64) -> Option<u64> {
+    enabled.then_some(default)
 }
 
 /// An optional byte count: a checkbox enables the limit, a drag value edits it.
-fn option_size(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>) -> bool {
+fn option_size(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>, default: u64) -> bool {
     let mut changed = false;
     let mut enabled = value.is_some();
     if ui.checkbox(&mut enabled, label).changed() {
-        *value = enabled.then_some(0);
+        *value = enabled_value(enabled, default);
         changed = true;
     }
     if let Some(bytes) = value {
@@ -392,6 +405,14 @@ mod tests {
         assert!(matches_search("Thumbnail position", "thumb"));
         assert!(matches_search("Thumbnail position", "THUMB"));
         assert!(!matches_search("Thumbnail position", "codec"));
+    }
+
+    #[test]
+    fn enabling_a_size_bound_starts_at_its_default() {
+        assert_eq!(enabled_value(true, 1 << 30), Some(1 << 30));
+        assert_eq!(enabled_value(true, 0), Some(0));
+        assert_eq!(enabled_value(false, 1 << 30), None);
+        assert_eq!(enabled_value(false, 0), None);
     }
 
     #[test]
