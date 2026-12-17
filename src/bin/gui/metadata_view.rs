@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn rows_cover_every_compared_field() {
-        let entry = ScannedEntry { path: "a.mp4".into(), kind: EntryKind::Video, duration: 12.5, samples: vec![], too_dark: false, audio_fingerprint: None, size: 1000, mtime: 0, width: Some(1920), height: Some(1080), bitrate: Some(4_000_000), codec: Some("h264".into()), fps: Some(30.0) };
+        let entry = ScannedEntry { path: "a.mp4".into(), kind: EntryKind::Video, duration: 12.5, samples: vec![], too_dark: false, audio_fingerprint: None, size: 1000, mtime: 0, width: Some(1920), height: Some(1080), bitrate: Some(4_000_000), codec: Some("h264".into()), fps: Some(30.0), captured_millis: None };
         let rows = metadata_rows(&[&entry]);
         let labels: Vec<&str> = rows.iter().map(|(label, _)| label.as_str()).collect();
         for expected in ["Duration", "Size", "Resolution", "Codec", "Bitrate", "FPS", "Modified", "Samples"] {

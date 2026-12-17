@@ -11,6 +11,7 @@ pub mod device;
 pub mod dirs;
 pub mod eval;
 pub mod exact;
+pub mod exif;
 pub mod fingerprint;
 pub mod group;
 pub mod lint;
