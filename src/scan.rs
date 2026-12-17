@@ -79,6 +79,10 @@ pub struct PartialClipMatch {
     pub offset_seconds: f64,
 }
 
+/// Per-file AI frame embeddings aligned with the sampled positions: `None`
+/// slots are dark or undecodable frames.
+pub type AiEmbeddings = HashMap<PathBuf, Vec<Option<Vec<i8>>>>;
+
 /// Video or image classification by extension.
 pub fn file_kind(path: &Path, include_images: bool) -> Option<EntryKind> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -650,6 +654,18 @@ pub fn compare_entries_with(
     config: &Config,
     pair_allowed: impl Fn(&Path, &Path) -> bool,
 ) -> Vec<NearDuplicateGroup> {
+    compare_entries_with_ai(entries, config, pair_allowed, None)
+}
+
+/// Like [`compare_entries_with`], but AI whole-video similarity can add pairs
+/// on top of the visual comparison when `enable_ai_similarity` is set and both
+/// entries have embeddings in `ai`.
+pub fn compare_entries_with_ai(
+    entries: &[ScannedEntry],
+    config: &Config,
+    pair_allowed: impl Fn(&Path, &Path) -> bool,
+    ai: Option<&AiEmbeddings>,
+) -> Vec<NearDuplicateGroup> {
     let expected = sample_positions(config.thumbnail_count).len();
     let usable: Vec<&ScannedEntry> = entries
         .iter()
@@ -730,6 +746,41 @@ pub fn compare_entries_with(
                 compare_with_confirmation(&prepared[i], &prepared[j], config)
             {
                 pairs.insert((i, j), difference);
+            }
+        }
+    }
+
+    // Whole-video AI similarity: an extra pair source on top of the visual
+    // comparison. Dark frames are `None` embeddings, so they drop out of the
+    // mean naturally; every position counts as valid.
+    if config.enable_ai_similarity {
+        if let Some(ai) = ai {
+            for i in 0..usable.len() {
+                for j in i + 1..usable.len() {
+                    let (a, b) = (usable[i], usable[j]);
+                    if a.kind != b.kind || !pair_allowed(&a.path, &b.path) {
+                        continue;
+                    }
+                    let (Some(embeddings_a), Some(embeddings_b)) =
+                        (ai.get(&a.path), ai.get(&b.path))
+                    else {
+                        continue;
+                    };
+                    let valid = vec![true; embeddings_a.len().min(embeddings_b.len())];
+                    let Some(similarity) =
+                        crate::ai::compute_ai_similarity(embeddings_a, embeddings_b, &valid)
+                    else {
+                        continue;
+                    };
+                    if similarity < config.ai_similarity_threshold {
+                        continue;
+                    }
+                    let difference = 1.0 - similarity;
+                    pairs
+                        .entry((i, j))
+                        .and_modify(|existing| *existing = existing.min(difference))
+                        .or_insert(difference);
+                }
             }
         }
     }
@@ -870,6 +921,99 @@ pub fn find_partial_clips(
     let mut groups: Vec<PartialClipGroup> = groups.into_values().collect();
     groups.sort_by(|a, b| a.source.cmp(&b.source));
     groups
+}
+
+/// Embeds one RGB frame per sampled position of every video, reusing cached
+/// embeddings for the same model. Returns the per-path embeddings (aligned with
+/// the sampled positions) and the per-path failures; a failed frame stays
+/// `None` and its file is retried on the next run.
+#[cfg(feature = "onnx")]
+pub fn embed_ai_frames(
+    entries: &[ScannedEntry],
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+    embedder: &mut crate::ai_onnx::OnnxEmbedder,
+) -> anyhow::Result<(AiEmbeddings, Vec<(PathBuf, String)>)> {
+    let positions = sample_positions(config.thumbnail_count);
+    let size = embedder.input_side();
+    let model_id = embedder.model_id().to_string();
+    let mut embeddings = AiEmbeddings::new();
+    let mut errors: Vec<(PathBuf, String)> = Vec::new();
+
+    for entry in entries {
+        if entry.kind != EntryKind::Video || entry.too_dark {
+            continue;
+        }
+        let expected = expected_positions(entry.kind, &positions);
+        if expected.is_empty() {
+            continue;
+        }
+        let path_key = entry.path.to_string_lossy().to_string();
+        let cached = cache.get_ai_embeddings(&path_key, &model_id)?;
+        let cache_is_current = cached.len() == expected.len()
+            && cached
+                .iter()
+                .all(|(position, _)| expected.iter().any(|expected| expected == position));
+
+        let mut values: Vec<Option<Vec<i8>>> = Vec::with_capacity(expected.len());
+        if cache_is_current {
+            for position in &expected {
+                let embedding = cached
+                    .iter()
+                    .find(|(cached_position, _)| cached_position == position)
+                    .map(|(_, embedding)| embedding.clone())
+                    .unwrap_or_default();
+                values.push(if embedding.is_empty() { None } else { Some(embedding) });
+            }
+            embeddings.insert(entry.path.clone(), values);
+            continue;
+        }
+
+        // An empty embedding marks a position that stays `None` (dark or
+        // missing frame), so a later run can tell a cached `None` from a
+        // position that was never cached.
+        let mut fresh: Vec<(f64, Vec<i8>)> = Vec::with_capacity(expected.len());
+        let mut failed = false;
+        for &position in &expected {
+            let timestamp = sample_timestamp(
+                entry.duration,
+                position as f32,
+                config.max_sampling_duration_seconds,
+            );
+            let rgb = match source.ai_frame(&entry.path, timestamp, size) {
+                Ok(rgb) => rgb,
+                Err(err) => {
+                    errors.push((entry.path.clone(), format!("{err:#}")));
+                    failed = true;
+                    break;
+                }
+            };
+            let embedding = match rgb {
+                Some(rgb) if crate::fingerprint::verify_rgb_frame_values(&rgb, 80.0) => {
+                    match embedder.embed_rgb(&rgb, size) {
+                        Ok(embedding) => Some(embedding),
+                        Err(err) => {
+                            errors.push((entry.path.clone(), format!("{err:#}")));
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                _ => None,
+            };
+            fresh.push((position, embedding.clone().unwrap_or_default()));
+            values.push(embedding);
+        }
+        if failed {
+            values.resize(expected.len(), None);
+        } else {
+            cache.put_ai_embeddings(&path_key, &model_id, &fresh)?;
+        }
+        embeddings.insert(entry.path.clone(), values);
+    }
+
+    Ok((embeddings, errors))
 }
 
 #[cfg(test)]
@@ -1343,6 +1487,20 @@ mod tests {
             compare_entries_with(&entries, &Config::default(), |_, _| true).len(),
             1
         );
+    }
+
+    #[test]
+    fn ai_pairs_extend_the_visual_groups() {
+        let mut a = entry("a.mp4", 10.0, 0);
+        let mut b = entry("b.mp4", 10.0, 255); // visually different
+        let config = Config { enable_ai_similarity: true, ..Config::default() };
+        assert!(compare_entries_with_ai(&[a.clone(), b.clone()], &config, |_, _| true, None).is_empty());
+
+        let mut ai = AiEmbeddings::new();
+        ai.insert(a.path.clone(), vec![Some(vec![127, 0])]);
+        ai.insert(b.path.clone(), vec![Some(vec![127, 0])]);
+        let groups = compare_entries_with_ai(&[a, b], &config, |_, _| true, Some(&ai));
+        assert_eq!(groups.len(), 1);
     }
 
     #[test]
