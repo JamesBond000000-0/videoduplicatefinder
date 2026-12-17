@@ -52,6 +52,22 @@ pub trait FrameSource: Send + Sync {
     ) -> anyhow::Result<Option<Vec<u8>>> {
         anyhow::bail!("RGB thumbnail sampling is not supported by this source")
     }
+
+    /// Full-decode verification: `true` when every frame decodes cleanly.
+    fn verify_decodes(&self, _path: &Path) -> anyhow::Result<bool> {
+        anyhow::bail!("full decode verification is not supported by this source")
+    }
+
+    /// Reason a full decode failed: `None` when the file decodes, `Some` when
+    /// it is broken. The default derives a generic reason from
+    /// [`FrameSource::verify_decodes`]; the ffmpeg source returns its stderr.
+    fn verify_decode_reason(&self, path: &Path) -> anyhow::Result<Option<String>> {
+        Ok(if self.verify_decodes(path)? {
+            None
+        } else {
+            Some("full decode failed".to_string())
+        })
+    }
 }
 
 /// FFmpeg/ffprobe subprocess backend.
@@ -222,6 +238,33 @@ impl CliFfmpeg {
         ]));
         args
     }
+
+    /// Arguments for a full decode into the null muxer (`--check-broken`).
+    pub fn verify_ffmpeg_args(path: &Path) -> Vec<OsString> {
+        let mut args = os_args(&["-v", "error", "-i"]);
+        args.push(path.into());
+        args.extend(os_args(&["-f", "null", "-"]));
+        args
+    }
+
+    /// Full decode into the null muxer: `None` when every frame decodes,
+    /// otherwise ffmpeg's stderr as the failure reason.
+    pub fn decode_failure(&self, path: &Path) -> anyhow::Result<Option<String>> {
+        let output = Command::new(&self.ffmpeg)
+            .args(Self::verify_ffmpeg_args(path))
+            .stdin(Stdio::null())
+            .output()?;
+        if output.status.success() {
+            return Ok(None);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        Ok(Some(if stderr.is_empty() {
+            format!("ffmpeg exited with {}", output.status)
+        } else {
+            stderr.to_string()
+        }))
+    }
 }
 
 fn run_capture(program: &OsStr, args: &[OsString]) -> anyhow::Result<Vec<u8>> {
@@ -327,6 +370,14 @@ impl FrameSource for CliFfmpeg {
             other => anyhow::bail!("unexpected AI frame size: {other} bytes"),
         }
     }
+
+    fn verify_decodes(&self, path: &Path) -> anyhow::Result<bool> {
+        Ok(self.decode_failure(path)?.is_none())
+    }
+
+    fn verify_decode_reason(&self, path: &Path) -> anyhow::Result<Option<String>> {
+        self.decode_failure(path)
+    }
 }
 
 #[cfg(test)]
@@ -411,6 +462,16 @@ mod tests {
         .iter()
         .map(OsString::from)
         .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn verify_args_decode_to_the_null_muxer() {
+        let args = CliFfmpeg::verify_ffmpeg_args(Path::new("in.mp4"));
+        let expected: Vec<OsString> = ["-v", "error", "-i", "in.mp4", "-f", "null", "-"]
+            .iter()
+            .map(OsString::from)
+            .collect();
         assert_eq!(args, expected);
     }
 
