@@ -51,40 +51,44 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Loads the ONNX embedder shared by both AI passes, honoring
+/// `Config.ai_model_spec`. A load failure is printed once and returns `None`.
+#[cfg(feature = "onnx")]
+fn load_ai_embedder(
+    ai_model: &std::path::Path,
+    config: &Config,
+) -> Option<videoduplicate::ai_onnx::OnnxEmbedder> {
+    match videoduplicate::ai_onnx::OnnxEmbedder::with_spec(ai_model, &config.ai_model_spec) {
+        Ok(embedder) => Some(embedder),
+        Err(err) => {
+            eprintln!("Cannot load AI model {}: {err:#}", ai_model.display());
+            None
+        }
+    }
+}
+
 /// Runs the whole-video AI embedding pass, reusing cached embeddings.
 /// Prints (but does not fail on) per-file errors; `None` means no AI pairs.
 #[cfg(feature = "onnx")]
 fn embed_ai_embeddings(
-    ai_model: &std::path::Path,
+    embedder: &mut videoduplicate::ai_onnx::OnnxEmbedder,
     entries: &[ScannedEntry],
     config: &Config,
     cache: &mut Cache,
     source: &CliFfmpeg,
 ) -> Option<AiEmbeddings> {
-    match videoduplicate::ai_onnx::OnnxEmbedder::new(ai_model) {
-        Ok(mut embedder) => match videoduplicate::scan::embed_ai_frames(
-            entries,
-            config,
-            cache,
-            source,
-            &mut embedder,
-        ) {
-            Ok((embeddings, errors)) => {
-                for (path, error) in &errors {
-                    eprintln!(
-                        "warning: AI embedding skipped {}: {error}",
-                        path.display()
-                    );
-                }
-                Some(embeddings)
+    match videoduplicate::scan::embed_ai_frames(entries, config, cache, source, embedder) {
+        Ok((embeddings, errors)) => {
+            for (path, error) in &errors {
+                eprintln!(
+                    "warning: AI embedding skipped {}: {error}",
+                    path.display()
+                );
             }
-            Err(err) => {
-                eprintln!("AI embedding pass failed: {err:#}");
-                None
-            }
-        },
+            Some(embeddings)
+        }
         Err(err) => {
-            eprintln!("Cannot load AI model {}: {err:#}", ai_model.display());
+            eprintln!("AI embedding pass failed: {err:#}");
             None
         }
     }
@@ -422,6 +426,29 @@ fn main() -> ExitCode {
                 root.display()
             );
             if command != "scan" {
+                // One session serves both AI passes; the spec comes from config.
+                #[cfg(feature = "onnx")]
+                let mut ai_embedder =
+                    if config.enable_ai_similarity || config.enable_ai_partial_detection {
+                        load_ai_embedder(&ai_model, &config)
+                    } else {
+                        None
+                    };
+                #[cfg(feature = "onnx")]
+                let ai_embeddings = if config.enable_ai_similarity {
+                    ai_embedder.as_mut().and_then(|embedder| {
+                        embed_ai_embeddings(
+                            embedder,
+                            &outcome.entries,
+                            &config,
+                            &mut cache,
+                            &source,
+                        )
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "onnx"))]
                 let ai_embeddings = if config.enable_ai_similarity {
                     embed_ai_embeddings(
                         &ai_model,
@@ -480,38 +507,34 @@ fn main() -> ExitCode {
                 if config.enable_ai_partial_detection {
                     #[cfg(feature = "onnx")]
                     {
-                        match videoduplicate::ai_onnx::OnnxEmbedder::new(&ai_model) {
-                            Ok(mut embedder) => {
-                                match videoduplicate::ai_onnx::find_ai_partial_clips(
-                                    &outcome.entries,
-                                    &config,
-                                    &source,
-                                    &mut embedder,
-                                ) {
-                                    Ok(groups) if groups.is_empty() => {
-                                        println!("\nNo AI partial clips found in {}", root.display())
-                                    }
-                                    Ok(groups) => {
-                                        println!("\n{} AI partial clip group(s):", groups.len());
-                                        for group in &groups {
-                                            println!("\n[AI source] {}", group.source.display());
-                                            for clip in &group.clips {
-                                                println!(
-                                                    "  {}  offset {:.0}s  similarity {:.1}%",
-                                                    clip.path.display(),
-                                                    clip.offset_seconds,
-                                                    clip.similarity * 100.0
-                                                );
-                                            }
+                        // Reuses the session loaded for the similarity pass; a
+                        // load failure was already reported there.
+                        if let Some(embedder) = ai_embedder.as_mut() {
+                            match videoduplicate::ai_onnx::find_ai_partial_clips(
+                                &outcome.entries,
+                                &config,
+                                &source,
+                                embedder,
+                            ) {
+                                Ok(groups) if groups.is_empty() => {
+                                    println!("\nNo AI partial clips found in {}", root.display())
+                                }
+                                Ok(groups) => {
+                                    println!("\n{} AI partial clip group(s):", groups.len());
+                                    for group in &groups {
+                                        println!("\n[AI source] {}", group.source.display());
+                                        for clip in &group.clips {
+                                            println!(
+                                                "  {}  offset {:.0}s  similarity {:.1}%",
+                                                clip.path.display(),
+                                                clip.offset_seconds,
+                                                clip.similarity * 100.0
+                                            );
                                         }
                                     }
-                                    Err(err) => eprintln!("AI partial detection failed: {err:#}"),
                                 }
+                                Err(err) => eprintln!("AI partial detection failed: {err:#}"),
                             }
-                            Err(err) => eprintln!(
-                                "Cannot load AI model {}: {err:#}",
-                                ai_model.display()
-                            ),
                         }
                     }
                     #[cfg(not(feature = "onnx"))]
