@@ -8,7 +8,7 @@ use walkdir::WalkDir;
 
 use crate::audio::fingerprint_from_pcm;
 use crate::cache::{decide, Cache, CacheDecision, CachedFile, CachedSample};
-use crate::compare::{compare, derived_hashes, duration_matches, mean_ssim, SampleSet};
+use crate::compare::{compare_with_confirmation, derived_hashes, duration_matches, SampleSet};
 use crate::config::{Config, FingerprintKind};
 use crate::fingerprint::{phash, sample_positions, sample_timestamp, verify_gray_scale};
 use crate::group::{connected_components, daisy_chain_split};
@@ -672,11 +672,12 @@ pub fn compare_entries_with(
     let mut pairs: HashMap<(usize, usize), f32> = HashMap::new();
 
     // Recall-safe candidate reduction: only while the active fingerprint is a
-    // 64-bit hash the pair comparator actually uses, and rotation-tolerant
-    // matching is off. Grayscale/combined comparison can accept pairs whose
-    // pHash disagrees, and PDQ is grouped elsewhere, so those get no tree. The
-    // rotation flag arrives in Task 8; this is the single place to add it.
-    let rotation_comparison_enabled = false;
+    // 64-bit hash the pair comparator actually uses, and orientation-tolerant
+    // matching (rotation or mirroring) is off. Grayscale/combined comparison can
+    // accept pairs whose pHash disagrees, a rotated or mirrored match would be
+    // pruned by the tree, and PDQ is grouped elsewhere, so those get no tree.
+    let orientation_comparison_enabled =
+        config.compare_rotated || config.compare_horizontally_flipped;
     let reduction_kind = match config.fingerprint {
         FingerprintKind::PHash
         | FingerprintKind::AHash
@@ -685,9 +686,9 @@ pub fn compare_entries_with(
         FingerprintKind::Gray | FingerprintKind::PDQ => None,
     };
     let candidate_pairs: Option<std::collections::HashSet<(usize, usize)>> = reduction_kind
-        .filter(|_| !rotation_comparison_enabled)
+        .filter(|_| !orientation_comparison_enabled)
         .map(|kind| {
-            let max_bits = ((1.0 - config.percent / 100.0) * 64.0).floor() as u32;
+            let max_bits = crate::compare::max_hash_bits(config);
             let hashes: Vec<Vec<u64>> =
                 prepared.iter().map(|set| derived_hashes(set, kind)).collect();
             phash_candidate_pairs(&hashes, max_bits)
@@ -710,12 +711,9 @@ pub fn compare_entries_with(
             if a.kind == EntryKind::Video && !duration_matches(a.duration, b.duration, config) {
                 continue;
             }
-            if let Some(difference) = compare(&prepared[i], &prepared[j], config) {
-                if config.use_ssim_confirmation
-                    && mean_ssim(&prepared[i].gray, &prepared[j].gray) < config.ssim_threshold
-                {
-                    continue;
-                }
+            if let Some(difference) =
+                compare_with_confirmation(&prepared[i], &prepared[j], config)
+            {
                 pairs.insert((i, j), difference);
             }
         }
