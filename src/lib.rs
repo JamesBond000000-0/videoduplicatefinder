@@ -13,6 +13,7 @@ pub mod eval;
 pub mod exact;
 pub mod fingerprint;
 pub mod group;
+pub mod lint;
 pub mod music;
 pub mod name;
 pub mod partial;

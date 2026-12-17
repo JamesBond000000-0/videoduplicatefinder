@@ -5,7 +5,8 @@ use std::process::ExitCode;
 use videoduplicate::actions::{execute, plan, FileAction};
 use videoduplicate::cache::Cache;
 use videoduplicate::config::Config;
-use videoduplicate::exact::find_duplicates;
+use videoduplicate::exact::find_duplicates_with;
+use videoduplicate::lint::{lint, LintConfig, LintKind};
 use videoduplicate::replication::replication_report;
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
@@ -109,7 +110,7 @@ fn embed_ai_embeddings(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: videoduplicate <exact|scan|compare|find|music|names|dirs> <folder> [options]\n\
+        "usage: videoduplicate <exact|scan|compare|find|music|names|dirs|lint> <folder> [options]\n\
          \n\
          commands:\n\
            exact    byte-identical duplicates only\n\
@@ -119,8 +120,10 @@ fn usage() -> ! {
            music    duplicate detection for music files (tags, optional audio content)\n\
            names    fuzzy file-name duplicates (name similarity + size tolerance)\n\
            dirs     duplicate folder trees (bottom-up digest of every file)\n\
+           lint     filesystem hygiene: broken symlinks, empty files/dirs, non-stripped binaries, bad uid/gid\n\
          \n\
          options:\n\
+           --all-files        exact mode: compare every file, not only videos\n\
            --db <path>        cache database (default: videoduplicate.db)\n\
            --percent <n>      similarity threshold (default: 96; music: tag threshold, default 85)\n\
            --thumbnails <n>   samples per video (default: 1)\n\
@@ -208,6 +211,7 @@ fn main() -> ExitCode {
                 }));
             }
             "--apply" => apply = true,
+            "--all-files" => config.exact_include_all_files = true,
             "--report-json" => report_json = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report-csv" => report_csv = Some(args.next().unwrap_or_else(|| usage()).into()),
             other => {
@@ -233,7 +237,7 @@ fn main() -> ExitCode {
 
     match command.as_str() {
         "exact" => {
-            let groups = match find_duplicates(&root) {
+            let groups = match find_duplicates_with(&root, &config) {
                 Ok(groups) => groups,
                 Err(err) => {
                     eprintln!("Error scanning {}: {err}", root.display());
@@ -460,6 +464,38 @@ fn main() -> ExitCode {
                         println!("  {}", path.display());
                     }
                 }
+            }
+            ExitCode::SUCCESS
+        }
+        "lint" => {
+            let config = LintConfig::default();
+            let items = lint(&root, &config);
+            if items.is_empty() {
+                println!("No lint issues found in {}", root.display());
+            } else {
+                println!("{} lint issue(s) in {}:", items.len(), root.display());
+                for kind in [
+                    LintKind::BrokenSymlink,
+                    LintKind::EmptyFile,
+                    LintKind::EmptyDir,
+                    LintKind::NonStrippedBinary,
+                    LintKind::BadUidGid,
+                ] {
+                    let matching: Vec<_> = items.iter().filter(|item| item.kind == kind).collect();
+                    if matching.is_empty() {
+                        continue;
+                    }
+                    println!("\n{} ({}):", kind.label(), matching.len());
+                    for item in matching {
+                        println!("  {}", item.path.display());
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            if config.non_stripped_binaries || config.bad_uid_gid {
+                println!(
+                    "\nnote: non-stripped binary and uid/gid checks are unavailable on this platform"
+                );
             }
             ExitCode::SUCCESS
         }
