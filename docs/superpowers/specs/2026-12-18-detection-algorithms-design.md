@@ -1,7 +1,7 @@
 # 検出アルゴリズム拡張(C) 設計
 
 日付: 2026-12-18
-状態: ドラフト(builder check 前)
+状態: 実装済み(2026-12-18、タスク1〜12)
 関連: `docs/superpowers/specs/2026-12-17-priority-batch-fingerprint-selection-design.md`, `docs/IMPLEMENTATION-LIST.md`, `docs/COMPETITIVE-ANALYSIS.md`
 
 ## 1. 意図
