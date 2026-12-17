@@ -100,6 +100,10 @@ pub struct Config {
     pub enable_ai_partial_detection: bool,
     /// Per-frame cosine hit threshold for the AI dense pass (percent).
     pub ai_partial_hit_percent: f32,
+    /// Whole-video AI similarity as an extra pair source (requires the `onnx` feature).
+    pub enable_ai_similarity: bool,
+    /// Mean embedding cosine a pair must reach to be grouped by AI similarity.
+    pub ai_similarity_threshold: f32,
     /// Folders whose files are master copies: a pair with both files inside
     /// them is never reported as a duplicate.
     pub reference_folders: Vec<std::path::PathBuf>,
@@ -149,6 +153,8 @@ impl Default for Config {
             ssim_threshold: 0.89,
             enable_ai_partial_detection: false,
             ai_partial_hit_percent: 89.0,
+            enable_ai_similarity: false,
+            ai_similarity_threshold: 0.90,
             reference_folders: Vec::new(),
             min_file_size: None,
             max_file_size: None,
@@ -225,6 +231,8 @@ mod tests {
         assert!(!config.use_phashing);
         assert_eq!(config.percent_duration_difference, 20.0);
         assert!(!config.enable_partial_clip_detection);
+        assert!(!config.enable_ai_similarity);
+        assert_eq!(config.ai_similarity_threshold, 0.90);
         assert_eq!(config.partial_clip_min_ratio, 0.10);
         assert_eq!(config.partial_clip_similarity_threshold, 0.80);
         assert!(config.partial_clip_require_visual_match);

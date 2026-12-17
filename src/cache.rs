@@ -182,6 +182,15 @@ CREATE TABLE IF NOT EXISTS thumbnails(
     rgba BLOB NOT NULL,
     PRIMARY KEY(path, mtime, size, at_seconds)
 );
+CREATE TABLE IF NOT EXISTS ai_embeddings(
+    path TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    position REAL NOT NULL,
+    embedding BLOB NOT NULL,
+    PRIMARY KEY(path, model_id, position)
+);
 "#;
 
 const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps";
@@ -207,6 +216,14 @@ fn decode_pdq_hash(bytes: &[u8]) -> [u64; 4] {
         hash[i] = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
     }
     hash
+}
+
+fn encode_embedding(embedding: &[i8]) -> Vec<u8> {
+    embedding.iter().map(|&value| value as u8).collect()
+}
+
+fn decode_embedding(bytes: &[u8]) -> Vec<i8> {
+    bytes.iter().map(|&value| value as i8).collect()
 }
 
 /// Thumbnail keys carry milliseconds, the schema stores seconds.
@@ -406,6 +423,7 @@ impl Cache {
         tx.execute("DELETE FROM pdq_samples WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM pdq_files WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM thumbnails WHERE path = ?1", [path])?;
+        tx.execute("DELETE FROM ai_embeddings WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
         tx.commit()
     }
@@ -444,6 +462,63 @@ impl Cache {
         tx.commit()
     }
 
+    /// Replaces the AI embeddings of `path` for `model_id` in one transaction.
+    /// `size`/`mtime` identify the file state the embeddings were computed from.
+    pub fn put_ai_embeddings(
+        &mut self,
+        path: &str,
+        model_id: &str,
+        size: u64,
+        mtime: i64,
+        samples: &[(f64, Vec<i8>)],
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM ai_embeddings WHERE path = ?1 AND model_id = ?2",
+            rusqlite::params![path, model_id],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO ai_embeddings(path, model_id, size, mtime, position, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (position, embedding) in samples {
+                stmt.execute(rusqlite::params![
+                    path,
+                    model_id,
+                    size as i64,
+                    mtime,
+                    position,
+                    encode_embedding(embedding)
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// AI embeddings of `path` for `model_id` at this file state, ordered by
+    /// sample position. Rows cached for another size or mtime are not returned.
+    pub fn get_ai_embeddings(
+        &self,
+        path: &str,
+        model_id: &str,
+        size: u64,
+        mtime: i64,
+    ) -> rusqlite::Result<Vec<(f64, Vec<i8>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT position, embedding FROM ai_embeddings
+             WHERE path = ?1 AND model_id = ?2 AND size = ?3 AND mtime = ?4 ORDER BY position",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![path, model_id, size as i64, mtime],
+            |row| {
+                let position: f64 = row.get(0)?;
+                let bytes: Vec<u8> = row.get(1)?;
+                Ok((position, decode_embedding(&bytes)))
+            },
+        )?;
+        rows.collect()
+    }
+
     /// Entries with the same size and content hash (candidates for moved-file relink).
     pub fn find_by_hash(&self, size: u64, content_hash: &str) -> rusqlite::Result<Vec<CachedFile>> {
         let mut stmt = self.conn.prepare(&format!(
@@ -462,6 +537,10 @@ impl Cache {
         )?;
         tx.execute(
             "UPDATE samples SET path = ?2 WHERE path = ?1",
+            rusqlite::params![from, to],
+        )?;
+        tx.execute(
+            "UPDATE ai_embeddings SET path = ?2 WHERE path = ?1",
             rusqlite::params![from, to],
         )?;
         tx.commit()
@@ -514,6 +593,7 @@ impl Cache {
         for path in paths {
             if !Path::new(&path).exists() {
                 tx.execute("DELETE FROM samples WHERE path = ?1", [&path])?;
+                tx.execute("DELETE FROM ai_embeddings WHERE path = ?1", [&path])?;
                 tx.execute("DELETE FROM files WHERE path = ?1", [&path])?;
                 removed += 1;
             }
@@ -529,6 +609,7 @@ impl Cache {
         tx.execute("DELETE FROM pdq_samples", [])?;
         tx.execute("DELETE FROM pdq_files", [])?;
         tx.execute("DELETE FROM thumbnails", [])?;
+        tx.execute("DELETE FROM ai_embeddings", [])?;
         tx.execute("DELETE FROM files", [])?;
         tx.commit()
     }
@@ -1080,6 +1161,22 @@ mod tests {
         assert_eq!(cache.get_pdq_file("a.mp4").unwrap(), Some(state));
         cache.delete_file("a.mp4").unwrap();
         assert_eq!(cache.get_pdq_file("a.mp4").unwrap(), None);
+    }
+
+    #[test]
+    fn ai_embeddings_roundtrip_and_are_deleted_with_the_file() {
+        let (_dir, mut cache) = temp_cache();
+        cache.put_ai_embeddings("a.mp4", "m1", 10, 100, &[(0.5, vec![1, -2, 3])]).unwrap();
+        assert_eq!(
+            cache.get_ai_embeddings("a.mp4", "m1", 10, 100).unwrap(),
+            vec![(0.5, vec![1, -2, 3])]
+        );
+        assert!(cache.get_ai_embeddings("a.mp4", "m2", 10, 100).unwrap().is_empty());
+        // Same path but changed content state: no stale embeddings.
+        assert!(cache.get_ai_embeddings("a.mp4", "m1", 11, 100).unwrap().is_empty());
+        assert!(cache.get_ai_embeddings("a.mp4", "m1", 10, 101).unwrap().is_empty());
+        cache.delete_file("a.mp4").unwrap();
+        assert!(cache.get_ai_embeddings("a.mp4", "m1", 10, 100).unwrap().is_empty());
     }
 
     #[test]

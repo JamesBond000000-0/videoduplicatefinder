@@ -9,7 +9,10 @@ use videoduplicate::exact::find_duplicates;
 use videoduplicate::replication::replication_report;
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
-use videoduplicate::scan::{compare_entries, find_partial_clips, mtime_millis, scan, NearDuplicateGroup};
+use videoduplicate::scan::{
+    compare_entries_with_ai, find_partial_clips, mtime_millis, scan, AiEmbeddings,
+    NearDuplicateGroup, ScannedEntry,
+};
 use videoduplicate::selection::select_all_but_keeper;
 use videoduplicate::session::SessionData;
 
@@ -48,6 +51,58 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Runs the whole-video AI embedding pass, reusing cached embeddings.
+/// Prints (but does not fail on) per-file errors; `None` means no AI pairs.
+#[cfg(feature = "onnx")]
+fn embed_ai_embeddings(
+    ai_model: &std::path::Path,
+    entries: &[ScannedEntry],
+    config: &Config,
+    cache: &mut Cache,
+    source: &CliFfmpeg,
+) -> Option<AiEmbeddings> {
+    match videoduplicate::ai_onnx::OnnxEmbedder::new(ai_model) {
+        Ok(mut embedder) => match videoduplicate::scan::embed_ai_frames(
+            entries,
+            config,
+            cache,
+            source,
+            &mut embedder,
+        ) {
+            Ok((embeddings, errors)) => {
+                for (path, error) in &errors {
+                    eprintln!(
+                        "warning: AI embedding skipped {}: {error}",
+                        path.display()
+                    );
+                }
+                Some(embeddings)
+            }
+            Err(err) => {
+                eprintln!("AI embedding pass failed: {err:#}");
+                None
+            }
+        },
+        Err(err) => {
+            eprintln!("Cannot load AI model {}: {err:#}", ai_model.display());
+            None
+        }
+    }
+}
+
+/// Without the `onnx` feature `--ai-similarity` is warned about and ignored,
+/// so the pass is never requested.
+#[cfg(not(feature = "onnx"))]
+fn embed_ai_embeddings(
+    _ai_model: &std::path::Path,
+    _entries: &[ScannedEntry],
+    _config: &Config,
+    _cache: &mut Cache,
+    _source: &CliFfmpeg,
+) -> Option<AiEmbeddings> {
+    None
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage: videoduplicate <exact|scan|compare|find> <folder> [options]\n\
@@ -68,6 +123,7 @@ fn usage() -> ! {
            --partial          enable partial-clip detection (audio fingerprint)\n\
            --no-visual-confirm  skip visual confirmation of partial clips\n\
            --ai-partial       enable AI dense partial detection (needs --features onnx)\n\
+           --ai-similarity    add whole-video AI similarity to grouping (needs --features onnx)\n\
            --ai-model <path>  ONNX model (default: models/dinov2-small-int8.onnx)\n\
            --save-session <path>  write the results as a restorable JSON session\n\
            --keep <n>         report over/under-replicated groups at n copies\n\
@@ -118,6 +174,7 @@ fn main() -> ExitCode {
             "--partial" => config.enable_partial_clip_detection = true,
             "--no-visual-confirm" => config.partial_clip_require_visual_match = false,
             "--ai-partial" => config.enable_ai_partial_detection = true,
+            "--ai-similarity" => config.enable_ai_similarity = true,
             "--ai-model" => ai_model = args.next().unwrap_or_else(|| usage()).into(),
             "--save-session" => save_session = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--keep" => {
@@ -147,6 +204,15 @@ fn main() -> ExitCode {
     if apply && action.is_none() {
         eprintln!("--apply needs --action");
         usage();
+    }
+
+    // Without the ONNX runtime the flag can do nothing: warn and ignore it.
+    #[cfg(not(feature = "onnx"))]
+    if config.enable_ai_similarity {
+        eprintln!(
+            "warning: --ai-similarity needs a build with --features onnx; ignoring it"
+        );
+        config.enable_ai_similarity = false;
     }
 
     match command.as_str() {
@@ -356,7 +422,23 @@ fn main() -> ExitCode {
                 root.display()
             );
             if command != "scan" {
-                let groups = compare_entries(&outcome.entries, &config);
+                let ai_embeddings = if config.enable_ai_similarity {
+                    embed_ai_embeddings(
+                        &ai_model,
+                        &outcome.entries,
+                        &config,
+                        &mut cache,
+                        &source,
+                    )
+                } else {
+                    None
+                };
+                let groups = compare_entries_with_ai(
+                    &outcome.entries,
+                    &config,
+                    |_, _| true,
+                    ai_embeddings.as_ref(),
+                );
                 let partial_groups = if config.enable_partial_clip_detection {
                     find_partial_clips(&outcome.entries, &config, &source)
                 } else {

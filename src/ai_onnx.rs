@@ -30,6 +30,8 @@ mod inner {
     pub struct OnnxEmbedder {
         _environment: ort::environment::Environment,
         session: Session,
+        /// `model file stem-input side`: keys cached embeddings to the model.
+        model_id: String,
     }
 
     impl OnnxEmbedder {
@@ -38,22 +40,38 @@ mod inner {
             let session = Session::builder(&environment)?
                 .commit_from_file(model_path)
                 .with_context(|| format!("loading ONNX model {}", model_path.display()))?;
+            let stem = model_path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "model".to_string());
             Ok(Self {
                 _environment: environment,
                 session,
+                model_id: format!("{stem}-{INPUT_SIDE}"),
             })
         }
 
-        /// Embeds one 224x224 RGB24 frame into a quantized, L2-normalized vector.
-        pub fn embed_rgb224(&mut self, rgb: &[u8]) -> anyhow::Result<Vec<i8>> {
+        /// Side length of the square RGB frame the model consumes.
+        pub fn input_side(&self) -> usize {
+            INPUT_SIDE
+        }
+
+        /// Cache identity of this model: file stem plus input side, so a
+        /// different model never reuses stale embeddings.
+        pub fn model_id(&self) -> &str {
+            &self.model_id
+        }
+
+        /// Embeds one `size` x `size` RGB24 frame into a quantized, L2-normalized vector.
+        pub fn embed_rgb(&mut self, rgb: &[u8], size: usize) -> anyhow::Result<Vec<i8>> {
             anyhow::ensure!(
-                rgb.len() == INPUT_SIDE * INPUT_SIDE * 3,
-                "expected 224x224 RGB24 frame, got {} bytes",
+                rgb.len() == size * size * 3,
+                "expected {size}x{size} RGB24 frame, got {} bytes",
                 rgb.len()
             );
 
             // NCHW, ImageNet-normalized.
-            let plane = INPUT_SIDE * INPUT_SIDE;
+            let plane = size * size;
             let mut input = vec![0f32; 3 * plane];
             for (pixel, channels) in rgb.chunks_exact(3).enumerate() {
                 for c in 0..3 {
@@ -61,8 +79,7 @@ mod inner {
                 }
             }
 
-            let tensor =
-                ort::value::Tensor::from_array(([1usize, 3, INPUT_SIDE, INPUT_SIDE], input))?;
+            let tensor = ort::value::Tensor::from_array(([1usize, 3, size, size], input))?;
             let outputs = self.session.run(ort::inputs!["pixel_values" => tensor])?;
 
             let value = outputs
@@ -88,6 +105,11 @@ mod inner {
                 embedding
             };
             Ok(crate::ai::quantize_unit_vector(&normalized))
+        }
+
+        /// Embeds one 224x224 RGB24 frame.
+        pub fn embed_rgb224(&mut self, rgb: &[u8]) -> anyhow::Result<Vec<i8>> {
+            self.embed_rgb(rgb, INPUT_SIDE)
         }
     }
 

@@ -25,6 +25,16 @@ pub trait FrameSource: Send + Sync {
         anyhow::bail!("dense RGB sampling is not supported by this source")
     }
 
+    /// One `size` x `size` RGB24 frame at `timestamp_seconds`, for AI matching.
+    fn ai_frame(
+        &self,
+        _path: &Path,
+        _timestamp_seconds: f64,
+        _size: usize,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        anyhow::bail!("AI frame sampling is not supported by this source")
+    }
+
     /// One 512x512 gray frame at `timestamp_seconds`, for PDQ.
     fn gray_frame_512(
         &self,
@@ -300,6 +310,23 @@ impl FrameSource for CliFfmpeg {
             .map(|frame| frame.to_vec())
             .collect())
     }
+
+    fn ai_frame(
+        &self,
+        path: &Path,
+        timestamp_seconds: f64,
+        size: usize,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let bytes = run_capture(
+            &self.ffmpeg,
+            &Self::rgb_frame_args(path, timestamp_seconds, size, size),
+        )?;
+        match bytes.len() {
+            0 => Ok(None),
+            len if len == size * size * 3 => Ok(Some(bytes)),
+            other => anyhow::bail!("unexpected AI frame size: {other} bytes"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -416,6 +443,30 @@ mod tests {
         .map(OsString::from)
         .collect();
         assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn sources_without_ai_sampling_report_it() {
+        struct BareSource;
+        impl FrameSource for BareSource {
+            fn probe(&self, _path: &Path) -> anyhow::Result<MediaInfo> {
+                unimplemented!()
+            }
+            fn gray_frame(
+                &self,
+                _path: &Path,
+                _timestamp_seconds: f64,
+            ) -> anyhow::Result<Option<Vec<u8>>> {
+                unimplemented!()
+            }
+            fn audio_pcm(&self, _path: &Path) -> anyhow::Result<Vec<i16>> {
+                unimplemented!()
+            }
+        }
+        let err = BareSource
+            .ai_frame(Path::new("in.mp4"), 0.0, 224)
+            .unwrap_err();
+        assert!(err.to_string().contains("AI frame sampling"));
     }
 
     #[test]
