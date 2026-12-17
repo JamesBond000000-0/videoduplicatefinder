@@ -257,6 +257,30 @@ fn pair_moved_files(
     records
 }
 
+/// Pairs the files moved from each root with the quarantine copies that
+/// appeared under that same root, so a batch move across roots stays undoable.
+fn pair_moved_files_per_root(
+    roots: &[PathBuf],
+    before: &[(PathBuf, BTreeSet<PathBuf>)],
+    done: &[PathBuf],
+    facts: &HashMap<PathBuf, (u64, i64)>,
+) -> Vec<MoveRecord> {
+    let mut records = Vec::new();
+    for (root, old) in before {
+        let mut fresh: Vec<PathBuf> = quarantine_files(&root.join(QUARANTINE_DIR_NAME))
+            .difference(old)
+            .cloned()
+            .collect();
+        let moved_from_root: Vec<PathBuf> = done
+            .iter()
+            .filter(|path| actions::containing_root(roots, path) == Some(root.as_path()))
+            .cloned()
+            .collect();
+        records.extend(pair_moved_files(&moved_from_root, &mut fresh, facts));
+    }
+    records
+}
+
 /// Report paths for the export field: JSON is the typed path (default
 /// `report.json`) and CSV shares its stem.
 fn report_paths(input: &str) -> (PathBuf, PathBuf) {
@@ -503,6 +527,8 @@ pub(crate) fn touch_thumbnail_lru(
 
 pub struct GuiApp {
     root: PathBuf,
+    /// Every root of the last scan (`;`-separated folder input).
+    roots: Vec<PathBuf>,
     root_input: String,
     reference_input: String,
     originals_input: String,
@@ -618,6 +644,11 @@ impl GuiApp {
             None if !settings.root_input.trim().is_empty() => settings.root_input.clone(),
             None => ".".to_string(),
         };
+        let roots = split_roots(&root_input);
+        let root = roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(root_input.trim()));
         let dark_mode_preference = settings.dark_mode;
         if let Some(dark) = dark_mode_preference {
             ctx.set_theme(if dark {
@@ -627,7 +658,8 @@ impl GuiApp {
             });
         }
         let mut app = Self {
-            root: PathBuf::from(root_input.trim()),
+            root,
+            roots,
             root_input,
             reference_input: settings.reference_input.clone(),
             originals_input: String::new(),
@@ -743,6 +775,7 @@ impl GuiApp {
             return;
         }
         self.root = root;
+        self.roots = roots.clone();
         self.aliases.clear();
         // A plan drawn for the previous results must not survive a rescan:
         // its paths could act on files that are no longer duplicates.
@@ -1090,19 +1123,24 @@ impl GuiApp {
             return;
         }
 
-        // The plan knows the originals; the quarantine folder diff tells where
-        // each one landed, so the batch stays undoable and auditable.
-        let quarantine = self.root.join(QUARANTINE_DIR_NAME);
-        let before = quarantine_files(&quarantine);
-        let report = actions::execute(&self.root, &plan, false);
-        let mut fresh: Vec<PathBuf> = quarantine_files(&quarantine)
-            .difference(&before)
-            .cloned()
+        // The plan knows the originals; each root's quarantine folder diff
+        // tells where each one landed, so the batch stays undoable and
+        // auditable even when the scan covered several roots.
+        let quarantines: Vec<(PathBuf, BTreeSet<PathBuf>)> = self
+            .roots
+            .iter()
+            .map(|root| {
+                (
+                    root.clone(),
+                    quarantine_files(&root.join(QUARANTINE_DIR_NAME)),
+                )
+            })
             .collect();
+        let report = actions::execute_in_roots(&self.roots, &plan, false);
         for path in &report.done {
             self.selected.remove(path);
         }
-        let records = pair_moved_files(&report.done, &mut fresh, &facts);
+        let records = pair_moved_files_per_root(&self.roots, &quarantines, &report.done, &facts);
 
         let mut errors: Vec<String> = report
             .failed
@@ -1257,7 +1295,7 @@ impl GuiApp {
             self.action_preview = Some(plan);
             return;
         }
-        let report = actions::execute(&self.root, &plan, false);
+        let report = actions::execute_in_roots(&self.roots, &plan, false);
         let mut status = format!(
             "{} action(s) done, {} reclaimed",
             report.done.len(),
@@ -1281,7 +1319,7 @@ impl GuiApp {
     fn export_report(&mut self, csv: bool) {
         self.refresh_keeper_memo();
         let mut report = ReportData::capture_with_broken(
-            &self.root,
+            &self.roots,
             &self.config,
             &self.entries,
             &self.groups,
@@ -1895,10 +1933,14 @@ impl eframe::App for GuiApp {
                 .open(&mut open)
                 .show(ui.ctx(), |ui| {
                     let quarantine_dir = videoduplicate::quarantine::QUARANTINE_DIR_NAME;
+                    let destination = if self.roots.len() > 1 {
+                        format!("the {quarantine_dir} folder of each root")
+                    } else {
+                        format!("{}\\{quarantine_dir}", self.root.display())
+                    };
                     ui.label(format!(
-                        "Move {} to {}\\{quarantine_dir}?",
-                        files(movable.len()),
-                        self.root.display()
+                        "Move {} to {destination}?",
+                        files(movable.len())
                     ));
                     ui.label("The files are kept on disk and this can be undone.");
                     ui.horizontal(|ui| {
@@ -2409,5 +2451,40 @@ mod tests {
             MISSING_ENTRY_REASON
         );
         assert!(MISSING_ENTRY_REASON.contains("rescan"));
+    }
+
+    #[test]
+    fn move_records_pair_each_root_with_its_own_quarantine() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let roots = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        // Before the move: the first root already quarantines a same-named file.
+        std::fs::create_dir_all(first.path().join(".duplicates")).unwrap();
+        std::fs::write(first.path().join(".duplicates/clip.mp4"), b"old").unwrap();
+        let before: Vec<(PathBuf, BTreeSet<PathBuf>)> = roots
+            .iter()
+            .map(|root| (root.clone(), quarantine_files(&root.join(".duplicates"))))
+            .collect();
+        // The move: both roots quarantine a clip.mp4; the first one collides
+        // and lands as "clip (1).mp4".
+        std::fs::write(first.path().join(".duplicates/clip (1).mp4"), b"one").unwrap();
+        std::fs::create_dir_all(second.path().join(".duplicates")).unwrap();
+        std::fs::write(second.path().join(".duplicates/clip.mp4"), b"two").unwrap();
+        let done = vec![
+            first.path().join("clip.mp4"),
+            second.path().join("clip.mp4"),
+        ];
+
+        let records = pair_moved_files_per_root(&roots, &before, &done, &HashMap::new());
+
+        assert_eq!(records.len(), 2);
+        for record in &records {
+            assert!(
+                record.moved.starts_with(record.original.parent().unwrap()),
+                "{} was paired with {}",
+                record.original.display(),
+                record.moved.display()
+            );
+        }
     }
 }

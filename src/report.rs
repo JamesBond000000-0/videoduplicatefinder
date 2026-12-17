@@ -7,7 +7,7 @@
 //! encoding (paths are stored lossily as strings).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
@@ -24,6 +24,10 @@ const CSV_HEADER: &str = "group,difference,keeper,path,size,duration";
 pub struct ReportData {
     pub version: u32,
     pub root: String,
+    /// Every root the scan covered; `root` is the first one. Reports from
+    /// before this field existed have an empty list.
+    #[serde(default)]
+    pub roots: Vec<String>,
     /// Unix timestamp in seconds when the report was captured.
     pub generated_at: u64,
     pub config: Config,
@@ -75,23 +79,28 @@ impl ReportData {
         groups: &[NearDuplicateGroup],
         partial_clips: &[PartialClipGroup],
     ) -> Self {
-        Self::capture_with_broken(root, config, entries, groups, partial_clips, &[])
+        Self::capture_with_broken(&[root.to_path_buf()], config, entries, groups, partial_clips, &[])
     }
 
     /// Like [`ReportData::capture`], also recording the broken-media list of
-    /// the scan (`--check-broken`).
+    /// the scan (`--check-broken`) and every root it covered.
     pub fn capture_with_broken(
-        root: &Path,
+        roots: &[PathBuf],
         config: &Config,
         entries: &[ScannedEntry],
         groups: &[NearDuplicateGroup],
         partial_clips: &[PartialClipGroup],
         broken: &[BrokenMedia],
     ) -> Self {
-        let session = SessionData::capture(root, entries, groups, partial_clips);
+        let root = roots.first().cloned().unwrap_or_default();
+        let session = SessionData::capture(&root, entries, groups, partial_clips);
         ReportData {
             version: REPORT_VERSION,
             root: session.root,
+            roots: roots
+                .iter()
+                .map(|root| root.to_string_lossy().into_owned())
+                .collect(),
             generated_at: now_seconds(),
             config: config.clone(),
             entries: session.entries,
@@ -274,6 +283,20 @@ mod tests {
         let old = r#"{"version":1,"root":"x","generated_at":0,"config":{},"entries":[],"groups":[],"partial_clips":[]}"#;
         let parsed: ReportData = serde_json::from_str(old).unwrap();
         assert!(parsed.broken.is_empty());
+    }
+
+    #[test]
+    fn multi_root_capture_records_every_root_and_old_reports_still_load() {
+        let roots = vec![PathBuf::from("C:/a"), PathBuf::from("D:/b")];
+        let report =
+            ReportData::capture_with_broken(&roots, &Config::default(), &[], &[], &[], &[]);
+        assert_eq!(report.root, "C:/a");
+        assert_eq!(report.roots, vec!["C:/a".to_string(), "D:/b".to_string()]);
+
+        // A report written before the field existed still loads.
+        let old = r#"{"version":1,"root":"x","generated_at":0,"config":{},"entries":[],"groups":[],"partial_clips":[]}"#;
+        let parsed: ReportData = serde_json::from_str(old).unwrap();
+        assert!(parsed.roots.is_empty());
     }
 
     #[test]

@@ -818,7 +818,7 @@ fn main() -> ExitCode {
                 }
                 if report_json.is_some() || report_csv.is_some() {
                     let report = ReportData::capture_with_broken(
-                        &root,
+                        &roots,
                         &config,
                         &outcome.entries,
                         &groups,

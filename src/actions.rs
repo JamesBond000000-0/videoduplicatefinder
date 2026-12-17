@@ -100,6 +100,23 @@ pub fn plan(
 /// A failure is recorded in [`ActionReport::failed`] and never stops the
 /// remaining actions.
 pub fn execute(root: &Path, plan: &ActionPlan, dry_run: bool) -> ActionReport {
+    let roots = [root.to_path_buf()];
+    execute_in_roots(&roots, plan, dry_run)
+}
+
+/// Deepest root that contains `path`, if any; a nested root wins over its
+/// parent.
+pub fn containing_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a Path> {
+    roots
+        .iter()
+        .filter(|root| path.starts_with(root.as_path()))
+        .max_by_key(|root| root.components().count())
+        .map(|root| root.as_path())
+}
+
+/// Like [`execute`], but each planned path runs below the root that contains
+/// it. A quarantine path under no root is reported as failed.
+pub fn execute_in_roots(roots: &[PathBuf], plan: &ActionPlan, dry_run: bool) -> ActionReport {
     let mut report = ActionReport::default();
     for planned in &plan.actions {
         if dry_run {
@@ -107,7 +124,7 @@ pub fn execute(root: &Path, plan: &ActionPlan, dry_run: bool) -> ActionReport {
             report.reclaimed_bytes += planned.size;
             continue;
         }
-        match apply(root, planned) {
+        match apply(containing_root(roots, &planned.path), planned) {
             Ok(()) => {
                 report.done.push(planned.path.clone());
                 report.reclaimed_bytes += planned.size;
@@ -118,9 +135,12 @@ pub fn execute(root: &Path, plan: &ActionPlan, dry_run: bool) -> ActionReport {
     report
 }
 
-fn apply(root: &Path, planned: &PlannedAction) -> Result<(), String> {
+fn apply(root: Option<&Path>, planned: &PlannedAction) -> Result<(), String> {
     match &planned.action {
         FileAction::MoveToQuarantine => {
+            let root = root.ok_or_else(|| {
+                format!("{} is outside the scan roots", planned.path.display())
+            })?;
             move_to_quarantine_if_unchanged(root, &planned.path, planned.size, planned.mtime)
                 .map(|_moved| ())
                 .map_err(|err| err.to_string())
@@ -344,5 +364,68 @@ mod tests {
         assert_eq!(report.done, vec![existing.clone()]);
         assert!(!existing.exists());
         assert_eq!(report.reclaimed_bytes, 4);
+    }
+
+    #[test]
+    fn quarantine_uses_the_root_containing_each_path() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let second_file = second.path().join("b.mp4");
+        std::fs::write(&second_file, b"two").unwrap();
+        let meta = std::fs::metadata(&second_file).unwrap();
+        let plan = ActionPlan {
+            actions: vec![PlannedAction {
+                path: second_file.clone(),
+                action: FileAction::MoveToQuarantine,
+                size: meta.len(),
+                mtime: crate::scan::mtime_millis(&meta),
+            }],
+            reclaimed_bytes: 3,
+        };
+
+        let roots = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        let report = execute_in_roots(&roots, &plan, false);
+
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert!(
+            first.path().join(".duplicates").read_dir().is_err(),
+            "nothing may land under the first root"
+        );
+        assert_eq!(
+            std::fs::read(second.path().join(".duplicates/b.mp4")).unwrap(),
+            b"two"
+        );
+        assert!(!second_file.exists());
+    }
+
+    #[test]
+    fn quarantine_outside_every_root_is_reported_as_failed() {
+        let stray_dir = tempfile::tempdir().unwrap();
+        let root_dir = tempfile::tempdir().unwrap();
+        let stray = stray_dir.path().join("stray.mp4");
+        std::fs::write(&stray, b"data").unwrap();
+        let meta = std::fs::metadata(&stray).unwrap();
+        let plan = ActionPlan {
+            actions: vec![PlannedAction {
+                path: stray.clone(),
+                action: FileAction::MoveToQuarantine,
+                size: meta.len(),
+                mtime: crate::scan::mtime_millis(&meta),
+            }],
+            reclaimed_bytes: 4,
+        };
+
+        let roots = vec![root_dir.path().to_path_buf()];
+        let report = execute_in_roots(&roots, &plan, false);
+
+        assert!(report.done.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, stray);
+        assert!(
+            report.failed[0].1.contains("outside the scan roots"),
+            "{}",
+            report.failed[0].1
+        );
+        assert!(stray.exists());
     }
 }
