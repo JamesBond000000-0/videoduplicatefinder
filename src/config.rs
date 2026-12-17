@@ -13,6 +13,40 @@ pub enum FingerprintKind {
     WHash,
 }
 
+/// Named tolerance preset: applied once to a [`Config`] when selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TolerancePreset {
+    Strict,
+    Balanced,
+    Loose,
+}
+
+impl TolerancePreset {
+    /// Writes this preset's values into `config`. One-shot: later manual
+    /// changes (sliders, `--percent`) win because nothing re-applies it.
+    pub fn apply(self, config: &mut Config) {
+        match self {
+            TolerancePreset::Strict => {
+                config.percent = 98.0;
+                config.phash_required_matching_sample_ratio = 0.8;
+                config.use_ssim_confirmation = true;
+                config.ssim_threshold = 0.92;
+            }
+            TolerancePreset::Balanced => {
+                config.percent = 96.0;
+                config.phash_required_matching_sample_ratio = 0.6;
+                config.use_ssim_confirmation = false;
+            }
+            TolerancePreset::Loose => {
+                config.percent = 90.0;
+                config.phash_required_matching_sample_ratio = 0.4;
+                config.use_ssim_confirmation = false;
+            }
+        }
+    }
+}
+
 /// Matching configuration, mirroring VDF's defaults.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -27,6 +61,17 @@ pub struct Config {
     /// Visual fingerprint for comparison; when not `Gray` it wins over the
     /// legacy pHash flags above.
     pub fingerprint: FingerprintKind,
+    /// Side of the square comparison grid for the gray-difference metric;
+    /// clamped to 8/16/32 by [`Config::effective_comparison_side`]. pHash/PDQ
+    /// keep their native size.
+    pub comparison_side: usize,
+    /// Side of the square hash grid for aHash/dHash/wHash; clamped to 8/16/32
+    /// by [`Config::effective_hash_side`]. The default 8 reproduces the legacy
+    /// 64-bit hashes.
+    pub hash_side: usize,
+    /// Last tolerance preset applied (kept for display); it is not re-applied
+    /// at compare time.
+    pub tolerance_preset: Option<TolerancePreset>,
     /// Duration prefilter tolerance in percent (default 20).
     pub percent_duration_difference: f64,
     pub duration_difference_min_seconds: f64,
@@ -83,6 +128,9 @@ impl Default for Config {
             use_phashing: false,
             combine_grayscale_and_phash: false,
             fingerprint: FingerprintKind::Gray,
+            comparison_side: 32,
+            hash_side: 8,
+            tolerance_preset: None,
             percent_duration_difference: 20.0,
             duration_difference_min_seconds: 0.0,
             duration_difference_max_seconds: 0.0,
@@ -114,6 +162,28 @@ impl Default for Config {
 }
 
 impl Config {
+    /// `comparison_side` rounded to the supported 8/16/32 grid.
+    pub fn effective_comparison_side(&self) -> usize {
+        if self.comparison_side <= 12 {
+            8
+        } else if self.comparison_side <= 24 {
+            16
+        } else {
+            32
+        }
+    }
+
+    /// `hash_side` rounded to the supported 8/16/32 grid.
+    pub fn effective_hash_side(&self) -> usize {
+        if self.hash_side <= 12 {
+            8
+        } else if self.hash_side <= 24 {
+            16
+        } else {
+            32
+        }
+    }
+
     /// Allowed duration difference in seconds (VDF `GetDurationToleranceSeconds`).
     pub fn duration_tolerance_seconds(&self, duration_seconds: f64) -> f64 {
         if self.percent_duration_difference > 0.0 {
@@ -279,5 +349,21 @@ mod tests {
         let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(back.percent, 88.0);
         assert_eq!(back.reference_folders, vec![std::path::PathBuf::from("D:\\masters")]);
+    }
+
+    #[test]
+    fn comparison_side_is_clamped_to_supported_values() {
+        assert_eq!(Config { comparison_side: 4, ..Config::default() }.effective_comparison_side(), 8);
+        assert_eq!(Config { comparison_side: 20, ..Config::default() }.effective_comparison_side(), 16);
+        assert_eq!(Config { comparison_side: 100, ..Config::default() }.effective_comparison_side(), 32);
+        assert_eq!(Config::default().effective_comparison_side(), 32);
+    }
+
+    #[test]
+    fn hash_side_is_clamped_to_supported_values() {
+        assert_eq!(Config { hash_side: 4, ..Config::default() }.effective_hash_side(), 8);
+        assert_eq!(Config { hash_side: 20, ..Config::default() }.effective_hash_side(), 16);
+        assert_eq!(Config { hash_side: 100, ..Config::default() }.effective_hash_side(), 32);
+        assert_eq!(Config::default().effective_hash_side(), 8);
     }
 }
