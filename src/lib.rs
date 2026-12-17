@@ -18,6 +18,7 @@ pub mod lint;
 pub mod music;
 pub mod name;
 pub mod partial;
+pub mod pattern;
 pub mod pdq;
 pub mod pdq_scan;
 pub mod probe;
