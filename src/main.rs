@@ -109,7 +109,7 @@ fn embed_ai_embeddings(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: videoduplicate <exact|scan|compare|find|music> <folder> [options]\n\
+        "usage: videoduplicate <exact|scan|compare|find|music|names|dirs> <folder> [options]\n\
          \n\
          commands:\n\
            exact    byte-identical duplicates only\n\
@@ -117,6 +117,8 @@ fn usage() -> ! {
            compare  group cached entries by similarity\n\
            find     scan, then compare\n\
            music    duplicate detection for music files (tags, optional audio content)\n\
+           names    fuzzy file-name duplicates (name similarity + size tolerance)\n\
+           dirs     duplicate folder trees (bottom-up digest of every file)\n\
          \n\
          options:\n\
            --db <path>        cache database (default: videoduplicate.db)\n\
@@ -415,6 +417,48 @@ fn main() -> ExitCode {
                 Err(err) => {
                     eprintln!("Music scan error: {err:#}");
                     return ExitCode::FAILURE;
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "names" => {
+            let groups = videoduplicate::name::find_name_duplicates(&root, &config);
+            if groups.is_empty() {
+                println!("No name-similar duplicates found in {}", root.display());
+            } else {
+                println!(
+                    "{} name-similar group(s) in {}:",
+                    groups.len(),
+                    root.display()
+                );
+                for (index, group) in groups.iter().enumerate() {
+                    println!(
+                        "\n[group {}] best similarity {:.1}%",
+                        index + 1,
+                        group.similarity * 100.0
+                    );
+                    for path in &group.paths {
+                        println!("  {}", path.display());
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "dirs" => {
+            let groups = videoduplicate::dirs::folder_digest(&root, &config);
+            if groups.is_empty() {
+                println!("No duplicate folder trees found in {}", root.display());
+            } else {
+                println!(
+                    "{} duplicate folder group(s) in {}:",
+                    groups.len(),
+                    root.display()
+                );
+                for group in &groups {
+                    println!("\n[{}]", &group.digest[..12.min(group.digest.len())]);
+                    for path in &group.paths {
+                        println!("  {}", path.display());
+                    }
                 }
             }
             ExitCode::SUCCESS

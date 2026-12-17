@@ -126,6 +126,10 @@ pub struct Config {
     pub music_duration_tolerance_percent: f64,
     /// Music mode: compare audio content in addition to tags.
     pub music_compare_content: bool,
+    /// Minimum name similarity (0-1) for the `names` mode.
+    pub name_similarity_threshold: f32,
+    /// Allowed size difference in percent for the `names` mode.
+    pub name_size_tolerance_percent: f32,
     /// Also compare horizontally mirrored frames (rotation/flip tolerance).
     pub compare_horizontally_flipped: bool,
     /// Also compare frames rotated by 90/180/270 degrees.
@@ -190,6 +194,8 @@ impl Default for Config {
             music_content_threshold: 0.80,
             music_duration_tolerance_percent: 5.0,
             music_compare_content: false,
+            name_similarity_threshold: 0.7,
+            name_size_tolerance_percent: 25.0,
             compare_horizontally_flipped: false,
             compare_rotated: false,
             use_ssim_confirmation: false,
@@ -461,5 +467,19 @@ mod tests {
         let old: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(old.music_tag_threshold, 0.85);
         assert_eq!(old.music_duration_tolerance_percent, 5.0);
+    }
+
+    #[test]
+    fn name_thresholds_have_defaults_and_old_settings_still_load() {
+        let config = Config::default();
+        assert_eq!(config.name_similarity_threshold, 0.7);
+        assert_eq!(config.name_size_tolerance_percent, 25.0);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.name_similarity_threshold, 0.7);
+        assert_eq!(old.name_size_tolerance_percent, 25.0);
+        let partial: Config =
+            serde_json::from_str(r#"{"name_similarity_threshold": 0.9}"#).unwrap();
+        assert_eq!(partial.name_similarity_threshold, 0.9);
+        assert_eq!(partial.name_size_tolerance_percent, 25.0);
     }
 }
