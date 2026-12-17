@@ -61,10 +61,14 @@ pub struct Config {
     /// Visual fingerprint for comparison; when not `Gray` it wins over the
     /// legacy pHash flags above.
     pub fingerprint: FingerprintKind,
-    /// Side of the square comparison grid for the gray metric and
-    /// aHash/dHash/wHash; clamped to 8/16/32 by
-    /// [`Config::effective_comparison_side`]. pHash/PDQ keep their native size.
+    /// Side of the square comparison grid for the gray-difference metric;
+    /// clamped to 8/16/32 by [`Config::effective_comparison_side`]. pHash/PDQ
+    /// keep their native size.
     pub comparison_side: usize,
+    /// Side of the square hash grid for aHash/dHash/wHash; clamped to 8/16/32
+    /// by [`Config::effective_hash_side`]. The default 8 reproduces the legacy
+    /// 64-bit hashes.
+    pub hash_side: usize,
     /// Last tolerance preset applied (kept for display); it is not re-applied
     /// at compare time.
     pub tolerance_preset: Option<TolerancePreset>,
@@ -125,6 +129,7 @@ impl Default for Config {
             combine_grayscale_and_phash: false,
             fingerprint: FingerprintKind::Gray,
             comparison_side: 32,
+            hash_side: 8,
             tolerance_preset: None,
             percent_duration_difference: 20.0,
             duration_difference_min_seconds: 0.0,
@@ -162,6 +167,17 @@ impl Config {
         if self.comparison_side <= 12 {
             8
         } else if self.comparison_side <= 24 {
+            16
+        } else {
+            32
+        }
+    }
+
+    /// `hash_side` rounded to the supported 8/16/32 grid.
+    pub fn effective_hash_side(&self) -> usize {
+        if self.hash_side <= 12 {
+            8
+        } else if self.hash_side <= 24 {
             16
         } else {
             32
@@ -341,5 +357,13 @@ mod tests {
         assert_eq!(Config { comparison_side: 20, ..Config::default() }.effective_comparison_side(), 16);
         assert_eq!(Config { comparison_side: 100, ..Config::default() }.effective_comparison_side(), 32);
         assert_eq!(Config::default().effective_comparison_side(), 32);
+    }
+
+    #[test]
+    fn hash_side_is_clamped_to_supported_values() {
+        assert_eq!(Config { hash_side: 4, ..Config::default() }.effective_hash_side(), 8);
+        assert_eq!(Config { hash_side: 20, ..Config::default() }.effective_hash_side(), 16);
+        assert_eq!(Config { hash_side: 100, ..Config::default() }.effective_hash_side(), 32);
+        assert_eq!(Config::default().effective_hash_side(), 8);
     }
 }

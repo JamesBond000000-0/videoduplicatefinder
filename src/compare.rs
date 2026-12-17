@@ -31,9 +31,9 @@ pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32
     let difference_limit = (1.0 - config.percent / 100.0) * a.len() as f32;
     let mut diff_sum = 0.0f32;
     for (frame_a, frame_b) in a.iter().zip(b) {
-        let (frame_a, scale) = downscale_to(frame_a, side);
-        let frame_b = downscale_to(frame_b, side).0;
-        let difference = if config.ignore_black_pixels || config.ignore_white_pixels {
+        let frame_a = downscale_to(frame_a, side);
+        let frame_b = downscale_to(frame_b, side);
+        diff_sum += if config.ignore_black_pixels || config.ignore_white_pixels {
             percentage_difference_masked(
                 &frame_a,
                 &frame_b,
@@ -43,9 +43,6 @@ pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32
         } else {
             percentage_difference(&frame_a, &frame_b)
         };
-        // Undo downscale_gray's squared-factor normalization so `percent`
-        // keeps its meaning at every side.
-        diff_sum += difference * scale;
         if diff_sum > difference_limit {
             return None; // already exceeding the tolerated difference
         }
@@ -54,16 +51,14 @@ pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32
     if difference.is_nan() { None } else { Some(difference) }
 }
 
-/// Downsamples a square gray frame to `side` when it is larger, returning the
-/// frame and the squared factor that [`downscale_gray`] normalized away.
-/// Frames of another size are compared as they are (factor 1).
-fn downscale_to(frame: &[u8], side: usize) -> (Cow<'_, [u8]>, f32) {
+/// Downsamples a square gray frame to `side` when it is larger; frames of
+/// another size are compared as they are.
+fn downscale_to(frame: &[u8], side: usize) -> Cow<'_, [u8]> {
     let from = (frame.len() as f64).sqrt() as usize;
     if from * from == frame.len() && from > side && from % side == 0 {
-        let factor = (from / side) as f32;
-        (Cow::Owned(downscale_gray(frame, from, side)), factor * factor)
+        Cow::Owned(downscale_gray(frame, from, side))
     } else {
-        (Cow::Borrowed(frame), 1.0)
+        Cow::Borrowed(frame)
     }
 }
 
@@ -304,7 +299,7 @@ fn compare_direction(a: &SampleSet, b: &SampleSet, config: &Config) -> Option<f3
             FingerprintKind::PDQ => None,
             FingerprintKind::PHash => compare_phash(&a.phashes, &b.phashes, config),
             kind => {
-                let side = config.effective_comparison_side();
+                let side = config.effective_hash_side();
                 compare_words(
                     &derived_hash_words(a, kind, side),
                     &derived_hash_words(b, kind, side),

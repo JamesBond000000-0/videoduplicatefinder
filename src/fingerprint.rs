@@ -376,12 +376,9 @@ pub fn bit_len(side: usize) -> u32 {
     (side * side) as u32
 }
 
-/// Block-averaged downscale of a square 8-bit gray image.
+/// Box-averaged downscale of a square 8-bit gray image.
 ///
-/// Each output pixel samples a `block × block` source window starting at
-/// `(y * block, x * block)`, clamped to the image edge. The window mean is
-/// normalized by the squared reduction factor, so a uniform window of value
-/// `v` yields `v / factor²` with `factor = from_side / to_side`.
+/// Each output pixel is the mean of its `from_side / to_side` square block.
 ///
 /// # Panics
 /// When `gray` is not `from_side × from_side` bytes, or `to_side` is zero or
@@ -400,22 +397,17 @@ pub fn downscale_gray(gray: &[u8], from_side: usize, to_side: usize) -> Vec<u8> 
     if factor == 1 {
         return gray.to_vec();
     }
-    // Keep the legacy 8×8 cell as the smallest averaging window: at side 8 the
-    // 32×32 frame is covered exactly by 4×4 blocks.
-    let block = (from_side / 8).max(factor).min(from_side);
-    let divisor = (block * block * factor * factor) as u32;
+    let block_area = (factor * factor) as u32;
     let mut out = vec![0u8; to_side * to_side];
     for y in 0..to_side {
         for x in 0..to_side {
-            let top = (y * block).min(from_side - block);
-            let left = (x * block).min(from_side - block);
             let mut sum = 0u32;
-            for dy in 0..block {
-                for dx in 0..block {
-                    sum += gray[(top + dy) * from_side + left + dx] as u32;
+            for dy in 0..factor {
+                for dx in 0..factor {
+                    sum += gray[(y * factor + dy) * from_side + x * factor + dx] as u32;
                 }
             }
-            out[y * to_side + x] = (sum / divisor) as u8;
+            out[y * to_side + x] = (sum / block_area) as u8;
         }
     }
     out
@@ -1002,7 +994,24 @@ mod tests {
         }
         let small = downscale_gray(&gray, 32, 16);
         assert_eq!(small.len(), 256);
-        assert_eq!(small[0], 50); // 16 pixels * 200 / 4 (2x2 average of 4x4 block)
-        assert_eq!(small[1], 0);
+        // The 4x4 block covers a 2x2 area of output pixels: those average to
+        // 200, the rest of the row is uncovered and averages to 0.
+        assert_eq!(small[0], 200);
+        assert_eq!(small[1], 200);
+        assert_eq!(small[2], 0);
+        assert_eq!(small[16], 200);
+        assert_eq!(small[18], 0);
+    }
+
+    #[test]
+    fn default_hash_side_reproduces_the_64_bit_hashes() {
+        use crate::config::{Config, FingerprintKind};
+
+        let frame: Vec<u8> = (0..GRAY_LEN).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let side = Config::default().effective_hash_side();
+        assert_eq!(side, 8);
+        assert_eq!(hash_words(&frame, FingerprintKind::AHash, side), vec![ahash(&frame)]);
+        assert_eq!(hash_words(&frame, FingerprintKind::DHash, side), vec![dhash(&frame)]);
+        assert_eq!(hash_words(&frame, FingerprintKind::WHash, side), vec![whash(&frame)]);
     }
 }

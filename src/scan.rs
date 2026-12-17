@@ -679,11 +679,11 @@ pub fn compare_entries_with(
     // elsewhere, so those get no tree.
     let orientation_comparison_enabled =
         config.compare_rotated || config.compare_horizontally_flipped;
-    let side = config.effective_comparison_side();
+    let hash_side = config.effective_hash_side();
     let reduction_bit_len = match config.fingerprint {
         FingerprintKind::PHash => 64,
         FingerprintKind::AHash | FingerprintKind::DHash | FingerprintKind::WHash => {
-            crate::fingerprint::bit_len(side)
+            crate::fingerprint::bit_len(hash_side)
         }
         FingerprintKind::Gray | FingerprintKind::PDQ => 0,
     };
@@ -697,7 +697,7 @@ pub fn compare_entries_with(
                     if kind == FingerprintKind::PHash {
                         set.phashes.clone()
                     } else {
-                        derived_hash_words(set, kind, side)
+                        derived_hash_words(set, kind, hash_side)
                             .into_iter()
                             .map(|words| words.first().copied().unwrap_or(0))
                             .collect()
