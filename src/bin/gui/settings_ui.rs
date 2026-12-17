@@ -2,7 +2,7 @@
 
 use eframe::egui;
 
-use videoduplicate::config::FingerprintKind;
+use videoduplicate::config::{FingerprintKind, TolerancePreset};
 
 use crate::app::GuiApp;
 
@@ -37,6 +37,10 @@ const SECTIONS: &[Section] = &[
         title: "Scan",
         rows: &[
             ("Visual fingerprint", fingerprint_row),
+            ("Comparison side", comparison_side_row),
+            ("Tolerance preset", tolerance_preset_row),
+            #[cfg(feature = "onnx")]
+            ("AI similarity", ai_similarity_row),
             ("Rotated compare", rotated_compare_row),
             ("Minimum file size", min_file_size_row),
             ("Maximum file size", max_file_size_row),
@@ -45,6 +49,7 @@ const SECTIONS: &[Section] = &[
             ("Include hidden folders", include_hidden_folders_row),
             ("Scan threads", scan_threads_row),
             ("Treat hardlinks as one", treat_hardlinks_as_one_row),
+            ("Check broken media", check_broken_media_row),
             ("Thumbnail position", thumbnail_position_row),
             ("Thumbnail cache limit", thumbnail_cache_row),
         ],
@@ -209,6 +214,113 @@ fn fingerprint_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) ->
     // The grouping changes with the fingerprint: rescan right away.
     app.start_scan();
     true
+}
+
+/// Comparison-grid sides offered by the settings row (the same 8/16/32 grid
+/// the config clamps to).
+const COMPARISON_SIDES: [usize; 3] = [8, 16, 32];
+
+fn comparison_side_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Comparison side");
+    let mut chosen = app.config.effective_comparison_side();
+    ui.add_enabled_ui(!app.scanning, |ui| {
+        egui::ComboBox::from_id_salt("comparison_side")
+            .selected_text(chosen.to_string())
+            .show_ui(ui, |ui| {
+                for side in COMPARISON_SIDES {
+                    ui.selectable_value(&mut chosen, side, side.to_string());
+                }
+            });
+    })
+    .response
+    .on_disabled_hover_text("Wait for the scan to finish");
+    if chosen == app.config.effective_comparison_side() {
+        return false;
+    }
+    app.config.comparison_side = chosen;
+    // The grid changes every sampled comparison: rescan right away.
+    app.start_scan();
+    true
+}
+
+fn tolerance_preset_label(preset: Option<TolerancePreset>) -> &'static str {
+    match preset {
+        None => "None",
+        Some(TolerancePreset::Strict) => "Strict",
+        Some(TolerancePreset::Balanced) => "Balanced",
+        Some(TolerancePreset::Loose) => "Loose",
+    }
+}
+
+/// Every tolerance preset the row offers, plus "None" to clear the label.
+const TOLERANCE_PRESETS: [Option<TolerancePreset>; 4] = [
+    None,
+    Some(TolerancePreset::Strict),
+    Some(TolerancePreset::Balanced),
+    Some(TolerancePreset::Loose),
+];
+
+fn tolerance_preset_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Tolerance preset");
+    let mut chosen = app.config.tolerance_preset;
+    ui.add_enabled_ui(!app.scanning, |ui| {
+        egui::ComboBox::from_id_salt("tolerance_preset")
+            .selected_text(tolerance_preset_label(chosen))
+            .show_ui(ui, |ui| {
+                for preset in TOLERANCE_PRESETS {
+                    ui.selectable_value(&mut chosen, preset, tolerance_preset_label(preset));
+                }
+            });
+    })
+    .response
+    .on_disabled_hover_text("Wait for the scan to finish");
+    if chosen == app.config.tolerance_preset {
+        return false;
+    }
+    app.config.tolerance_preset = chosen;
+    // One-shot: the preset writes its values now, then manual edits win. It
+    // only touches comparison tolerances, so orthogonal settings survive.
+    if let Some(preset) = chosen {
+        preset.apply(&mut app.config);
+    }
+    app.start_scan();
+    true
+}
+
+/// Whole-video AI similarity: an extra pair source that needs the ONNX runtime,
+/// so the row only exists in a build with the `onnx` feature.
+#[cfg(feature = "onnx")]
+fn ai_similarity_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let changed = ui
+        .add_enabled(
+            !app.scanning,
+            egui::Checkbox::new(&mut app.config.enable_ai_similarity, "AI similarity"),
+        )
+        .on_hover_text(format!(
+            "Compare whole videos with the AI embedding model ({}) as an extra pair source",
+            crate::app::AI_MODEL_PATH
+        ))
+        .on_disabled_hover_text("Wait for the scan to finish")
+        .changed();
+    if changed {
+        app.start_scan();
+    }
+    changed
+}
+
+fn check_broken_media_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let changed = ui
+        .add_enabled(
+            !app.scanning,
+            egui::Checkbox::new(&mut app.config.verify_media_decode, "Check broken media"),
+        )
+        .on_hover_text("Fully decode every file to report broken media (slower)")
+        .on_disabled_hover_text("Wait for the scan to finish")
+        .changed();
+    if changed {
+        app.start_scan();
+    }
+    changed
 }
 
 fn rotated_compare_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
@@ -429,6 +541,15 @@ mod tests {
     fn sections_use_the_required_headings() {
         let titles: Vec<&str> = SECTIONS.iter().map(|section| section.title).collect();
         assert_eq!(titles, ["General", "Scan", "Results", "Actions"]);
+    }
+
+    #[test]
+    fn new_rows_are_searchable() {
+        let labels: Vec<&str> = SECTIONS.iter().flat_map(|s| s.rows.iter()).map(|(l, _)| *l).collect();
+        for expected in ["Comparison side", "Tolerance preset", "Check broken media"] {
+            assert!(labels.contains(&expected), "missing {expected}");
+        }
+        assert!(matches_search("Comparison side", "side"));
     }
 
     #[test]

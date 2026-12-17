@@ -23,9 +23,13 @@ use videoduplicate::quarantine::{
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    compare_entries_with, find_partial_clips, media_facts, mtime_millis, scan, NearDuplicateGroup,
+    find_partial_clips, media_facts, mtime_millis, scan, BrokenMedia, NearDuplicateGroup,
     PartialClipGroup, ScannedEntry,
 };
+#[cfg(feature = "onnx")]
+use videoduplicate::scan::compare_entries_with_ai;
+#[cfg(not(feature = "onnx"))]
+use videoduplicate::scan::compare_entries_with;
 use videoduplicate::selection::{
     effective_keeper, movable_paths_for, pair_allowed_by_reference, select_all_but,
 };
@@ -39,6 +43,8 @@ struct ScanPayload {
     entries: Vec<ScannedEntry>,
     groups: Vec<NearDuplicateGroup>,
     partial_groups: Vec<PartialClipGroup>,
+    /// Files that sampled fine but failed full-decode verification.
+    broken: Vec<BrokenMedia>,
     /// Hard-link aliases folded away by the scan, keyed by representative.
     aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
     /// PDQ skips, collapsed into one status-line suffix.
@@ -149,6 +155,84 @@ fn pdq_note(errors: &[(PathBuf, String)]) -> Option<String> {
         count_noun(errors.len(), "file", "files"),
         path.display()
     ))
+}
+
+/// Note for the AI similarity setting: why the pass cannot run (PDQ groups on
+/// its own hashes, or a load/embedding failure), or `None` when it is off or
+/// ran cleanly.
+fn ai_status_note(config: &Config, failure: Option<&str>) -> Option<String> {
+    if !config.enable_ai_similarity {
+        return None;
+    }
+    if config.fingerprint == FingerprintKind::PDQ {
+        return Some("AI similarity is not used with the PDQ fingerprint".to_string());
+    }
+    failure.map(|reason| format!("AI similarity skipped: {reason}"))
+}
+
+/// The ONNX model the AI similarity pass loads, relative to the working
+/// directory (the CLI's default).
+#[cfg(feature = "onnx")]
+pub(crate) const AI_MODEL_PATH: &str = "models/dinov2-small-int8.onnx";
+
+/// Whole-video AI embeddings for a scan, or why they are unavailable. A
+/// model-load or embedding failure never aborts the scan: it only becomes a
+/// status note and the grouping falls back to the visual comparison. Per-file
+/// embedding errors are not fatal either; those files just contribute no AI
+/// pairs.
+#[cfg(feature = "onnx")]
+fn ai_embeddings_for(
+    config: &Config,
+    entries: &[ScannedEntry],
+    cache: &mut Cache,
+    source: &CliFfmpeg,
+) -> (Option<videoduplicate::scan::AiEmbeddings>, Option<String>) {
+    let model_path = Path::new(AI_MODEL_PATH);
+    let mut embedder = match videoduplicate::ai_onnx::OnnxEmbedder::with_spec(
+        model_path,
+        &config.ai_model_spec,
+    ) {
+        Ok(embedder) => embedder,
+        Err(err) => {
+            return (
+                None,
+                Some(format!("cannot load {}: {err:#}", model_path.display())),
+            )
+        }
+    };
+    match videoduplicate::scan::embed_ai_frames(entries, config, cache, source, &mut embedder) {
+        Ok((embeddings, _errors)) => (Some(embeddings), None),
+        Err(err) => (None, Some(format!("{err:#}"))),
+    }
+}
+
+/// Groups entries with the pair comparator, adding whole-video AI pairs when
+/// this ONNX build has the pass enabled. Returns the groups plus an optional
+/// status note about the AI pass.
+#[cfg_attr(not(feature = "onnx"), allow(unused_variables))]
+fn compare_entries_for_gui(
+    entries: &[ScannedEntry],
+    config: &Config,
+    pair_allowed: impl Fn(&Path, &Path) -> bool,
+    cache: &mut Cache,
+    source: &CliFfmpeg,
+) -> (Vec<NearDuplicateGroup>, Option<String>) {
+    #[cfg(feature = "onnx")]
+    {
+        let (ai, failure) = if config.enable_ai_similarity {
+            ai_embeddings_for(config, entries, cache, source)
+        } else {
+            (None, None)
+        };
+        (
+            compare_entries_with_ai(entries, config, pair_allowed, ai.as_ref()),
+            ai_status_note(config, failure.as_deref()),
+        )
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        (compare_entries_with(entries, config, pair_allowed), None)
+    }
 }
 
 /// Files currently in `dir`, or nothing when it does not exist yet.
@@ -447,6 +531,9 @@ pub struct GuiApp {
     pub(crate) entries: Vec<ScannedEntry>,
     pub(crate) groups: Vec<NearDuplicateGroup>,
     partial_groups: Vec<PartialClipGroup>,
+    /// Files that sampled fine but failed full-decode verification, from the
+    /// last scan (`Check broken media`).
+    pub(crate) broken_media: Vec<BrokenMedia>,
     /// Hard-link aliases per representative path, from the last scan.
     pub(crate) aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
     pub(crate) selected: HashSet<PathBuf>,
@@ -556,6 +643,7 @@ impl GuiApp {
             entries: Vec::new(),
             groups: Vec::new(),
             partial_groups: Vec::new(),
+            broken_media: Vec::new(),
             aliases: BTreeMap::new(),
             selected: HashSet::new(),
             selection_undo: SelectionUndoStack::new(50),
@@ -689,14 +777,19 @@ impl GuiApp {
                 // pair-comparison ones. The normal entries stay, so metadata and
                 // keeper lookups still work. Both pipelines share the pair
                 // filter, so ignored pairs and two-master pairs never group.
-                let mut note = None;
-                let groups = if config.fingerprint == FingerprintKind::PDQ {
+                let (groups, note) = if config.fingerprint == FingerprintKind::PDQ {
                     let pdq = scan_pdq_collect(&root, &config, &mut cache, &source)
                         .map_err(|err| format!("PDQ scan failed: {err:#}"))?;
-                    note = pdq_note(&pdq.errors);
-                    compare_pdq_entries_with(&pdq.entries, &config, pair_allowed)
+                    let groups = compare_pdq_entries_with(&pdq.entries, &config, pair_allowed);
+                    (groups, pdq_note(&pdq.errors))
                 } else {
-                    compare_entries_with(&outcome.entries, &config, pair_allowed)
+                    compare_entries_for_gui(
+                        &outcome.entries,
+                        &config,
+                        pair_allowed,
+                        &mut cache,
+                        &source,
+                    )
                 };
                 let partial_groups = if config.enable_partial_clip_detection {
                     find_partial_clips(&outcome.entries, &config, &source)
@@ -707,6 +800,7 @@ impl GuiApp {
                     entries: outcome.entries,
                     groups,
                     partial_groups,
+                    broken: outcome.broken,
                     aliases: outcome.aliases,
                     note,
                 })
@@ -725,6 +819,7 @@ impl GuiApp {
                     entries,
                     groups,
                     partial_groups,
+                    broken,
                     aliases,
                     note,
                 } = payload;
@@ -746,6 +841,7 @@ impl GuiApp {
                 self.entries = entries;
                 self.groups = groups;
                 self.partial_groups = partial_groups;
+                self.broken_media = broken;
                 self.aliases = aliases;
                 self.forget_thumbnails();
                 self.selected
@@ -1173,12 +1269,13 @@ impl GuiApp {
     /// Writes the current results as a JSON or CSV report to the export path.
     fn export_report(&mut self, csv: bool) {
         self.refresh_keeper_memo();
-        let mut report = ReportData::capture(
+        let mut report = ReportData::capture_with_broken(
             &self.root,
             &self.config,
             &self.entries,
             &self.groups,
             &self.partial_groups,
+            &self.broken_media,
         );
         // The CSV marks a keeper per group: write the same one the table shows.
         for (index, keeper) in self.keeper_memo.effective().iter().enumerate() {
@@ -1254,6 +1351,7 @@ impl GuiApp {
                 self.selected.clear();
                 self.selection_undo.clear();
                 self.aliases.clear();
+                self.broken_media.clear();
                 self.action_preview = None;
                 self.keeper_memo.invalidate();
                 self.clamp_focused_group();
@@ -1501,6 +1599,29 @@ impl GuiApp {
                 }
             });
     }
+
+    /// Files the last scan found broken, shown below the results. Hidden while
+    /// verification is off and nothing was found, so the default screen stays
+    /// quiet; the header always carries the count.
+    fn broken_media_section(&self, ui: &mut egui::Ui) {
+        if !self.config.verify_media_decode && self.broken_media.is_empty() {
+            return;
+        }
+        egui::CollapsingHeader::new(format!("Broken media ({})", self.broken_media.len())).show(
+            ui,
+            |ui| {
+                if self.broken_media.is_empty() {
+                    ui.label("No broken media found in this folder.");
+                }
+                for broken in &self.broken_media {
+                    ui.group(|ui| {
+                        ui.monospace(broken.path.display().to_string());
+                        ui.weak(&broken.reason);
+                    });
+                }
+            },
+        );
+    }
 }
 
 impl eframe::App for GuiApp {
@@ -1617,6 +1738,10 @@ impl eframe::App for GuiApp {
             // the current status when navigating to it. No request_repaint is
             // needed: a changed label is painted on the next frame anyway.
             ui.label(&self.status);
+            if let Some(note) = ai_status_note(&self.config, None) {
+                ui.separator();
+                ui.weak(note);
+            }
             if let Some(warning) = &self.settings_warning {
                 ui.separator();
                 ui.colored_label(egui::Color32::from_rgb(230, 170, 60), warning);
@@ -1732,6 +1857,7 @@ impl eframe::App for GuiApp {
             if self.config.enable_partial_clip_detection {
                 self.partial_section(ui);
             }
+            self.broken_media_section(ui);
         });
 
         if let Some(index) = self.compare_group {
@@ -1802,6 +1928,19 @@ mod tests {
     }
 
     #[test]
+    fn applying_a_preset_keeps_orthogonal_settings() {
+        let mut config = Config {
+            excluded_dirs: vec!["exports".into()],
+            scan_threads: 1,
+            ..Config::default()
+        };
+        videoduplicate::config::TolerancePreset::Strict.apply(&mut config);
+        assert_eq!(config.percent, 98.0);
+        assert_eq!(config.excluded_dirs, vec!["exports".to_string()]);
+        assert_eq!(config.scan_threads, 1);
+    }
+
+    #[test]
     fn profile_switch_keeps_every_orthogonal_setting() {
         let mut config = Config {
             reference_folders: vec!["D:/masters".into()],
@@ -1821,6 +1960,32 @@ mod tests {
         assert_eq!(config.max_depth, Some(3));
         assert!(config.include_hidden_dirs);
         assert!(config.force_hardlink);
+    }
+
+    #[test]
+    fn ai_status_note_covers_pdq_and_failure_cases() {
+        let config = Config {
+            enable_ai_similarity: true,
+            ..Config::default()
+        };
+        assert_eq!(ai_status_note(&config, None), None, "the gray pipeline uses AI");
+        assert_eq!(
+            ai_status_note(&config, Some("boom")).as_deref(),
+            Some("AI similarity skipped: boom")
+        );
+        let config = Config {
+            fingerprint: FingerprintKind::PDQ,
+            ..config
+        };
+        assert_eq!(
+            ai_status_note(&config, None).as_deref(),
+            Some("AI similarity is not used with the PDQ fingerprint")
+        );
+        let config = Config {
+            enable_ai_similarity: false,
+            ..config
+        };
+        assert_eq!(ai_status_note(&config, Some("boom")), None, "off wins");
     }
 
     #[test]
