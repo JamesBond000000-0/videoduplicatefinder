@@ -271,11 +271,11 @@ pub fn compare_pdq_entries(entries: &[PdqEntry], config: &Config) -> Vec<NearDup
 mod tests {
     use super::*;
     use crate::probe::MediaInfo;
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FakePdqSource {
-        probe_calls: Cell<usize>,
-        frame_calls: Cell<usize>,
+        probe_calls: AtomicUsize,
+        frame_calls: AtomicUsize,
         frame: Vec<u8>,
         fail_path: Option<PathBuf>,
     }
@@ -283,8 +283,8 @@ mod tests {
     impl FakePdqSource {
         fn new() -> Self {
             Self {
-                probe_calls: Cell::new(0),
-                frame_calls: Cell::new(0),
+                probe_calls: AtomicUsize::new(0),
+                frame_calls: AtomicUsize::new(0),
                 frame: (0..512 * 512).map(|i| (i % 251) as u8).collect(),
                 fail_path: None,
             }
@@ -293,7 +293,7 @@ mod tests {
 
     impl FrameSource for FakePdqSource {
         fn probe(&self, _path: &Path) -> anyhow::Result<MediaInfo> {
-            self.probe_calls.set(self.probe_calls.get() + 1);
+            self.probe_calls.fetch_add(1, Ordering::SeqCst);
             Ok(MediaInfo {
                 duration_seconds: 10.0,
                 bitrate_bps: None,
@@ -318,7 +318,7 @@ mod tests {
             path: &Path,
             _timestamp_seconds: f64,
         ) -> anyhow::Result<Option<Vec<u8>>> {
-            self.frame_calls.set(self.frame_calls.get() + 1);
+            self.frame_calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_path.as_deref() == Some(path) {
                 anyhow::bail!("cannot decode {}", path.display());
             }
@@ -391,12 +391,12 @@ mod tests {
 
         let first = scan_pdq(&media, &Config::default(), &mut cache, &source).unwrap();
         assert_eq!(first.len(), 1);
-        let (probes, frames) = (source.probe_calls.get(), source.frame_calls.get());
+        let (probes, frames) = (source.probe_calls.load(Ordering::SeqCst), source.frame_calls.load(Ordering::SeqCst));
 
         let second = scan_pdq(&media, &Config::default(), &mut cache, &source).unwrap();
         assert_eq!(second[0].hashes, first[0].hashes);
-        assert_eq!(source.probe_calls.get(), probes, "probe must not rerun");
-        assert_eq!(source.frame_calls.get(), frames, "sampling must not rerun");
+        assert_eq!(source.probe_calls.load(Ordering::SeqCst), probes, "probe must not rerun");
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), frames, "sampling must not rerun");
     }
 
     fn hash(bit_pattern: u64) -> PdqHash {

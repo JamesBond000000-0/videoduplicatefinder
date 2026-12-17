@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
@@ -252,11 +252,15 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<
 /// SQLite-backed fingerprint cache (files + samples).
 pub struct Cache {
     conn: Connection,
+    path: PathBuf,
 }
 
 impl Cache {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
+        // Several scan workers write through their own connections: wait for
+        // the write lock instead of failing with SQLITE_BUSY.
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         conn.execute_batch(SCHEMA)?;
         // Migrations for databases created by older versions.
@@ -278,7 +282,15 @@ impl Cache {
                 )?;
             }
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Database file this cache is connected to, for opening worker connections.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn get_file(&self, path: &str) -> rusqlite::Result<Option<CachedFile>> {

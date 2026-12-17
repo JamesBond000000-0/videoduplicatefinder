@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Mutex};
 
 use walkdir::WalkDir;
 
@@ -485,6 +486,11 @@ fn scan_one(
 }
 
 /// Walks `root`, reuses or refreshes cache entries, samples missing ones.
+///
+/// The walk and hard-link folding run on the calling thread. When the device
+/// and `scan_threads` allow it, the per-file work runs on worker threads, each
+/// with its own cache connection; results are merged in path order, so any
+/// thread count produces the same outcome.
 pub fn scan(
     root: &Path,
     config: &Config,
@@ -502,18 +508,88 @@ pub fn scan(
         outcome.aliases = aliases;
     }
 
-    for path in paths {
-        let Some(kind) = file_kind(&path, config.include_images) else {
-            continue;
-        };
-        match scan_one(&path, kind, &positions, config, cache, source) {
-            Ok(Some(scanned)) => outcome.entries.push(scanned),
-            Ok(None) => {}
-            Err(err) => outcome.errors.push((path, format!("{err:#}"))),
+    let threads = crate::device::effective_parallelism(root, config.scan_threads).min(paths.len());
+    if threads <= 1 {
+        for path in paths {
+            let Some(kind) = file_kind(&path, config.include_images) else {
+                continue;
+            };
+            match scan_one(&path, kind, &positions, config, cache, source) {
+                Ok(Some(scanned)) => outcome.entries.push(scanned),
+                Ok(None) => {}
+                Err(err) => outcome.errors.push((path, format!("{err:#}"))),
+            }
+        }
+    } else {
+        for (path, result) in
+            scan_paths_parallel(&paths, &positions, config, cache.path(), source, threads)
+        {
+            match result {
+                Ok(Some(scanned)) => outcome.entries.push(scanned),
+                Ok(None) => {}
+                Err(message) => outcome.errors.push((path, message)),
+            }
         }
     }
     outcome.entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(outcome)
+}
+
+/// One path's scan result, tagged with its path so the merge is order-independent.
+type PathScanResult = (PathBuf, Result<Option<ScannedEntry>, String>);
+
+/// Scans `paths` with `threads` workers that share the job queue but each own
+/// a cache connection. Returns the results sorted by path.
+fn scan_paths_parallel(
+    paths: &[PathBuf],
+    positions: &[f32],
+    config: &Config,
+    cache_path: &Path,
+    source: &dyn FrameSource,
+    threads: usize,
+) -> Vec<PathScanResult> {
+    let (job_tx, job_rx) = mpsc::channel::<PathBuf>();
+    let job_rx = Mutex::new(job_rx);
+    let (result_tx, result_rx) = mpsc::channel::<PathScanResult>();
+    // Fill the queue before starting: the sender is gone when workers run, so
+    // receiving a job never blocks while holding the queue lock.
+    for path in paths {
+        job_tx.send(path.clone()).expect("the job receiver lives here");
+    }
+    drop(job_tx);
+
+    std::thread::scope(|scope| {
+        let job_rx = &job_rx;
+        for _ in 0..threads {
+            let result_tx = result_tx.clone();
+            scope.spawn(move || {
+                let next_job = || job_rx.lock().unwrap().recv().ok();
+                let mut cache = match Cache::open(cache_path) {
+                    Ok(cache) => cache,
+                    Err(err) => {
+                        while let Some(path) = next_job() {
+                            let _ = result_tx
+                                .send((path, Err(format!("could not open the cache: {err}"))));
+                        }
+                        return;
+                    }
+                };
+                while let Some(path) = next_job() {
+                    let Some(kind) = file_kind(&path, config.include_images) else {
+                        continue;
+                    };
+                    let result = scan_one(&path, kind, positions, config, &mut cache, source)
+                        .map_err(|err| format!("{err:#}"));
+                    let _ = result_tx.send((path, result));
+                }
+            });
+        }
+    });
+    drop(result_tx);
+
+    let mut results: Vec<PathScanResult> = result_rx.iter().collect();
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    results
 }
 
 /// Quality-relevant facts of one scanned entry, for the quality criteria.
@@ -788,15 +864,15 @@ mod tests {
     use super::*;
     use crate::fingerprint::GRAY_LEN;
     use crate::probe::MediaInfo;
-    use std::cell::Cell;
     use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FakeSource {
         duration: f64,
         frame: Vec<u8>,
         fail_path: Option<PathBuf>,
-        probe_calls: Cell<usize>,
-        frame_calls: Cell<usize>,
+        probe_calls: AtomicUsize,
+        frame_calls: AtomicUsize,
     }
 
     impl FakeSource {
@@ -805,15 +881,15 @@ mod tests {
                 duration: 10.0,
                 frame: vec![frame_byte; GRAY_LEN],
                 fail_path: None,
-                probe_calls: Cell::new(0),
-                frame_calls: Cell::new(0),
+                probe_calls: AtomicUsize::new(0),
+                frame_calls: AtomicUsize::new(0),
             }
         }
     }
 
     impl FrameSource for FakeSource {
         fn probe(&self, path: &Path) -> anyhow::Result<MediaInfo> {
-            self.probe_calls.set(self.probe_calls.get() + 1);
+            self.probe_calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_path.as_deref() == Some(path) {
                 anyhow::bail!("probe failed");
             }
@@ -833,7 +909,7 @@ mod tests {
         }
 
         fn gray_frame(&self, path: &Path, _timestamp: f64) -> anyhow::Result<Option<Vec<u8>>> {
-            self.frame_calls.set(self.frame_calls.get() + 1);
+            self.frame_calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_path.as_deref() == Some(path) {
                 anyhow::bail!("decode failed");
             }
@@ -884,8 +960,8 @@ mod tests {
 
         assert_eq!(outcome.entries.len(), 2);
         assert!(outcome.errors.is_empty());
-        assert_eq!(source.probe_calls.get(), 2);
-        assert_eq!(source.frame_calls.get(), 2);
+        assert_eq!(source.probe_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), 2);
         for entry in &outcome.entries {
             assert_eq!(entry.samples.len(), 1);
             assert_eq!(entry.samples[0].gray.len(), GRAY_LEN);
@@ -907,12 +983,12 @@ mod tests {
 
         let source = FakeSource::new(128);
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        let (probes, frames) = (source.probe_calls.get(), source.frame_calls.get());
+        let (probes, frames) = (source.probe_calls.load(Ordering::SeqCst), source.frame_calls.load(Ordering::SeqCst));
 
         let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
         assert_eq!(outcome.entries.len(), 1);
-        assert_eq!(source.probe_calls.get(), probes, "probe must not rerun");
-        assert_eq!(source.frame_calls.get(), frames, "sampling must not rerun");
+        assert_eq!(source.probe_calls.load(Ordering::SeqCst), probes, "probe must not rerun");
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), frames, "sampling must not rerun");
         assert_eq!(outcome.entries[0].width, Some(320), "cached width");
         assert_eq!(outcome.entries[0].height, Some(240), "cached height");
         assert_eq!(outcome.entries[0].bitrate, Some(1_500_000), "cached bitrate");
@@ -939,11 +1015,11 @@ mod tests {
         migrated.codec = None;
         migrated.fps = None;
         cache.upsert_file(&migrated).unwrap();
-        source.probe_calls.set(0);
+        source.probe_calls.store(0, Ordering::SeqCst);
 
         let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
         assert_eq!(
-            source.probe_calls.get(),
+            source.probe_calls.load(Ordering::SeqCst),
             1,
             "a cache hit without attributes must probe once"
         );
@@ -958,7 +1034,7 @@ mod tests {
         // The attributes are stored now: the next scan reuses them.
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
         assert_eq!(
-            source.probe_calls.get(),
+            source.probe_calls.load(Ordering::SeqCst),
             1,
             "a filled cache row must not be probed again"
         );
@@ -973,7 +1049,7 @@ mod tests {
 
         let source = FakeSource::new(128);
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        let frames = source.frame_calls.get();
+        let frames = source.frame_calls.load(Ordering::SeqCst);
 
         let config = Config {
             thumbnail_count: 3,
@@ -982,7 +1058,7 @@ mod tests {
         let outcome = scan(&media, &config, &mut cache, &source).unwrap();
         assert_eq!(outcome.entries[0].samples.len(), 3);
         assert!(
-            source.frame_calls.get() > frames,
+            source.frame_calls.load(Ordering::SeqCst) > frames,
             "changed thumbnail count must resample"
         );
     }
@@ -997,11 +1073,11 @@ mod tests {
 
         let source = FakeSource::new(128);
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        let frames = source.frame_calls.get();
+        let frames = source.frame_calls.load(Ordering::SeqCst);
 
         set_mtime(&file, 1_600_000_000);
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        assert_eq!(source.frame_calls.get(), frames, "same content must keep analysis");
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), frames, "same content must keep analysis");
     }
 
     #[test]
@@ -1014,11 +1090,11 @@ mod tests {
 
         let source = FakeSource::new(128);
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        let frames = source.frame_calls.get();
+        let frames = source.frame_calls.load(Ordering::SeqCst);
 
         write_file(&file, b"video-CHANGED");
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        assert!(source.frame_calls.get() > frames, "changed content must resample");
+        assert!(source.frame_calls.load(Ordering::SeqCst) > frames, "changed content must resample");
     }
 
     #[test]
@@ -1031,7 +1107,7 @@ mod tests {
 
         let source = FakeSource::new(128);
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        let frames = source.frame_calls.get();
+        let frames = source.frame_calls.load(Ordering::SeqCst);
 
         let moved = media.join("moved.mp4");
         fs::rename(&file, &moved).unwrap();
@@ -1039,7 +1115,7 @@ mod tests {
 
         assert_eq!(outcome.entries.len(), 1);
         assert_eq!(outcome.entries[0].path, moved);
-        assert_eq!(source.frame_calls.get(), frames, "relinked entry must keep analysis");
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), frames, "relinked entry must keep analysis");
         assert!(cache.get_file(&moved.to_string_lossy()).unwrap().is_some());
         assert!(cache.get_file(&file.to_string_lossy()).unwrap().is_none());
     }
@@ -1057,8 +1133,8 @@ mod tests {
         assert_eq!(outcome.entries.len(), 1);
         assert_eq!(outcome.entries[0].kind, EntryKind::Image);
         assert_eq!(outcome.entries[0].samples[0].position, 0.0);
-        assert_eq!(source.probe_calls.get(), 0);
-        assert_eq!(source.frame_calls.get(), 1);
+        assert_eq!(source.probe_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1377,6 +1453,24 @@ mod tests {
         assert!(dir_matches_pattern("C:/media/Exports/clip", "exports*"));
         assert!(dir_matches_pattern("C:/media/sub/temp_x", "*temp*"));
         assert!(!dir_matches_pattern("C:/media/sub/clip", "exports"));
+    }
+
+    #[test]
+    fn parallel_scan_matches_the_sequential_result() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        for i in 0..6 {
+            write_file(&media.join(format!("v{i}.mp4")), format!("video-{i}").as_bytes());
+        }
+
+        let source = FakeSource::new(128);
+        let sequential = scan(&media, &Config { scan_threads: 1, ..Config::default() }, &mut cache, &source).unwrap();
+        let parallel = scan(&media, &Config { scan_threads: 4, ..Config::default() }, &mut cache, &source).unwrap();
+
+        let paths = |o: &ScanOutcome| o.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&sequential), paths(&parallel));
+        assert_eq!(parallel.entries.len(), 6);
     }
 
     #[test]
