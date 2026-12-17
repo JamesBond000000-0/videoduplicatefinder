@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::cache::{decide, Cache, CacheDecision, CachedFile, PdqFileState};
 use crate::compare::duration_matches;
 use crate::config::Config;
-use crate::fingerprint::{sample_positions, sample_timestamp};
+use crate::fingerprint::{rotate_gray, sample_positions, sample_timestamp};
 use crate::group::{connected_components, daisy_chain_split};
 use crate::pdq::{pdq_hash, PdqHash};
 use crate::probe::EntryKind;
@@ -25,6 +25,9 @@ pub struct PdqEntry {
     pub path: PathBuf,
     pub duration: f64,
     pub hashes: Vec<PdqHash>,
+    /// Four quarter-turn hashes per sampled position (index 0 equals
+    /// `hashes`); empty when rotation-aware comparison is disabled.
+    pub rotations: Vec<Option<[PdqHash; 4]>>,
 }
 
 /// One PDQ pass: the entries it produced and the files it had to skip.
@@ -56,6 +59,32 @@ fn pdq_state_as_cached(state: &PdqFileState) -> CachedFile {
     }
 }
 
+/// Splits rotated cache rows into the four hashes of each expected position.
+/// Returns `None` when a position is missing or has fewer than four rotations.
+fn group_rotations(
+    rows: &[(f64, u32, [u64; 4])],
+    expected: &[f64],
+) -> Option<Vec<[PdqHash; 4]>> {
+    if rows.len() != expected.len() * 4 {
+        return None;
+    }
+    let mut groups = Vec::with_capacity(expected.len());
+    for &position in expected {
+        let mut turns: [Option<PdqHash>; 4] = [None; 4];
+        for row in rows.iter().filter(|row| row.0 == position) {
+            if row.1 < 4 {
+                turns[row.1 as usize] = Some(PdqHash(row.2));
+            }
+        }
+        let mut group = [PdqHash([0; 4]); 4];
+        for (slot, turn) in group.iter_mut().zip(turns) {
+            *slot = turn?;
+        }
+        groups.push(group);
+    }
+    Some(groups)
+}
+
 /// Probes and PDQ-hashes every video under `root`, reusing the cache and
 /// collecting per-file errors instead of aborting the whole pass.
 pub fn scan_pdq_collect(
@@ -66,6 +95,7 @@ pub fn scan_pdq_collect(
 ) -> anyhow::Result<PdqOutcome> {
     let positions = sample_positions(config.thumbnail_count);
     let expected: Vec<f64> = positions.iter().map(|&p| p as f64).collect();
+    let rotations_enabled = config.compare_rotated;
     let mut outcome = PdqOutcome::default();
 
     for path in walk_files(root, config) {
@@ -86,17 +116,33 @@ pub fn scan_pdq_collect(
 
         // PDQ state lives in its own row: the gray `files` row is never touched.
         let pdq_state = cache.get_pdq_file(&path_key)?;
-        let cached_samples = cache.get_pdq_samples(&path_key)?;
         let cached = pdq_state.as_ref().map(pdq_state_as_cached);
-        let compatible = cached
+        let state_compatible = cached
             .as_ref()
             .map(|entry| entry.is_compatible(PDQ_ALGORITHM, PDQ_VERSION, expected.len()))
-            .unwrap_or(false)
-            && cached_samples.len() == expected.len()
-            && cached_samples
-                .iter()
-                .zip(&expected)
-                .all(|(sample, &position)| sample.0 == position);
+            .unwrap_or(false);
+        // Rotation-aware entries need all four hashes of every position;
+        // plain entries only need rotation 0.
+        let cached_hashes = if state_compatible && !rotations_enabled {
+            cache.get_pdq_samples(&path_key)?
+        } else {
+            Vec::new()
+        };
+        let cached_rotations = if state_compatible && rotations_enabled {
+            group_rotations(&cache.get_pdq_samples_rotated(&path_key)?, &expected)
+        } else {
+            None
+        };
+        let compatible = state_compatible
+            && if rotations_enabled {
+                cached_rotations.is_some()
+            } else {
+                cached_hashes.len() == expected.len()
+                    && cached_hashes
+                        .iter()
+                        .zip(&expected)
+                        .all(|(sample, &position)| sample.0 == position)
+            };
         let decision = decide(cached.as_ref(), size, mtime, || content_hash(&path).ok());
 
         match decision {
@@ -108,13 +154,22 @@ pub fn scan_pdq_collect(
                         ..state.clone()
                     })?;
                 }
+                let (hashes, rotations) = if let Some(rotations) = cached_rotations {
+                    (
+                        rotations.iter().map(|turns| turns[0]).collect(),
+                        rotations.into_iter().map(Some).collect(),
+                    )
+                } else {
+                    (
+                        cached_hashes.iter().map(|sample| PdqHash(sample.1)).collect(),
+                        Vec::new(),
+                    )
+                };
                 outcome.entries.push(PdqEntry {
                     path,
                     duration: state.duration,
-                    hashes: cached_samples
-                        .iter()
-                        .map(|sample| PdqHash(sample.1))
-                        .collect(),
+                    hashes,
+                    rotations,
                 });
             }
             _ => {
@@ -126,16 +181,29 @@ pub fn scan_pdq_collect(
                     }
                 };
                 let mut hashes = Vec::new();
-                let mut stored = Vec::new();
+                let mut rotations = Vec::new();
+                let mut stored: Vec<(f64, u32, [u64; 4])> = Vec::new();
                 let mut failed = false;
                 for &position in &positions {
                     let timestamp =
                         sample_timestamp(duration, position, config.max_sampling_duration_seconds);
                     match source.gray_frame_512(&path, timestamp) {
                         Ok(Some(frame)) => {
-                            let hash = pdq_hash(&frame).0;
-                            hashes.push(hash);
-                            stored.push((position as f64, hash.0));
+                            let base = pdq_hash(&frame).0;
+                            hashes.push(base);
+                            let mut turns = [base; 4];
+                            if rotations_enabled {
+                                for (turn, slot) in turns.iter_mut().enumerate().skip(1) {
+                                    *slot = pdq_hash(&rotate_gray(&frame, 512, turn as u8)).0;
+                                }
+                            }
+                            let turn_count = if rotations_enabled { 4 } else { 1 };
+                            for (rotation, hash) in turns.iter().enumerate().take(turn_count) {
+                                stored.push((position as f64, rotation as u32, hash.0));
+                            }
+                            if rotations_enabled {
+                                rotations.push(Some(turns));
+                            }
                         }
                         Ok(None) => {}
                         Err(err) => {
@@ -158,11 +226,22 @@ pub fn scan_pdq_collect(
                     version: PDQ_VERSION,
                     thumbnail_count: expected.len() as u32,
                 })?;
-                cache.put_pdq_samples(&path_key, &stored)?;
+                // Rotation 0 goes through the bulk writer (which clears the
+                // path's old rows); the other turns are appended one by one.
+                let base: Vec<(f64, [u64; 4])> = stored
+                    .iter()
+                    .filter(|row| row.1 == 0)
+                    .map(|row| (row.0, row.2))
+                    .collect();
+                cache.put_pdq_samples(&path_key, &base)?;
+                for (position, rotation, hash) in stored.iter().filter(|row| row.1 != 0) {
+                    cache.put_pdq_sample(&path_key, *position, *rotation, *hash)?;
+                }
                 outcome.entries.push(PdqEntry {
                     path,
                     duration,
                     hashes,
+                    rotations,
                 });
             }
         }
@@ -208,6 +287,65 @@ pub fn compare_pdq(a: &[PdqHash], b: &[PdqHash], config: &Config) -> Option<f32>
     Some(diff_sum / sample_count as f32)
 }
 
+/// Best Hamming distance at one position after aligning the relative rotation
+/// `(rb + 4 - ra) % 4` of the two entries.
+fn best_rotation_distance(a: &PdqEntry, b: &PdqEntry, index: usize) -> u32 {
+    let a_rotations = a.rotations.get(index).and_then(|turns| turns.as_ref());
+    let b_rotations = b.rotations.get(index).and_then(|turns| turns.as_ref());
+    match (a_rotations, b_rotations) {
+        (Some(a_rotations), Some(b_rotations)) => {
+            let mut best = u32::MAX;
+            for offset in 0..4 {
+                for ra in 0..4 {
+                    // Aligning a's turn `ra` with b's turn `rb` leaves the
+                    // relative rotation `(rb + 4 - ra) % 4` equal to `offset`.
+                    let rb = (ra + offset) % 4;
+                    best = best.min(a_rotations[ra].hamming(&b_rotations[rb]));
+                }
+            }
+            best
+        }
+        (None, Some(b_rotations)) => b_rotations
+            .iter()
+            .map(|hash| a.hashes[index].hamming(hash))
+            .min()
+            .unwrap_or(u32::MAX),
+        (Some(a_rotations), None) => a_rotations
+            .iter()
+            .map(|hash| b.hashes[index].hamming(hash))
+            .min()
+            .unwrap_or(u32::MAX),
+        (None, None) => a.hashes[index].hamming(&b.hashes[index]),
+    }
+}
+
+/// Quorum comparison like [`compare_pdq`], but each position is aligned by its
+/// best relative rotation first.
+pub fn compare_pdq_rotated(a: &PdqEntry, b: &PdqEntry, config: &Config) -> Option<f32> {
+    let sample_count = a.hashes.len().min(b.hashes.len());
+    if sample_count == 0 {
+        return None;
+    }
+    let required_matches = config.required_phash_matches(sample_count);
+    let max_bits = ((1.0 - config.percent as f64 / 100.0) * 256.0).floor() as u32;
+
+    let mut matches = 0usize;
+    let mut diff_sum = 0f32;
+    for j in 0..sample_count {
+        let distance = best_rotation_distance(a, b, j);
+        diff_sum += distance as f32 / 256.0;
+        if distance <= max_bits {
+            matches += 1;
+        } else if matches + (sample_count - j - 1) < required_matches {
+            return None;
+        }
+    }
+    if matches < required_matches {
+        return None;
+    }
+    Some(diff_sum / sample_count as f32)
+}
+
 /// Groups PDQ entries by similarity, validating with the daisy-chain splitter.
 pub fn compare_pdq_entries(entries: &[PdqEntry], config: &Config) -> Vec<NearDuplicateGroup> {
     compare_pdq_entries_with(entries, config, |_, _| true)
@@ -230,7 +368,12 @@ pub fn compare_pdq_entries_with(
             if !pair_allowed(&entries[i].path, &entries[j].path) {
                 continue;
             }
-            if let Some(difference) = compare_pdq(&entries[i].hashes, &entries[j].hashes, config) {
+            let difference = if config.compare_rotated {
+                compare_pdq_rotated(&entries[i], &entries[j], config)
+            } else {
+                compare_pdq(&entries[i].hashes, &entries[j].hashes, config)
+            };
+            if let Some(difference) = difference {
                 pairs.insert((i, j), difference);
             }
         }
@@ -446,11 +589,24 @@ mod tests {
     }
 
     #[test]
+    fn relative_rotation_matches_rotated_hashes() {
+        // Same frame at rotation 0 vs a hash set where rotation 1 equals it.
+        let a = PdqEntry { path: "a.mp4".into(), duration: 10.0, hashes: vec![hash(7)],
+            rotations: vec![Some([hash(7), hash(9), hash(11), hash(13)])] };
+        let b = PdqEntry { path: "b.mp4".into(), duration: 10.0, hashes: vec![hash(9)],
+            rotations: vec![Some([hash(9), hash(11), hash(13), hash(7)])] };
+        let config = Config { compare_rotated: true, ..Config::default() };
+        assert!(compare_pdq(&a.hashes, &b.hashes, &config).is_none());
+        assert!(compare_pdq_rotated(&a, &b, &config).is_some());
+    }
+
+    #[test]
     fn entries_group_by_hash_and_duration() {
         let entry = |path: &str, duration: f64, value: u64| PdqEntry {
             path: PathBuf::from(path),
             duration,
             hashes: vec![hash(value)],
+            rotations: Vec::new(),
         };
         let entries = vec![
             entry("a.mp4", 10.0, 7),
