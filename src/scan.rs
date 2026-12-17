@@ -1053,6 +1053,7 @@ mod tests {
             Ok(MediaInfo {
                 duration_seconds: self.duration,
                 bitrate_bps: Some(1_500_000),
+                tags: Default::default(),
                 streams: vec![crate::probe::StreamInfo {
                     index: 0,
                     codec_type: "video".to_string(),

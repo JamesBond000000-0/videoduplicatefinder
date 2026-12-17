@@ -109,17 +109,18 @@ fn embed_ai_embeddings(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: videoduplicate <exact|scan|compare|find> <folder> [options]\n\
+        "usage: videoduplicate <exact|scan|compare|find|music> <folder> [options]\n\
          \n\
          commands:\n\
            exact    byte-identical duplicates only\n\
            scan     probe + sample media and fill the cache\n\
            compare  group cached entries by similarity\n\
            find     scan, then compare\n\
+           music    duplicate detection for music files (tags, optional audio content)\n\
          \n\
          options:\n\
            --db <path>        cache database (default: videoduplicate.db)\n\
-           --percent <n>      similarity threshold (default: 96)\n\
+           --percent <n>      similarity threshold (default: 96; music: tag threshold, default 85)\n\
            --thumbnails <n>   samples per video (default: 1)\n\
            --phash            compare by perceptual hash instead of grayscale\n\
            --combined         accept grayscale OR perceptual hash matches\n\
@@ -129,6 +130,7 @@ fn usage() -> ! {
            --ai-partial       enable AI dense partial detection (needs --features onnx)\n\
            --ai-similarity    add whole-video AI similarity to grouping (needs --features onnx)\n\
            --ai-model <path>  ONNX model (default: models/dinov2-small-int8.onnx)\n\
+           --content          music mode: compare audio content as well as tags\n\
            --save-session <path>  write the results as a restorable JSON session\n\
            --keep <n>         report over/under-replicated groups at n copies\n\
            --action <kind>    act on exact duplicates: quarantine, trash or delete\n\
@@ -138,6 +140,7 @@ fn usage() -> ! {
          \n\
          videoduplicate show-session <file.json>   print a saved session\n\
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
+         videoduplicate music <folder> [--content] [--percent N]   duplicates among music files\n\
          videoduplicate cache <prune|clear|vacuum> [--db <path>]   maintain the cache database"
     );
     std::process::exit(2);
@@ -161,10 +164,16 @@ fn main() -> ExitCode {
         match arg.as_str() {
             "--db" => db = args.next().unwrap_or_else(|| usage()).into(),
             "--percent" => {
-                config.percent = args
+                let value: f32 = args
                     .next()
                     .and_then(|value| value.parse().ok())
-                    .unwrap_or_else(|| usage())
+                    .unwrap_or_else(|| usage());
+                if command == "music" {
+                    // `--percent` in music mode overrides the tag threshold only.
+                    config.music_tag_threshold = value / 100.0;
+                } else {
+                    config.percent = value;
+                }
             }
             "--thumbnails" => {
                 config.thumbnail_count = args
@@ -179,6 +188,7 @@ fn main() -> ExitCode {
             "--no-visual-confirm" => config.partial_clip_require_visual_match = false,
             "--ai-partial" => config.enable_ai_partial_detection = true,
             "--ai-similarity" => config.enable_ai_similarity = true,
+            "--content" => config.music_compare_content = true,
             "--ai-model" => ai_model = args.next().unwrap_or_else(|| usage()).into(),
             "--save-session" => save_session = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--keep" => {
@@ -370,6 +380,40 @@ fn main() -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("PDQ scan error: {err:#}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "music" => {
+            let mut cache = match Cache::open(&db) {
+                Ok(cache) => cache,
+                Err(err) => {
+                    eprintln!("Cannot open cache {}: {err}", db.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let source = CliFfmpeg::default();
+            match videoduplicate::music::find_music_duplicates(&root, &config, &mut cache, &source)
+            {
+                Ok(groups) if groups.is_empty() => {
+                    println!("No music duplicates found in {}", root.display());
+                }
+                Ok(groups) => {
+                    println!(
+                        "{} music duplicate group(s) in {}:",
+                        groups.len(),
+                        root.display()
+                    );
+                    for (index, group) in groups.iter().enumerate() {
+                        println!("\n[group {}]", index + 1);
+                        for path in &group.paths {
+                            println!("  {}", path.display());
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Music scan error: {err:#}");
                     return ExitCode::FAILURE;
                 }
             }

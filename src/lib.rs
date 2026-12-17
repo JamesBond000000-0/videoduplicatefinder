@@ -12,6 +12,7 @@ pub mod eval;
 pub mod exact;
 pub mod fingerprint;
 pub mod group;
+pub mod music;
 pub mod partial;
 pub mod pdq;
 pub mod pdq_scan;

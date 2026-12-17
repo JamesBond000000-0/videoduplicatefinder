@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashMap};
+
 use serde::Deserialize;
 
 /// Whether an entry is a video or a still image.
@@ -37,6 +39,8 @@ pub struct MediaInfo {
     /// Container bitrate in bits per second, when ffprobe reports it.
     pub bitrate_bps: Option<u64>,
     pub streams: Vec<StreamInfo>,
+    /// Format tags merged with the first audio stream's tags, keys lowercased.
+    pub tags: BTreeMap<String, String>,
 }
 
 impl MediaInfo {
@@ -60,6 +64,8 @@ struct RawFfprobe {
 struct RawFormat {
     duration: Option<String>,
     bit_rate: Option<String>,
+    #[serde(default)]
+    tags: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -72,6 +78,8 @@ struct RawStream {
     height: Option<i64>,
     r_frame_rate: Option<String>,
     disposition: Option<RawDisposition>,
+    #[serde(default)]
+    tags: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +119,17 @@ fn parse_duration(raw: &str) -> f64 {
     0.0
 }
 
+/// Merges `source` tags into `target` with lowercased keys; later calls win.
+/// Keys are visited in sorted order so case-insensitive collisions resolve
+/// deterministically despite the source being a `HashMap`.
+fn merge_tags(target: &mut BTreeMap<String, String>, source: &HashMap<String, String>) {
+    let mut entries: Vec<(&String, &String)> = source.iter().collect();
+    entries.sort();
+    for (key, value) in entries {
+        target.insert(key.to_lowercase(), value.clone());
+    }
+}
+
 /// Turns `ffprobe -print_format json -show_format -show_streams` output into [`MediaInfo`].
 pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo, serde_json::Error> {
     let raw: RawFfprobe = serde_json::from_str(json)?;
@@ -125,6 +144,18 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo, serde_json::Error> {
         .as_ref()
         .and_then(|format| format.bit_rate.as_deref())
         .and_then(|text| text.trim().parse::<u64>().ok());
+    // Format tags first, then the first audio stream's tags override them.
+    let mut tags = BTreeMap::new();
+    if let Some(format) = &raw.format {
+        merge_tags(&mut tags, &format.tags);
+    }
+    if let Some(stream) = raw
+        .streams
+        .iter()
+        .find(|stream| stream.codec_type.as_deref() == Some("audio"))
+    {
+        merge_tags(&mut tags, &stream.tags);
+    }
     let streams = raw
         .streams
         .into_iter()
@@ -145,6 +176,7 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo, serde_json::Error> {
         duration_seconds,
         bitrate_bps,
         streams,
+        tags,
     })
 }
 
@@ -232,5 +264,29 @@ mod tests {
     #[test]
     fn invalid_json_is_an_error() {
         assert!(parse_ffprobe_json("not json").is_err());
+    }
+
+    #[test]
+    fn tags_are_lowercased_and_merged_from_format_and_first_audio_stream() {
+        let json = r#"{
+          "streams": [
+            { "index": 0, "codec_type": "video", "tags": { "GENRE": "VideoGenre" } },
+            { "index": 1, "codec_type": "audio", "tags": { "TITLE": "StreamTitle", "ARTIST": "FirstArtist" } },
+            { "index": 2, "codec_type": "audio", "tags": { "artist": "SecondArtist" } }
+          ],
+          "format": { "duration": "3", "tags": { "Title": "FormatTitle", "Album": "FormatAlbum" } }
+        }"#;
+        let info = parse_ffprobe_json(json).unwrap();
+        assert_eq!(info.tags.get("title").map(String::as_str), Some("StreamTitle"));
+        assert_eq!(info.tags.get("artist").map(String::as_str), Some("FirstArtist"));
+        assert_eq!(info.tags.get("album").map(String::as_str), Some("FormatAlbum"));
+        assert!(!info.tags.contains_key("genre"), "video stream tags are not merged");
+        assert_eq!(info.tags.len(), 3);
+    }
+
+    #[test]
+    fn missing_tags_are_an_empty_map() {
+        let info = parse_ffprobe_json(r#"{ "streams": [], "format": {} }"#).unwrap();
+        assert!(info.tags.is_empty());
     }
 }
