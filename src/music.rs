@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::group::{connected_components, daisy_chain_split};
 use crate::partial::is_silent_fingerprint;
 use crate::sample::FrameSource;
-use crate::scan::{content_hash, mtime_millis, walk_files};
+use crate::scan::{content_hash, mtime_millis, walk_roots};
 
 /// Audio file extensions understood by the music mode.
 pub const AUDIO_EXTENSIONS: &[&str] =
@@ -264,7 +264,8 @@ pub fn find_music_duplicates(
     cache: &mut Cache,
     source: &dyn FrameSource,
 ) -> anyhow::Result<Vec<MusicGroup>> {
-    let paths: Vec<PathBuf> = walk_files(root, config)
+    let paths: Vec<PathBuf> = walk_roots(&[root.to_path_buf()], config)
+        .files
         .into_iter()
         .filter(|path| is_audio_file(path))
         .collect();

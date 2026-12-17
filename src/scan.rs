@@ -16,6 +16,7 @@ use crate::partial::{
     assign_partial_clip_groups, is_silent_fingerprint, sliding_window_compare,
     verify_partial_clip_visually, PartialMatch,
 };
+use crate::pattern::PatternSet;
 use crate::probe::{EntryKind, MediaInfo};
 use crate::sample::FrameSource;
 
@@ -108,56 +109,199 @@ pub fn file_kind(path: &Path, include_images: bool) -> Option<EntryKind> {
     }
 }
 
-/// Enumerates the files kept by the scan filters under `root`, sorted.
+/// Result of a walk over one or more roots: the files and directories kept by
+/// the filters, plus the entries the walk could not read.
+#[derive(Debug, Default)]
+pub struct WalkOutcome {
+    pub files: Vec<PathBuf>,
+    /// Every kept directory with its depth below its root (the root is depth 0).
+    pub dirs: Vec<(PathBuf, usize)>,
+    /// Paths the walk could not read, with the reason; never fatal.
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+/// Enumerates the files and directories kept by the walk filters under every
+/// root.
 ///
 /// Directories are pruned when hidden (unless `include_hidden_dirs`), when
-/// they are the `.duplicates` quarantine folder, deeper than `max_depth`,
-/// or matching an `excluded_dirs` pattern. Files outside the size range are
-/// dropped.
-pub fn walk_files(root: &Path, config: &Config) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let walker = WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            if entry.depth() == 0 || !entry.file_type().is_dir() {
-                return true;
+/// they are the `.duplicates` quarantine folder, deeper than `max_depth`, when
+/// matching `excluded_dirs` or `excluded_patterns`, or when on another file
+/// system and `one_file_system` is set. Files outside the size, extension or
+/// date range are dropped. Unreadable files (`skip_unreadable`) and walk
+/// errors (permission denied, symlink loops) are collected in `skipped`
+/// instead of aborting.
+pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
+    let patterns = PatternSet::parse(&config.excluded_patterns);
+    let include_extensions: Vec<String> = config
+        .include_extensions
+        .iter()
+        .map(|extension| normalize_extension(extension))
+        .collect();
+    let exclude_extensions: Vec<String> = config
+        .exclude_extensions
+        .iter()
+        .map(|extension| normalize_extension(extension))
+        .collect();
+    let mut outcome = WalkOutcome::default();
+
+    for root in roots {
+        let walker = WalkDir::new(root)
+            .follow_links(config.follow_symlinks)
+            .into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 || !entry.file_type().is_dir() {
+                    return true;
+                }
+                let name = entry.file_name().to_string_lossy();
+                // The quarantine folder is never scanned, hidden or not.
+                if name == ".duplicates" {
+                    return false;
+                }
+                if name.starts_with('.') && !config.include_hidden_dirs {
+                    return false;
+                }
+                if config.max_depth.is_some_and(|max| entry.depth() >= max) {
+                    return false;
+                }
+                let path = entry.path().to_string_lossy();
+                if config
+                    .excluded_dirs
+                    .iter()
+                    .any(|pattern| dir_matches_pattern(&path, pattern))
+                {
+                    return false;
+                }
+                let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
+                if patterns.is_excluded(relative, true) {
+                    return false;
+                }
+                !config.one_file_system || same_file_system(root, entry.path())
+            });
+
+        for entry in walker {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    let path = err.path().map(Path::to_path_buf).unwrap_or_default();
+                    outcome.skipped.push((path, err.to_string()));
+                    continue;
+                }
+            };
+            if entry.file_type().is_dir() {
+                let depth = entry.depth();
+                outcome.dirs.push((entry.into_path(), depth));
+                continue;
             }
-            let name = entry.file_name().to_string_lossy();
-            // The quarantine folder is never scanned, hidden or not.
-            if name == ".duplicates" {
-                return false;
+            if !entry.file_type().is_file() {
+                continue;
             }
-            if name.starts_with('.') && !config.include_hidden_dirs {
-                return false;
+            let path = entry.path().to_path_buf();
+            if patterns.is_excluded(path.strip_prefix(root).unwrap_or(&path), false) {
+                continue;
             }
-            if config.max_depth.is_some_and(|max| entry.depth() >= max) {
-                return false;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(err) => {
+                    outcome.skipped.push((path, err.to_string()));
+                    continue;
+                }
+            };
+            let size = metadata.len();
+            if config.min_file_size.is_some_and(|min| size < min) {
+                continue;
             }
-            let path = entry.path().to_string_lossy();
-            !config
-                .excluded_dirs
-                .iter()
-                .any(|pattern| dir_matches_pattern(&path, pattern))
-        });
-    for entry in walker.flatten() {
-        if !entry.file_type().is_file() {
-            continue;
+            if config.max_file_size.is_some_and(|max| size > max) {
+                continue;
+            }
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(|extension| extension.to_ascii_lowercase());
+            if !include_extensions.is_empty()
+                && !extension
+                    .as_ref()
+                    .is_some_and(|extension| include_extensions.contains(extension))
+            {
+                continue;
+            }
+            if extension
+                .as_ref()
+                .is_some_and(|extension| exclude_extensions.contains(extension))
+            {
+                continue;
+            }
+            let mtime = mtime_millis(&metadata);
+            if config
+                .modified_after_millis
+                .is_some_and(|after| mtime < after)
+            {
+                continue;
+            }
+            if config
+                .modified_before_millis
+                .is_some_and(|before| mtime > before)
+            {
+                continue;
+            }
+            if config.skip_unreadable {
+                if let Err(err) = File::open(&path) {
+                    outcome.skipped.push((path, err.to_string()));
+                    continue;
+                }
+            }
+            outcome.files.push(path);
         }
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        let size = metadata.len();
-        if config.min_file_size.is_some_and(|min| size < min) {
-            continue;
-        }
-        if config.max_file_size.is_some_and(|max| size > max) {
-            continue;
-        }
-        files.push(entry.into_path());
     }
-    files.sort();
-    files
+
+    outcome.files.sort();
+    outcome.files.dedup();
+    outcome.dirs.sort();
+    outcome.dirs.dedup();
+    outcome
+}
+
+/// Single-root compatibility wrapper over [`walk_roots`]: the kept files,
+/// sorted.
+pub fn walk_files(root: &Path, config: &Config) -> Vec<PathBuf> {
+    walk_roots(&[root.to_path_buf()], config).files
+}
+
+/// Normalizes a configured extension: lowercase, without the leading dot.
+fn normalize_extension(extension: &str) -> String {
+    extension.trim_start_matches('.').to_ascii_lowercase()
+}
+
+/// True when `path` lives on the same file system as `root`: the same device
+/// on Unix, the same drive prefix on Windows.
+fn same_file_system(root: &Path, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (root.metadata(), path.metadata()) {
+            (Ok(root), Ok(metadata)) => root.dev() == metadata.dev(),
+            _ => true,
+        }
+    }
+    #[cfg(windows)]
+    {
+        fn drive_prefix(path: &Path) -> Option<String> {
+            match path.components().next()? {
+                std::path::Component::Prefix(prefix) => {
+                    Some(prefix.as_os_str().to_string_lossy().into_owned())
+                }
+                _ => None,
+            }
+        }
+        match (drive_prefix(root), drive_prefix(path)) {
+            (Some(root), Some(path)) => root.eq_ignore_ascii_case(&path),
+            _ => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (root, path);
+        true
+    }
 }
 
 /// Simple wildcard match of a directory path against an exclude pattern:
@@ -577,7 +721,9 @@ pub fn scan(
     let mut outcome = ScanOutcome::default();
     let positions = sample_positions(config.thumbnail_count);
 
-    let mut paths = walk_files(root, config);
+    let walk = walk_roots(&[root.to_path_buf()], config);
+    outcome.errors.extend(walk.skipped);
+    let mut paths = walk.files;
     paths.retain(|path| file_kind(path, config.include_images).is_some());
     if config.treat_hardlinks_as_one {
         let (folded, aliases) = fold_hardlinks(paths);
@@ -1742,6 +1888,78 @@ mod tests {
         let config = Config { include_hidden_dirs: true, ..Config::default() };
         let found = walk_files(&root, &config);
         assert_eq!(found, vec![root.join(".cache/b.mp4")]);
+    }
+
+    #[test]
+    fn walk_roots_collects_multiple_roots_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write_file(&a.join("one.mp4"), b"1");
+        write_file(&b.join("two.mp4"), b"2");
+
+        let files = walk_roots(&[a.clone(), b.clone()], &Config::default()).files;
+        assert_eq!(files, vec![a.join("one.mp4"), b.join("two.mp4")]);
+    }
+
+    #[test]
+    fn walk_applies_date_extension_and_unreadable_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        fs::create_dir_all(&root).unwrap();
+        write_file(&root.join("old.mp4"), b"x");
+        write_file(&root.join("new.mp4"), b"y");
+        write_file(&root.join("note.txt"), b"z");
+        set_mtime(&root.join("old.mp4"), 1_600_000_000);
+        set_mtime(&root.join("new.mp4"), 1_700_000_000);
+
+        let config = Config {
+            include_extensions: vec!["mp4".into()],
+            modified_after_millis: Some(1_650_000_000_000),
+            ..Config::default()
+        };
+        let files = walk_files(&root, &config);
+        assert_eq!(files, vec![root.join("new.mp4")]);
+    }
+
+    #[test]
+    fn walk_reports_directories_with_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        write_file(&root.join("sub/a.mp4"), b"a");
+
+        let outcome = walk_roots(&[root.clone()], &Config::default());
+        assert!(outcome.dirs.contains(&(root.join("sub"), 1)));
+        assert!(outcome.files.contains(&root.join("sub/a.mp4")));
+    }
+
+    #[test]
+    fn excluded_patterns_prune_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        fs::create_dir_all(root.join("cache")).unwrap();
+        write_file(&root.join("cache/a.mp4"), b"a");
+        write_file(&root.join("b.mp4"), b"b");
+
+        let config = Config { excluded_patterns: vec!["cache".into()], ..Config::default() };
+        assert_eq!(walk_files(&root, &config), vec![root.join("b.mp4")]);
+    }
+
+    #[test]
+    fn walk_collects_errors_instead_of_aborting() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let root = dir.path().join("media");
+        fs::create_dir_all(&root).unwrap();
+        write_file(&root.join("a.mp4"), b"a");
+
+        let outcome = walk_roots(&[missing.clone(), root.clone()], &Config::default());
+        assert_eq!(outcome.files, vec![root.join("a.mp4")]);
+        assert_eq!(outcome.skipped.len(), 1);
+        assert_eq!(outcome.skipped[0].0, missing);
     }
 
     #[test]

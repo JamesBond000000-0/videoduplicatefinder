@@ -156,10 +156,31 @@ pub struct Config {
     pub max_file_size: Option<u64>,
     /// Directory patterns pruned from the walk (`*` matches any string).
     pub excluded_dirs: Vec<String>,
+    /// Gitignore-style patterns excluded from the walk, matched against each
+    /// root-relative path.
+    pub excluded_patterns: Vec<String>,
     /// Deepest path level the walk descends to; files at this depth are kept.
     pub max_depth: Option<usize>,
     /// Also descend into hidden dot-directories (the quarantine folder stays excluded).
     pub include_hidden_dirs: bool,
+    /// Follow symbolic links during the walk; loops and unreadable links are
+    /// reported as skipped entries, never fatal.
+    pub follow_symlinks: bool,
+    /// Stay on the root's file system (device on Unix, drive on Windows).
+    pub one_file_system: bool,
+    /// Keep files modified at or after this time (ms since the Unix epoch).
+    pub modified_after_millis: Option<i64>,
+    /// Keep files modified at or before this time (ms since the Unix epoch).
+    pub modified_before_millis: Option<i64>,
+    /// Extensions kept by the walk (lowercase, without the dot); empty keeps all.
+    pub include_extensions: Vec<String>,
+    /// Extensions dropped by the walk (lowercase, without the dot).
+    pub exclude_extensions: Vec<String>,
+    /// Open every file during the walk and report the ones that fail instead
+    /// of scanning them.
+    pub skip_unreadable: bool,
+    /// Folders holding the only original copies (originals mode).
+    pub originals_folders: Vec<std::path::PathBuf>,
     /// Report hard links to the same file as one file instead of duplicates.
     pub treat_hardlinks_as_one: bool,
     /// Replace duplicates with hard links even when their permissions differ.
@@ -215,8 +236,17 @@ impl Default for Config {
             min_file_size: None,
             max_file_size: None,
             excluded_dirs: Vec::new(),
+            excluded_patterns: Vec::new(),
             max_depth: None,
             include_hidden_dirs: false,
+            follow_symlinks: false,
+            one_file_system: false,
+            modified_after_millis: None,
+            modified_before_millis: None,
+            include_extensions: Vec::new(),
+            exclude_extensions: Vec::new(),
+            skip_unreadable: false,
+            originals_folders: Vec::new(),
             treat_hardlinks_as_one: true,
             force_hardlink: false,
             exact_include_all_files: false,
@@ -438,6 +468,28 @@ mod tests {
         assert_eq!(partial.ai_model_spec.input_size, 384);
         assert_eq!(partial.ai_model_spec.input_name, "pixel_values");
         assert_eq!(partial.ai_model_spec.mean, AiModelSpec::default().mean);
+    }
+
+    #[test]
+    fn walk_filter_fields_default_to_off_and_old_settings_still_load() {
+        let config = Config::default();
+        assert!(config.excluded_patterns.is_empty());
+        assert!(!config.follow_symlinks);
+        assert!(!config.one_file_system);
+        assert_eq!(config.modified_after_millis, None);
+        assert_eq!(config.modified_before_millis, None);
+        assert!(config.include_extensions.is_empty());
+        assert!(config.exclude_extensions.is_empty());
+        assert!(!config.skip_unreadable);
+        assert!(config.originals_folders.is_empty());
+
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(!old.follow_symlinks);
+        assert!(old.excluded_patterns.is_empty());
+        let partial: Config =
+            serde_json::from_str(r#"{"include_extensions": ["mp4"]}"#).unwrap();
+        assert_eq!(partial.include_extensions, vec!["mp4".to_string()]);
+        assert!(partial.exclude_extensions.is_empty());
     }
 
     #[test]

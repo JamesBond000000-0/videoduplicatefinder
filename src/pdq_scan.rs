@@ -12,7 +12,7 @@ use crate::group::{connected_components, daisy_chain_split};
 use crate::pdq::{pdq_hash, PdqHash};
 use crate::probe::EntryKind;
 use crate::sample::FrameSource;
-use crate::scan::{content_hash, file_kind, mtime_millis, walk_files, NearDuplicateGroup};
+use crate::scan::{content_hash, file_kind, mtime_millis, walk_roots, NearDuplicateGroup};
 
 const MATRIX_BUDGET_BYTES: u64 = 1 << 30;
 
@@ -98,8 +98,10 @@ pub fn scan_pdq_collect(
     let expected: Vec<f64> = positions.iter().map(|&p| p as f64).collect();
     let rotations_enabled = config.compare_rotated;
     let mut outcome = PdqOutcome::default();
+    let walk = walk_roots(&[root.to_path_buf()], config);
+    outcome.errors.extend(walk.skipped);
 
-    for path in walk_files(root, config) {
+    for path in walk.files {
         if file_kind(&path, false) != Some(EntryKind::Video) {
             continue;
         }

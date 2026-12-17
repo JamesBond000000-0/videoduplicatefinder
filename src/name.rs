@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::group::{connected_components, daisy_chain_split};
-use crate::scan::walk_files;
+use crate::scan::walk_roots;
 
 /// Pair-matrix budget of the daisy-chain split (mirrors the visual pass).
 const DEFAULT_MATRIX_BUDGET_BYTES: u64 = 1 << 30;
@@ -146,7 +146,8 @@ fn size_within_tolerance(a: u64, b: u64, percent: f32) -> bool {
 /// tolerance, grouping transitively and splitting daisy chains like the
 /// visual pass.
 pub fn find_name_duplicates(root: &Path, config: &Config) -> Vec<NameGroup> {
-    let entries: Vec<(PathBuf, u64, String)> = walk_files(root, config)
+    let entries: Vec<(PathBuf, u64, String)> = walk_roots(&[root.to_path_buf()], config)
+        .files
         .into_iter()
         .filter(|path| crate::scan::file_kind(path, config.include_images).is_some())
         .filter_map(|path| {
