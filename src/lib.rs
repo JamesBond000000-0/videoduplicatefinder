@@ -18,6 +18,7 @@ pub mod probe;
 pub mod quality;
 pub mod quarantine;
 pub mod replication;
+pub mod report;
 pub mod sample;
 pub mod scan;
 pub mod search;
