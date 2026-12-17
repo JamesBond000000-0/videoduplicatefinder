@@ -122,6 +122,40 @@ pub fn flip_gray(gray: &[u8], side: usize) -> Vec<u8> {
     flipped
 }
 
+/// Rotates a square gray image by `quarter_turns` × 90° clockwise (mod 4).
+///
+/// # Panics
+/// When `gray` is not exactly `side * side` bytes.
+pub fn rotate_gray(gray: &[u8], side: usize, quarter_turns: u8) -> Vec<u8> {
+    assert_eq!(gray.len(), side * side, "gray image must be side x side");
+    let mut rotated = vec![0u8; gray.len()];
+    match quarter_turns % 4 {
+        0 => rotated.copy_from_slice(gray),
+        1 => {
+            for y in 0..side {
+                for x in 0..side {
+                    rotated[y * side + x] = gray[(side - 1 - x) * side + y];
+                }
+            }
+        }
+        2 => {
+            for y in 0..side {
+                for x in 0..side {
+                    rotated[y * side + x] = gray[(side - 1 - y) * side + (side - 1 - x)];
+                }
+            }
+        }
+        _ => {
+            for y in 0..side {
+                for x in 0..side {
+                    rotated[y * side + x] = gray[x * side + (side - 1 - y)];
+                }
+            }
+        }
+    }
+    rotated
+}
+
 /// Structural similarity (SSIM) of two equal-sized 8-bit gray images.
 pub fn ssim(a: &[u8], b: &[u8], width: usize, height: usize) -> f32 {
     assert_eq!(a.len(), b.len(), "images must have the same length");
@@ -498,6 +532,25 @@ mod tests {
         let flipped = flip_gray(&img, 16);
         assert_eq!(flip_gray(&flipped, 16), img);
         assert_eq!(flipped[0], img[15]);
+    }
+
+    #[test]
+    fn four_quarter_turns_are_the_identity() {
+        let img: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        assert_eq!(rotate_gray(&img, 32, 4), img);
+        assert_eq!(rotate_gray(&img, 32, 0), img);
+    }
+
+    #[test]
+    fn one_quarter_turn_moves_the_top_row_to_the_right_column() {
+        let mut img = vec![0u8; 32 * 32];
+        for x in 0..32 {
+            img[x] = 7;
+        } // top row
+        let rotated = rotate_gray(&img, 32, 1);
+        for y in 0..32 {
+            assert_eq!(rotated[y * 32 + 31], 7, "right column at row {y}");
+        }
     }
 
     #[test]

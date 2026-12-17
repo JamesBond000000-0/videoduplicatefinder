@@ -46,6 +46,8 @@ pub struct Config {
     pub partial_clip_visual_threshold: f32,
     /// Also compare horizontally mirrored frames (rotation/flip tolerance).
     pub compare_horizontally_flipped: bool,
+    /// Also compare frames rotated by 90/180/270 degrees.
+    pub compare_rotated: bool,
     /// Require SSIM confirmation after a grayscale/pHash match.
     pub use_ssim_confirmation: bool,
     pub ssim_threshold: f32,
@@ -92,6 +94,7 @@ impl Default for Config {
             partial_clip_require_visual_match: true,
             partial_clip_visual_threshold: 0.85,
             compare_horizontally_flipped: false,
+            compare_rotated: false,
             use_ssim_confirmation: false,
             ssim_threshold: 0.89,
             enable_ai_partial_detection: false,

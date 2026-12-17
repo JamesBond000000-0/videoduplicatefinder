@@ -46,6 +46,12 @@ pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32
     if difference.is_nan() { None } else { Some(difference) }
 }
 
+/// Maximum Hamming distance between two 64-bit hashes that still counts as a
+/// matching sample at the configured similarity threshold.
+pub fn max_hash_bits(config: &Config) -> u32 {
+    ((1.0 - config.percent as f64 / 100.0) * 64.0).floor() as u32
+}
+
 /// pHash comparison with quorum (VDF `TryComparePHashes`).
 /// Returns the mean dissimilarity when the pair is a duplicate.
 pub fn compare_phash(a: &[u64], b: &[u64], config: &Config) -> Option<f32> {
@@ -54,8 +60,7 @@ pub fn compare_phash(a: &[u64], b: &[u64], config: &Config) -> Option<f32> {
         return None;
     }
     let required_matches = config.required_phash_matches(sample_count);
-    let difference_limit = config.percent / 100.0;
-    let max_bits = ((1.0 - difference_limit as f64) * 64.0).floor() as u32;
+    let max_bits = max_hash_bits(config);
 
     let mut matches = 0usize;
     let mut diff_sum = 0.0f32;
@@ -92,18 +97,99 @@ pub fn derived_hashes(set: &SampleSet, kind: FingerprintKind) -> Vec<u64> {
 
 /// Pair verdict: dispatches to grayscale, pHash or combined mode.
 pub fn compare(a: &SampleSet, b: &SampleSet, config: &Config) -> Option<f32> {
-    let normal = compare_direction(a, b, config);
-    if !config.compare_horizontally_flipped {
-        return normal;
+    if !orientation_search_enabled(config) {
+        return compare_direction(a, b, config);
     }
-    let flipped_a = flip_sample_set(a);
-    let flipped = compare_direction(&flipped_a, b, config);
-    match (normal, flipped) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
+    let orientations = orientations(a, config);
+    best_direction(&orientations, b, config).map(|(difference, _)| difference)
+}
+
+/// Like [`compare`], but when SSIM confirmation is enabled the SSIM is
+/// evaluated on the frame pair of the winning orientation.
+pub fn compare_with_confirmation(a: &SampleSet, b: &SampleSet, config: &Config) -> Option<f32> {
+    if !orientation_search_enabled(config) {
+        let difference = compare_direction(a, b, config)?;
+        return confirm_ssim(a, b, difference, config);
     }
+    let orientations = orientations(a, config);
+    let (difference, winning) = best_direction(&orientations, b, config)?;
+    confirm_ssim(&orientations[winning], b, difference, config)
+}
+
+fn confirm_ssim(a: &SampleSet, b: &SampleSet, difference: f32, config: &Config) -> Option<f32> {
+    if config.use_ssim_confirmation && mean_ssim(&a.gray, &b.gray) < config.ssim_threshold {
+        None
+    } else {
+        Some(difference)
+    }
+}
+
+fn orientation_search_enabled(config: &Config) -> bool {
+    config.compare_rotated || config.compare_horizontally_flipped
+}
+
+/// Every orientation of `a` the comparator tries: the identity, the configured
+/// quarter turns and, when enabled, their horizontal mirrors. Rotated frames
+/// get a pHash recomputed from the rotated gray (hash bits are never rotated).
+fn orientations(set: &SampleSet, config: &Config) -> Vec<SampleSet> {
+    use crate::fingerprint::{flip_gray, phash, rotate_gray, GRAY_SIDE};
+
+    let turn_count: u8 = if config.compare_rotated { 4 } else { 1 };
+    let mirror_count: usize = if config.compare_horizontally_flipped { 2 } else { 1 };
+    // Only the grayscale and pHash modes read `phashes` from a SampleSet.
+    let needs_phashes = matches!(
+        config.fingerprint,
+        FingerprintKind::Gray | FingerprintKind::PHash
+    );
+    let mut result: Vec<SampleSet> = Vec::with_capacity(turn_count as usize * mirror_count);
+    for turn in 0..turn_count {
+        for mirror in 0..mirror_count {
+            let gray: Vec<Vec<u8>> = set
+                .gray
+                .iter()
+                .map(|frame| {
+                    let rotated = rotate_gray(frame, GRAY_SIDE, turn);
+                    if mirror == 0 {
+                        rotated
+                    } else {
+                        flip_gray(&rotated, GRAY_SIDE)
+                    }
+                })
+                .collect();
+            let phashes = if needs_phashes {
+                gray.iter().map(|frame| phash(frame)).collect()
+            } else {
+                Vec::new()
+            };
+            let candidate = SampleSet { gray, phashes };
+            // Symmetric frames repeat the same orientation: compare it once.
+            let duplicate = result.iter().any(|existing| {
+                existing.gray == candidate.gray && existing.phashes == candidate.phashes
+            });
+            if !duplicate {
+                result.push(candidate);
+            }
+        }
+    }
+    result
+}
+
+/// Minimum difference over all orientations, with the index that produced it.
+fn best_direction(
+    orientations: &[SampleSet],
+    b: &SampleSet,
+    config: &Config,
+) -> Option<(f32, usize)> {
+    let mut best: Option<(f32, usize)> = None;
+    for (index, oriented) in orientations.iter().enumerate() {
+        let Some(difference) = compare_direction(oriented, b, config) else {
+            continue;
+        };
+        if best.is_none_or(|(current, _)| difference < current) {
+            best = Some((difference, index));
+        }
+    }
+    best
 }
 
 /// Mean SSIM over paired frames (0..1).
@@ -120,18 +206,6 @@ pub fn mean_ssim(a: &[Vec<u8>], b: &[Vec<u8>]) -> f32 {
         .map(|(frame_a, frame_b)| ssim(frame_a, frame_b, GRAY_SIDE, GRAY_SIDE))
         .sum();
     total / a.len() as f32
-}
-
-fn flip_sample_set(set: &SampleSet) -> SampleSet {
-    use crate::fingerprint::{flip_gray, phash, GRAY_SIDE};
-
-    let gray: Vec<Vec<u8>> = set
-        .gray
-        .iter()
-        .map(|frame| flip_gray(frame, GRAY_SIDE))
-        .collect();
-    let phashes = gray.iter().map(|frame| phash(frame)).collect();
-    SampleSet { gray, phashes }
 }
 
 fn compare_direction(a: &SampleSet, b: &SampleSet, config: &Config) -> Option<f32> {
@@ -409,5 +483,55 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(compare(&a, &b, &flipped_config), Some(0.0));
+    }
+
+    #[test]
+    fn rotated_frames_match_only_when_the_option_is_on() {
+        use crate::fingerprint::{phash, rotate_gray};
+
+        let img: Vec<u8> = (0..1024).map(|i| ((i * 13) % 251) as u8).collect();
+        let rotated = rotate_gray(&img, 32, 1);
+        let a = SampleSet {
+            phashes: vec![phash(&img)],
+            gray: vec![img],
+        };
+        let b = SampleSet {
+            phashes: vec![phash(&rotated)],
+            gray: vec![rotated],
+        };
+
+        assert_eq!(compare_with_confirmation(&a, &b, &Config::default()), None);
+        let config = Config {
+            compare_rotated: true,
+            ..Config::default()
+        };
+        assert!(compare_with_confirmation(&a, &b, &config).is_some());
+    }
+
+    #[test]
+    fn ssim_is_confirmed_on_the_matching_orientation() {
+        use crate::fingerprint::{phash, rotate_gray};
+
+        // A rotated copy passes the hash compare but has low unrotated SSIM.
+        let img: Vec<u8> = (0..1024).map(|i| ((i * 29) % 251) as u8).collect();
+        let rotated = rotate_gray(&img, 32, 1);
+        let a = SampleSet {
+            phashes: vec![phash(&img)],
+            gray: vec![img],
+        };
+        let b = SampleSet {
+            phashes: vec![phash(&rotated)],
+            gray: vec![rotated],
+        };
+        let config = Config {
+            compare_rotated: true,
+            use_ssim_confirmation: true,
+            ssim_threshold: 0.9,
+            ..Config::default()
+        };
+        assert!(
+            compare_with_confirmation(&a, &b, &config).is_some(),
+            "SSIM must be evaluated on the winning orientation"
+        );
     }
 }
