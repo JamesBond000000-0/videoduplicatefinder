@@ -25,6 +25,11 @@ pub fn is_video_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Full-file blake3 hash of `path`, exposed for the folder-digest mode.
+pub fn full_hash(path: &Path) -> std::io::Result<String> {
+    hash_file(path)
+}
+
 fn hash_file(path: &Path) -> std::io::Result<String> {
     let mut hasher = blake3::Hasher::new();
     let mut file = File::open(path)?;
