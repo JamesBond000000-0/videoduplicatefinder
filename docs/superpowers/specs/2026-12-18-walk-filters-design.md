@@ -1,7 +1,7 @@
 # 走査フィルタ拡張 設計
 
 日付: 2026-12-18
-状態: ドラフト(builder check 前)
+状態: 実装済み(2026-12-18、タスク1〜4)
 関連: `docs/superpowers/specs/2026-12-18-detection-algorithms-design.md`, `docs/IMPLEMENTATION-LIST.md`
 
 ## 1. 意図
