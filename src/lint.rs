@@ -43,6 +43,8 @@ impl LintKind {
 pub struct LintItem {
     pub kind: LintKind,
     pub path: PathBuf,
+    /// Specifics of the finding: size, link target, section name or ids.
+    pub detail: String,
 }
 
 /// Which checks [`lint`] runs; every check is on by default.
@@ -91,11 +93,12 @@ pub fn lint(root: &Path, config: &LintConfig) -> Vec<LintItem> {
         let path = entry.path();
         let file_type = entry.file_type();
 
-        // A symlink is broken when following it yields no metadata.
-        if config.broken_symlinks && file_type.is_symlink() && std::fs::metadata(path).is_err() {
+        // A link is broken when following it yields no metadata.
+        if config.broken_symlinks && is_link_like(&entry) && std::fs::metadata(path).is_err() {
             items.push(LintItem {
                 kind: LintKind::BrokenSymlink,
                 path: path.to_path_buf(),
+                detail: format!("target: {}", link_target(path)),
             });
         }
         if config.empty_files && file_type.is_file() {
@@ -107,6 +110,7 @@ pub fn lint(root: &Path, config: &LintConfig) -> Vec<LintItem> {
                 items.push(LintItem {
                     kind: LintKind::EmptyFile,
                     path: path.to_path_buf(),
+                    detail: "0 bytes".to_string(),
                 });
             }
         }
@@ -118,6 +122,7 @@ pub fn lint(root: &Path, config: &LintConfig) -> Vec<LintItem> {
                 items.push(LintItem {
                     kind: LintKind::EmptyDir,
                     path: path.to_path_buf(),
+                    detail: "no entries".to_string(),
                 });
             }
         }
@@ -128,6 +133,8 @@ pub fn lint(root: &Path, config: &LintConfig) -> Vec<LintItem> {
                 items.push(LintItem {
                     kind: LintKind::NonStrippedBinary,
                     path: path.to_path_buf(),
+                    // The ELF scan looks for this one section only.
+                    detail: ".symtab".to_string(),
                 });
             }
             if let Some((uids, gids)) = &ownership {
@@ -137,6 +144,7 @@ pub fn lint(root: &Path, config: &LintConfig) -> Vec<LintItem> {
                         items.push(LintItem {
                             kind: LintKind::BadUidGid,
                             path: path.to_path_buf(),
+                            detail: format!("uid {} gid {}", metadata.uid(), metadata.gid()),
                         });
                     }
                 }
@@ -145,6 +153,30 @@ pub fn lint(root: &Path, config: &LintConfig) -> Vec<LintItem> {
     }
     items.sort_by(|a, b| a.path.cmp(&b.path).then(a.kind.cmp(&b.kind)));
     items
+}
+
+/// True for a symlink and, on Windows, for any reparse point: junctions are
+/// reported as directories, not symlinks.
+fn is_link_like(entry: &walkdir::DirEntry) -> bool {
+    if entry.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if let Ok(metadata) = entry.metadata() {
+            return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        }
+    }
+    false
+}
+
+/// The link target for display, or `"unreadable"` when it cannot be read.
+fn link_target(path: &Path) -> String {
+    std::fs::read_link(path)
+        .map(|target| target.display().to_string())
+        .unwrap_or_else(|_| "unreadable".to_string())
 }
 
 /// Known uids and gids of this system, or `None` when they cannot be read.
@@ -388,6 +420,37 @@ mod tests {
             ..LintConfig::default()
         };
         assert!(lint(dir.path(), &config).is_empty());
+    }
+
+    #[test]
+    fn lint_items_carry_a_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("empty.txt"), b"").unwrap();
+        let items = lint(dir.path(), &LintConfig::default());
+        let empty = items.iter().find(|i| i.kind == LintKind::EmptyFile).unwrap();
+        assert_eq!(empty.detail, "0 bytes");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dangling_junction_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&target).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .unwrap();
+        if !status.success() {
+            eprintln!("cannot create a junction here - skipping");
+            return;
+        }
+        std::fs::remove_dir(&target).unwrap();
+        let items = lint(dir.path(), &LintConfig::default());
+        assert!(items.iter().any(|i| i.kind == LintKind::BrokenSymlink && i.path == link));
     }
 
     #[test]

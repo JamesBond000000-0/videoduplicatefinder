@@ -489,7 +489,12 @@ fn main() -> ExitCode {
                     }
                     println!("\n{} ({}):", kind.label(), matching.len());
                     for item in matching {
-                        println!("  {}", item.path.display());
+                        println!(
+                            "  {} - {} ({})",
+                            item.path.display(),
+                            item.detail,
+                            kind.label()
+                        );
                     }
                 }
             }

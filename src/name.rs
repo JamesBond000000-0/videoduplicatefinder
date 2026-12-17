@@ -101,20 +101,26 @@ fn token_weights(tokens: Vec<String>) -> HashMap<String, u32> {
 /// Weighted Jaccard similarity of two names' token sets (0..=1), insensitive
 /// to token order. Numeric tokens weigh twice as much as words.
 pub fn name_similarity(a: &str, b: &str) -> f32 {
-    let weights_a = token_weights(tokens(&normalize_name(a)));
-    let weights_b = token_weights(tokens(&normalize_name(b)));
+    weighted_similarity(
+        &token_weights(tokens(&normalize_name(a))),
+        &token_weights(tokens(&normalize_name(b))),
+    )
+}
+
+/// Weighted Jaccard similarity of two precomputed token-weight sets.
+fn weighted_similarity(weights_a: &HashMap<String, u32>, weights_b: &HashMap<String, u32>) -> f32 {
     if weights_a.is_empty() && weights_b.is_empty() {
         return 1.0;
     }
     let mut intersection = 0u32;
     let mut union = 0u32;
-    for (token, &weight) in &weights_a {
+    for (token, &weight) in weights_a {
         union += weight;
         if let Some(&other) = weights_b.get(token) {
             intersection += weight.min(other);
         }
     }
-    for (token, &weight) in &weights_b {
+    for (token, &weight) in weights_b {
         if !weights_a.contains_key(token) {
             union += weight;
         }
@@ -150,25 +156,30 @@ pub fn find_name_duplicates(root: &Path, config: &Config) -> Vec<NameGroup> {
         })
         .collect();
 
-    // A pair is a candidate only when both the name similarity and the size
-    // ratio pass.
-    let mut pairs: HashMap<(usize, usize), f32> = HashMap::new();
+    // Normalized token weights per file, computed once for the pair loop.
+    let weights: Vec<HashMap<String, u32>> = entries
+        .iter()
+        .map(|(_, _, name)| token_weights(tokens(&normalize_name(name))))
+        .collect();
+
+    // Pair-score memo: `None` is a compared pair below the threshold. Pairs
+    // rejected by the size gate are never scored, so a missing key is no
+    // candidate either.
+    let mut pair_scores: HashMap<(usize, usize), Option<f32>> = HashMap::new();
     for i in 0..entries.len() {
         for j in (i + 1)..entries.len() {
             let (a, b) = (&entries[i], &entries[j]);
             if !size_within_tolerance(a.1, b.1, config.name_size_tolerance_percent) {
                 continue;
             }
-            let similarity = name_similarity(&a.2, &b.2);
-            if similarity >= config.name_similarity_threshold {
-                pairs.insert((i, j), similarity);
-            }
+            let similarity = weighted_similarity(&weights[i], &weights[j]);
+            let score = (similarity >= config.name_similarity_threshold).then_some(similarity);
+            pair_scores.insert((i, j), score);
         }
     }
 
     let components = connected_components(entries.len(), |a, b| {
-        let key = if a < b { (a, b) } else { (b, a) };
-        pairs.contains_key(&key)
+        pair_score(&pair_scores, a, b).is_some()
     });
 
     let mut groups = Vec::new();
@@ -178,15 +189,7 @@ pub fn find_name_duplicates(root: &Path, config: &Config) -> Vec<NameGroup> {
         }
         let split = daisy_chain_split(
             component.len(),
-            |a, b| {
-                let (first, second) = (component[a], component[b]);
-                let key = if first < second {
-                    (first, second)
-                } else {
-                    (second, first)
-                };
-                pairs.contains_key(&key)
-            },
+            |a, b| pair_score(&pair_scores, component[a], component[b]).is_some(),
             DEFAULT_MATRIX_BUDGET_BYTES,
         );
         for group in split.groups {
@@ -198,7 +201,7 @@ pub fn find_name_duplicates(root: &Path, config: &Config) -> Vec<NameGroup> {
             let mut similarity = 0.0f32;
             for x in 0..indices.len() {
                 for y in (x + 1)..indices.len() {
-                    if let Some(&pair) = pairs.get(&(indices[x], indices[y])) {
+                    if let Some(pair) = pair_score(&pair_scores, indices[x], indices[y]) {
                         similarity = similarity.max(pair);
                     }
                 }
@@ -210,6 +213,13 @@ pub fn find_name_duplicates(root: &Path, config: &Config) -> Vec<NameGroup> {
     }
     groups.sort_by(|a, b| a.paths.cmp(&b.paths));
     groups
+}
+
+/// Memoized similarity of a pair: `Some(score)` when it matches, `None` when
+/// it was compared and did not or was never a candidate.
+fn pair_score(scores: &HashMap<(usize, usize), Option<f32>>, a: usize, b: usize) -> Option<f32> {
+    let key = if a < b { (a, b) } else { (b, a) };
+    scores.get(&key).copied().flatten()
 }
 
 #[cfg(test)]
@@ -243,5 +253,16 @@ mod tests {
     fn size_tolerance_gates_name_matches() {
         assert!(size_within_tolerance(1000, 1100, 25.0));
         assert!(!size_within_tolerance(1000, 2000, 25.0));
+    }
+
+    #[test]
+    fn duplicate_scan_is_unchanged_by_precomputation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("My Movie 2020.mp4"), vec![0u8; 100]).unwrap();
+        std::fs::write(dir.path().join("2020 My Movie.mp4"), vec![0u8; 100]).unwrap();
+        std::fs::write(dir.path().join("Other.mp4"), vec![0u8; 100]).unwrap();
+        let groups = find_name_duplicates(dir.path(), &Config::default());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].paths.len(), 2);
     }
 }
