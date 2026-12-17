@@ -1,3 +1,4 @@
+pub mod actions;
 pub mod ai;
 #[cfg(feature = "onnx")]
 pub mod ai_onnx;

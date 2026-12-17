@@ -1,0 +1,284 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::quarantine::{move_file, move_to_quarantine_if_unchanged};
+use crate::scan::NearDuplicateGroup;
+
+/// What should happen to one planned file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileAction {
+    MoveToQuarantine,
+    MoveTo(PathBuf),
+    Trash,
+    Delete,
+}
+
+/// One file with the action chosen for it and the scanned facts used to
+/// re-verify it before a destructive operation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedAction {
+    pub path: PathBuf,
+    pub action: FileAction,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+/// The full set of actions to run, plus the bytes they would reclaim.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActionPlan {
+    pub actions: Vec<PlannedAction>,
+    pub reclaimed_bytes: u64,
+}
+
+/// Outcome of running an [`ActionPlan`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActionReport {
+    pub done: Vec<PathBuf>,
+    pub failed: Vec<(PathBuf, String)>,
+    pub reclaimed_bytes: u64,
+}
+
+/// Builds the plan for `groups`.
+///
+/// Every keeper is protected - `keepers[i]`, or the group's first path when
+/// there is none - even when the same path is a duplicate in another group.
+/// Only selected, unprotected paths are planned, each path at most once.
+/// `facts` maps a path to its scanned `(size, mtime)`; unknown paths get
+/// `(0, 0)`. Actions are sorted by path.
+pub fn plan(
+    groups: &[NearDuplicateGroup],
+    keepers: &[Option<PathBuf>],
+    selected: &HashSet<PathBuf>,
+    action: FileAction,
+    facts: &HashMap<PathBuf, (u64, i64)>,
+) -> ActionPlan {
+    let protected: HashSet<PathBuf> = groups
+        .iter()
+        .enumerate()
+        .filter_map(|(index, group)| {
+            keepers
+                .get(index)
+                .and_then(Option::as_ref)
+                .cloned()
+                .or_else(|| group.paths.first().cloned())
+        })
+        .collect();
+
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut actions = Vec::new();
+    for group in groups {
+        for path in &group.paths {
+            if !selected.contains(path) || protected.contains(path) || !seen.insert(path.clone()) {
+                continue;
+            }
+            let (size, mtime) = facts.get(path).copied().unwrap_or((0, 0));
+            actions.push(PlannedAction {
+                path: path.clone(),
+                action: action.clone(),
+                size,
+                mtime,
+            });
+        }
+    }
+    actions.sort_by(|left, right| left.path.cmp(&right.path));
+
+    ActionPlan {
+        reclaimed_bytes: actions.iter().map(|action| action.size).sum(),
+        actions,
+    }
+}
+
+/// Runs `plan` below `root`, or only reports it when `dry_run` is set.
+///
+/// A failure is recorded in [`ActionReport::failed`] and never stops the
+/// remaining actions.
+pub fn execute(root: &Path, plan: &ActionPlan, dry_run: bool) -> ActionReport {
+    let mut report = ActionReport::default();
+    for planned in &plan.actions {
+        if dry_run {
+            report.done.push(planned.path.clone());
+            report.reclaimed_bytes += planned.size;
+            continue;
+        }
+        match apply(root, planned) {
+            Ok(()) => {
+                report.done.push(planned.path.clone());
+                report.reclaimed_bytes += planned.size;
+            }
+            Err(err) => report.failed.push((planned.path.clone(), err)),
+        }
+    }
+    report
+}
+
+fn apply(root: &Path, planned: &PlannedAction) -> Result<(), String> {
+    match &planned.action {
+        FileAction::MoveToQuarantine => {
+            move_to_quarantine_if_unchanged(root, &planned.path, planned.size, planned.mtime)
+                .map(|_moved| ())
+                .map_err(|err| err.to_string())
+        }
+        FileAction::Trash => trash::delete(&planned.path).map_err(|err| err.to_string()),
+        FileAction::Delete => std::fs::remove_file(&planned.path).map_err(|err| err.to_string()),
+        FileAction::MoveTo(destination) => {
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            }
+            move_file(&planned.path, destination).map_err(|err| err.to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::NearDuplicateGroup;
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+
+    fn group(paths: &[&str]) -> NearDuplicateGroup {
+        NearDuplicateGroup { paths: paths.iter().map(PathBuf::from).collect(), difference: 0.0 }
+    }
+
+    #[test]
+    fn plan_keeps_the_keeper_and_dedupes_paths() {
+        let groups = [group(&["a", "b"]), group(&["b", "c"])];
+        let keepers = [Some(PathBuf::from("a")), Some(PathBuf::from("b"))];
+        let selected: HashSet<PathBuf> = ["a", "b", "c"].into_iter().map(PathBuf::from).collect();
+        let facts = ["a", "b", "c"].into_iter().map(|p| (PathBuf::from(p), (10, 1))).collect();
+
+        let plan = plan(&groups, &keepers, &selected, FileAction::MoveToQuarantine, &facts);
+        // a is a keeper, b is a keeper of the second group: only c is planned.
+        assert_eq!(plan.actions.iter().map(|a| a.path.clone()).collect::<Vec<_>>(), vec![PathBuf::from("c")]);
+        assert_eq!(plan.reclaimed_bytes, 10);
+    }
+
+    #[test]
+    fn dry_run_touches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mp4");
+        std::fs::write(&file, b"data").unwrap();
+        let plan = ActionPlan {
+            actions: vec![PlannedAction { path: file.clone(), action: FileAction::Delete, size: 4, mtime: 0 }],
+            reclaimed_bytes: 4,
+        };
+        let report = execute(dir.path(), &plan, true);
+        assert_eq!(report.done, vec![file.clone()]);
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn delete_removes_and_quarantine_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        std::fs::write(&a, b"data").unwrap();
+        std::fs::write(&b, b"data").unwrap();
+        // b's own metadata: comparing b against a's mtime would be flaky.
+        let meta = std::fs::metadata(&b).unwrap();
+        let plan = ActionPlan {
+            actions: vec![
+                PlannedAction { path: a.clone(), action: FileAction::Delete, size: 4, mtime: 0 },
+                PlannedAction { path: b.clone(), action: FileAction::MoveToQuarantine, size: 4,
+                                mtime: crate::scan::mtime_millis(&meta) },
+            ],
+            reclaimed_bytes: 8,
+        };
+        let report = execute(dir.path(), &plan, false);
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert!(!a.exists());
+        assert!(!b.exists());
+        assert!(dir.path().join(".duplicates/b.mp4").exists());
+    }
+
+    #[test]
+    fn changed_file_is_refused_not_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mp4");
+        std::fs::write(&file, b"data").unwrap();
+        let plan = ActionPlan {
+            actions: vec![PlannedAction { path: file.clone(), action: FileAction::MoveToQuarantine, size: 999, mtime: 0 }],
+            reclaimed_bytes: 4,
+        };
+        let report = execute(dir.path(), &plan, false);
+        assert_eq!(report.failed.len(), 1);
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn plan_protects_the_first_path_when_no_keeper_is_given() {
+        let groups = [group(&["a", "b"])];
+        let keepers: [Option<PathBuf>; 0] = [];
+        let selected: HashSet<PathBuf> = ["a", "b"].into_iter().map(PathBuf::from).collect();
+        let facts = HashMap::new();
+
+        let plan = plan(&groups, &keepers, &selected, FileAction::Delete, &facts);
+
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].path, PathBuf::from("b"));
+        // Unknown facts default to (0, 0).
+        assert_eq!((plan.actions[0].size, plan.actions[0].mtime), (0, 0));
+        assert_eq!(plan.reclaimed_bytes, 0);
+    }
+
+    #[test]
+    fn plan_only_takes_selected_paths_and_sorts_them() {
+        let groups = [group(&["b", "a", "c"])];
+        let keepers = [Some(PathBuf::from("b"))];
+        let selected: HashSet<PathBuf> = ["c", "a"].into_iter().map(PathBuf::from).collect();
+        let facts = HashMap::new();
+
+        let plan = plan(&groups, &keepers, &selected, FileAction::Trash, &facts);
+
+        assert_eq!(plan.actions.iter().map(|a| a.path.clone()).collect::<Vec<_>>(),
+                   vec![PathBuf::from("a"), PathBuf::from("c")]);
+        assert!(plan.actions.iter().all(|a| a.action == FileAction::Trash));
+    }
+
+    #[test]
+    fn move_to_creates_the_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mp4");
+        std::fs::write(&file, b"data").unwrap();
+        let destination = dir.path().join("nested/out/b.mp4");
+        let plan = ActionPlan {
+            actions: vec![PlannedAction {
+                path: file.clone(),
+                action: FileAction::MoveTo(destination.clone()),
+                size: 4,
+                mtime: 0,
+            }],
+            reclaimed_bytes: 4,
+        };
+
+        let report = execute(dir.path(), &plan, false);
+
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert!(!file.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"data");
+        assert_eq!(report.reclaimed_bytes, 4);
+    }
+
+    #[test]
+    fn one_failure_does_not_stop_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.mp4");
+        let existing = dir.path().join("existing.mp4");
+        std::fs::write(&existing, b"data").unwrap();
+        let plan = ActionPlan {
+            actions: vec![
+                PlannedAction { path: missing.clone(), action: FileAction::Delete, size: 4, mtime: 0 },
+                PlannedAction { path: existing.clone(), action: FileAction::Delete, size: 4, mtime: 0 },
+            ],
+            reclaimed_bytes: 8,
+        };
+
+        let report = execute(dir.path(), &plan, false);
+
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, missing);
+        assert_eq!(report.done, vec![existing.clone()]);
+        assert!(!existing.exists());
+        assert_eq!(report.reclaimed_bytes, 4);
+    }
+}
