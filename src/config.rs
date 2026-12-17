@@ -68,6 +68,8 @@ pub struct Config {
     pub include_hidden_dirs: bool,
     /// Report hard links to the same file as one file instead of duplicates.
     pub treat_hardlinks_as_one: bool,
+    /// Worker threads the scan may use; the storage device can lower it.
+    pub scan_threads: usize,
 }
 
 impl Default for Config {
@@ -103,6 +105,7 @@ impl Default for Config {
             max_depth: None,
             include_hidden_dirs: false,
             treat_hardlinks_as_one: true,
+            scan_threads: 4,
         }
     }
 }
@@ -160,6 +163,7 @@ mod tests {
         assert_eq!(config.max_depth, None);
         assert!(!config.include_hidden_dirs);
         assert!(config.treat_hardlinks_as_one);
+        assert_eq!(config.scan_threads, 4);
     }
 
     // ---- ported from VDF DurationToleranceTests ----

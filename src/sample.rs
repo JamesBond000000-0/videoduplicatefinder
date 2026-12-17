@@ -7,7 +7,8 @@ use crate::probe::{parse_ffprobe_json, MediaInfo};
 use crate::thumbnail::{THUMB_HEIGHT, THUMB_WIDTH};
 
 /// Where sampled frames and media info come from (FFmpeg CLI by default).
-pub trait FrameSource {
+/// Scans share one source between worker threads, so it must be `Send + Sync`.
+pub trait FrameSource: Send + Sync {
     fn probe(&self, path: &Path) -> anyhow::Result<MediaInfo>;
     /// One 32x32 gray frame at `timestamp_seconds`, or None when nothing decodes.
     fn gray_frame(&self, path: &Path, timestamp_seconds: f64) -> anyhow::Result<Option<Vec<u8>>>;
