@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::quarantine::{move_file, move_to_quarantine_if_unchanged};
 use crate::scan::{mtime_millis, NearDuplicateGroup};
-use crate::selection::is_under_any;
+use crate::selection::{is_under, is_under_any};
 
 /// What should happen to one planned file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,11 +105,12 @@ pub fn execute(root: &Path, plan: &ActionPlan, dry_run: bool) -> ActionReport {
 }
 
 /// Deepest root that contains `path`, if any; a nested root wins over its
-/// parent.
+/// parent. Matching goes through [`is_under`], so Windows paths compare
+/// case-insensitively.
 pub fn containing_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a Path> {
     roots
         .iter()
-        .filter(|root| path.starts_with(root.as_path()))
+        .filter(|root| is_under(path, root.as_path()))
         .max_by_key(|root| root.components().count())
         .map(|root| root.as_path())
 }

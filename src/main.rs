@@ -172,6 +172,20 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+/// Roots a command runs on: the positional folders plus the `--files-from`
+/// entries. Only `find` and `scan` take more than one positional folder;
+/// files-from roots join them for every command.
+fn build_roots(
+    positionals: &[PathBuf],
+    files_from: Vec<PathBuf>,
+    command: &str,
+) -> Result<Vec<PathBuf>, String> {
+    if !matches!(command, "find" | "scan") && positionals.len() > 1 {
+        return Err("only find and scan accept more than one root".to_string());
+    }
+    Ok(positionals.iter().cloned().chain(files_from).collect())
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| usage());
@@ -303,13 +317,14 @@ fn main() -> ExitCode {
         }
     }
 
-    let root = positionals.first().cloned().unwrap_or_else(|| usage());
-    let multi_root = matches!(command.as_str(), "find" | "scan");
-    if !multi_root && (!positionals[1..].is_empty() || !files_from_roots.is_empty()) {
-        eprintln!("only find and scan accept more than one root");
-        usage();
-    }
-    let roots: Vec<PathBuf> = positionals.into_iter().chain(files_from_roots).collect();
+    let roots = match build_roots(&positionals, files_from_roots, &command) {
+        Ok(roots) => roots,
+        Err(message) => {
+            eprintln!("{message}");
+            usage();
+        }
+    };
+    let root = roots.first().cloned().unwrap_or_else(|| usage());
 
     if apply && action.is_none() {
         eprintln!("--apply needs --action");
@@ -867,5 +882,19 @@ mod tests {
         assert_eq!(ai_not_used_note(&pdq), None);
         let ai = Config { enable_ai_similarity: true, ..Config::default() };
         assert_eq!(ai_not_used_note(&ai), None);
+    }
+
+    #[test]
+    fn files_from_alone_supplies_the_roots() {
+        let listed = vec![PathBuf::from("a.mp4")];
+        assert_eq!(build_roots(&[], listed.clone(), "find"), Ok(listed.clone()));
+        assert_eq!(build_roots(&[], listed, "exact"), Ok(vec![PathBuf::from("a.mp4")]));
+    }
+
+    #[test]
+    fn extra_positionals_are_rejected_outside_find_and_scan() {
+        let two = [PathBuf::from("a"), PathBuf::from("b")];
+        assert!(build_roots(&two, Vec::new(), "exact").is_err());
+        assert_eq!(build_roots(&two, Vec::new(), "find"), Ok(two.to_vec()));
     }
 }

@@ -55,9 +55,35 @@ fn group_keeper<'a>(
         .or_else(|| paths.first().map(|path| path.as_path()))
 }
 
+/// Whether `path` is inside `folder`, comparing normalized absolute paths.
+///
+/// Windows paths compare case-insensitively: a folder typed as
+/// `D:/Originals` still matches `d:\originals\sub` from a scan.
+pub fn is_under(path: &std::path::Path, folder: &std::path::Path) -> bool {
+    match (std::path::absolute(path), std::path::absolute(folder)) {
+        (Ok(path), Ok(folder)) => normalized_starts_with(&path, &folder),
+        _ => normalized_starts_with(path, folder),
+    }
+}
+
+#[cfg(windows)]
+fn normalized_starts_with(path: &std::path::Path, folder: &std::path::Path) -> bool {
+    let components = |path: &std::path::Path| {
+        path.components()
+            .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    components(path).starts_with(&components(folder))
+}
+
+#[cfg(not(windows))]
+fn normalized_starts_with(path: &std::path::Path, folder: &std::path::Path) -> bool {
+    path.starts_with(folder)
+}
+
 /// Whether `path` is inside one of the protected folders.
 pub fn is_under_any(path: &std::path::Path, folders: &[std::path::PathBuf]) -> bool {
-    folders.iter().any(|folder| path.starts_with(folder))
+    folders.iter().any(|folder| is_under(path, folder))
 }
 
 /// Picks the keeper of one group: an explicit choice that is still a member
@@ -76,7 +102,7 @@ pub fn effective_keeper_protected(
         }
     }
     for folder in protected {
-        if let Some(path) = paths.iter().filter(|path| path.starts_with(folder)).min() {
+        if let Some(path) = paths.iter().filter(|path| is_under(path, folder)).min() {
             return Some(path.clone());
         }
     }
@@ -348,6 +374,28 @@ mod tests {
             movable_paths_protected(&groups, &all, &keepers, &[PathBuf::from("backup")]),
             Vec::<PathBuf>::new()
         );
+    }
+
+    #[test]
+    fn originals_protect_their_contents() {
+        let originals = [PathBuf::from("C:/library")];
+        assert!(is_under_any(Path::new("C:/library/a.mp4"), &originals));
+        assert!(is_under_any(Path::new("C:/library/sub/a.mp4"), &originals));
+        // A sibling sharing the name prefix is not protected.
+        assert!(!is_under_any(Path::new("C:/library2/a.mp4"), &originals));
+        assert!(!is_under_any(Path::new("C:/downloads/a.mp4"), &originals));
+        // A relative originals folder still matches an absolute scanned path.
+        let relative = [PathBuf::from("backup")];
+        let absolute = std::env::current_dir().unwrap().join("backup").join("a.mp4");
+        assert!(is_under_any(&absolute, &relative));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn originals_match_case_insensitively_on_windows() {
+        let originals = [PathBuf::from("D:/Originals")];
+        assert!(is_under_any(Path::new("d:/originals/sub/a.mp4"), &originals));
+        assert!(!is_under_any(Path::new("D:/Originals2/a.mp4"), &originals));
     }
 
     #[test]
