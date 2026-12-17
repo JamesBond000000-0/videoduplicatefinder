@@ -2,6 +2,8 @@
 
 use eframe::egui;
 
+use videoduplicate::config::FingerprintKind;
+
 use crate::app::GuiApp;
 
 /// Whether a settings row labelled `label` should be shown for `query`.
@@ -34,6 +36,15 @@ const SECTIONS: &[Section] = &[
     Section {
         title: "Scan",
         rows: &[
+            ("Visual fingerprint", fingerprint_row),
+            ("Rotated compare", rotated_compare_row),
+            ("Minimum file size", min_file_size_row),
+            ("Maximum file size", max_file_size_row),
+            ("Excluded folders", excluded_folders_row),
+            ("Maximum depth", max_depth_row),
+            ("Include hidden folders", include_hidden_folders_row),
+            ("Scan threads", scan_threads_row),
+            ("Treat hardlinks as one", treat_hardlinks_as_one_row),
             ("Thumbnail position", thumbnail_position_row),
             ("Thumbnail cache limit", thumbnail_cache_row),
         ],
@@ -152,6 +163,102 @@ fn show_delta_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> 
 fn dupes_only_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     ui.checkbox(&mut app.settings.dupes_only, "Dupes only")
         .changed()
+}
+
+/// Every fingerprint the comparison can use, in menu order.
+const FINGERPRINTS: [FingerprintKind; 6] = [
+    FingerprintKind::Gray,
+    FingerprintKind::PHash,
+    FingerprintKind::PDQ,
+    FingerprintKind::AHash,
+    FingerprintKind::DHash,
+    FingerprintKind::WHash,
+];
+
+fn fingerprint_label(kind: FingerprintKind) -> &'static str {
+    match kind {
+        FingerprintKind::Gray => "Grayscale",
+        FingerprintKind::PHash => "Perceptual hash (pHash)",
+        FingerprintKind::PDQ => "PDQ",
+        FingerprintKind::AHash => "Average hash (aHash)",
+        FingerprintKind::DHash => "Difference hash (dHash)",
+        FingerprintKind::WHash => "Wavelet hash (wHash)",
+    }
+}
+
+fn fingerprint_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Visual fingerprint");
+    let mut chosen = app.config.fingerprint;
+    egui::ComboBox::from_id_salt("fingerprint_kind")
+        .selected_text(fingerprint_label(chosen))
+        .show_ui(ui, |ui| {
+            for kind in FINGERPRINTS {
+                ui.selectable_value(&mut chosen, kind, fingerprint_label(kind));
+            }
+        });
+    if chosen == app.config.fingerprint {
+        return false;
+    }
+    app.config.fingerprint = chosen;
+    // The grouping changes with the fingerprint: rescan right away.
+    app.start_scan();
+    true
+}
+
+fn rotated_compare_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.checkbox(&mut app.config.compare_rotated, "Rotated compare")
+        .changed()
+}
+
+fn min_file_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    option_size(ui, "Minimum file size", &mut app.config.min_file_size)
+}
+
+fn max_file_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    option_size(ui, "Maximum file size", &mut app.config.max_file_size)
+}
+
+fn excluded_folders_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Excluded folders");
+    string_list(ui, &mut app.config.excluded_dirs)
+}
+
+fn max_depth_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    option_depth(ui, "Maximum depth", &mut app.config.max_depth)
+}
+
+fn include_hidden_folders_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.checkbox(&mut app.config.include_hidden_dirs, "Include hidden folders")
+        .changed()
+}
+
+fn scan_threads_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Scan threads");
+    ui.add(egui::DragValue::new(&mut app.config.scan_threads).range(1..=256))
+        .on_hover_text("Worker threads for scanning; the storage device can lower it")
+        .changed()
+}
+
+fn treat_hardlinks_as_one_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.checkbox(&mut app.config.treat_hardlinks_as_one, "Treat hardlinks as one")
+        .on_hover_text("Report hard links to the same file as one file instead of duplicates")
+        .changed()
+}
+
+/// An optional depth limit: a checkbox enables it, a drag value edits it.
+fn option_depth(ui: &mut egui::Ui, label: &str, value: &mut Option<usize>) -> bool {
+    let mut changed = false;
+    let mut enabled = value.is_some();
+    if ui.checkbox(&mut enabled, label).changed() {
+        *value = enabled.then_some(1);
+        changed = true;
+    }
+    if let Some(depth) = value {
+        changed |= ui
+            .add(egui::DragValue::new(depth).range(1..=1024))
+            .changed();
+    }
+    changed
 }
 
 fn thumbnail_position_row(
@@ -301,6 +408,15 @@ mod tests {
     fn sections_use_the_required_headings() {
         let titles: Vec<&str> = SECTIONS.iter().map(|section| section.title).collect();
         assert_eq!(titles, ["General", "Scan", "Results", "Actions"]);
+    }
+
+    #[test]
+    fn fingerprint_and_filter_rows_are_searchable() {
+        let labels: Vec<&str> = SECTIONS.iter().flat_map(|s| s.rows.iter()).map(|(l, _)| *l).collect();
+        for expected in ["Visual fingerprint", "Rotated compare", "Excluded folders", "Scan threads"] {
+            assert!(labels.contains(&expected), "missing {expected}");
+        }
+        assert!(matches_search("Visual fingerprint", "finger"));
     }
 
     #[test]
