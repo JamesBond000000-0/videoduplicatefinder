@@ -23,8 +23,8 @@ use videoduplicate::quarantine::{
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    compare_entries_with, find_partial_clips, media_facts, mtime_millis, scan, NearDuplicateGroup,
-    PartialClipGroup, ScannedEntry,
+    compare_entries_with, find_partial_clips, media_facts, mtime_millis, scan, BrokenMedia,
+    NearDuplicateGroup, PartialClipGroup, ScannedEntry,
 };
 use videoduplicate::selection::{
     effective_keeper, movable_paths_for, pair_allowed_by_reference, select_all_but,
@@ -39,6 +39,8 @@ struct ScanPayload {
     entries: Vec<ScannedEntry>,
     groups: Vec<NearDuplicateGroup>,
     partial_groups: Vec<PartialClipGroup>,
+    /// Files that sampled fine but failed full-decode verification.
+    broken: Vec<BrokenMedia>,
     /// Hard-link aliases folded away by the scan, keyed by representative.
     aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
     /// PDQ skips, collapsed into one status-line suffix.
@@ -149,6 +151,13 @@ fn pdq_note(errors: &[(PathBuf, String)]) -> Option<String> {
         count_noun(errors.len(), "file", "files"),
         path.display()
     ))
+}
+
+/// Why the AI similarity pass cannot contribute: PDQ groups on its own hashes
+/// instead of the pair comparator the AI source feeds.
+fn ai_pdq_note(config: &Config) -> Option<&'static str> {
+    (config.enable_ai_similarity && config.fingerprint == FingerprintKind::PDQ)
+        .then_some("AI similarity is not used with the PDQ fingerprint")
 }
 
 /// Files currently in `dir`, or nothing when it does not exist yet.
@@ -447,6 +456,9 @@ pub struct GuiApp {
     pub(crate) entries: Vec<ScannedEntry>,
     pub(crate) groups: Vec<NearDuplicateGroup>,
     partial_groups: Vec<PartialClipGroup>,
+    /// Files that sampled fine but failed full-decode verification, from the
+    /// last scan (`Check broken media`).
+    pub(crate) broken_media: Vec<BrokenMedia>,
     /// Hard-link aliases per representative path, from the last scan.
     pub(crate) aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
     pub(crate) selected: HashSet<PathBuf>,
@@ -556,6 +568,7 @@ impl GuiApp {
             entries: Vec::new(),
             groups: Vec::new(),
             partial_groups: Vec::new(),
+            broken_media: Vec::new(),
             aliases: BTreeMap::new(),
             selected: HashSet::new(),
             selection_undo: SelectionUndoStack::new(50),
@@ -707,6 +720,7 @@ impl GuiApp {
                     entries: outcome.entries,
                     groups,
                     partial_groups,
+                    broken: outcome.broken,
                     aliases: outcome.aliases,
                     note,
                 })
@@ -725,6 +739,7 @@ impl GuiApp {
                     entries,
                     groups,
                     partial_groups,
+                    broken,
                     aliases,
                     note,
                 } = payload;
@@ -746,6 +761,7 @@ impl GuiApp {
                 self.entries = entries;
                 self.groups = groups;
                 self.partial_groups = partial_groups;
+                self.broken_media = broken;
                 self.aliases = aliases;
                 self.forget_thumbnails();
                 self.selected
@@ -1173,12 +1189,13 @@ impl GuiApp {
     /// Writes the current results as a JSON or CSV report to the export path.
     fn export_report(&mut self, csv: bool) {
         self.refresh_keeper_memo();
-        let mut report = ReportData::capture(
+        let mut report = ReportData::capture_with_broken(
             &self.root,
             &self.config,
             &self.entries,
             &self.groups,
             &self.partial_groups,
+            &self.broken_media,
         );
         // The CSV marks a keeper per group: write the same one the table shows.
         for (index, keeper) in self.keeper_memo.effective().iter().enumerate() {
@@ -1254,6 +1271,7 @@ impl GuiApp {
                 self.selected.clear();
                 self.selection_undo.clear();
                 self.aliases.clear();
+                self.broken_media.clear();
                 self.action_preview = None;
                 self.keeper_memo.invalidate();
                 self.clamp_focused_group();
@@ -1501,6 +1519,29 @@ impl GuiApp {
                 }
             });
     }
+
+    /// Files the last scan found broken, shown below the results. Hidden while
+    /// verification is off and nothing was found, so the default screen stays
+    /// quiet; the header always carries the count.
+    fn broken_media_section(&self, ui: &mut egui::Ui) {
+        if !self.config.verify_media_decode && self.broken_media.is_empty() {
+            return;
+        }
+        egui::CollapsingHeader::new(format!("Broken media ({})", self.broken_media.len())).show(
+            ui,
+            |ui| {
+                if self.broken_media.is_empty() {
+                    ui.label("No broken media found in this folder.");
+                }
+                for broken in &self.broken_media {
+                    ui.group(|ui| {
+                        ui.monospace(broken.path.display().to_string());
+                        ui.weak(&broken.reason);
+                    });
+                }
+            },
+        );
+    }
 }
 
 impl eframe::App for GuiApp {
@@ -1617,6 +1658,10 @@ impl eframe::App for GuiApp {
             // the current status when navigating to it. No request_repaint is
             // needed: a changed label is painted on the next frame anyway.
             ui.label(&self.status);
+            if let Some(note) = ai_pdq_note(&self.config) {
+                ui.separator();
+                ui.weak(note);
+            }
             if let Some(warning) = &self.settings_warning {
                 ui.separator();
                 ui.colored_label(egui::Color32::from_rgb(230, 170, 60), warning);
@@ -1732,6 +1777,7 @@ impl eframe::App for GuiApp {
             if self.config.enable_partial_clip_detection {
                 self.partial_section(ui);
             }
+            self.broken_media_section(ui);
         });
 
         if let Some(index) = self.compare_group {
@@ -1802,6 +1848,19 @@ mod tests {
     }
 
     #[test]
+    fn applying_a_preset_keeps_orthogonal_settings() {
+        let mut config = Config {
+            excluded_dirs: vec!["exports".into()],
+            scan_threads: 1,
+            ..Config::default()
+        };
+        videoduplicate::config::TolerancePreset::Strict.apply(&mut config);
+        assert_eq!(config.percent, 98.0);
+        assert_eq!(config.excluded_dirs, vec!["exports".to_string()]);
+        assert_eq!(config.scan_threads, 1);
+    }
+
+    #[test]
     fn profile_switch_keeps_every_orthogonal_setting() {
         let mut config = Config {
             reference_folders: vec!["D:/masters".into()],
@@ -1821,6 +1880,28 @@ mod tests {
         assert_eq!(config.max_depth, Some(3));
         assert!(config.include_hidden_dirs);
         assert!(config.force_hardlink);
+    }
+
+    #[test]
+    fn ai_similarity_note_only_shows_for_pdq() {
+        let config = Config {
+            enable_ai_similarity: true,
+            ..Config::default()
+        };
+        assert_eq!(ai_pdq_note(&config), None, "the gray pipeline uses AI");
+        let config = Config {
+            fingerprint: FingerprintKind::PDQ,
+            ..config
+        };
+        assert_eq!(
+            ai_pdq_note(&config),
+            Some("AI similarity is not used with the PDQ fingerprint")
+        );
+        let config = Config {
+            enable_ai_similarity: false,
+            ..config
+        };
+        assert_eq!(ai_pdq_note(&config), None, "off is not a conflict");
     }
 
     #[test]
