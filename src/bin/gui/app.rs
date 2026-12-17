@@ -14,7 +14,7 @@ use crate::state::SelectionUndoStack;
 use videoduplicate::actions::{self, ActionPlan, FileAction};
 use videoduplicate::cache::Cache;
 use videoduplicate::config::{Config, FingerprintKind};
-use videoduplicate::pdq_scan::{compare_pdq_entries, scan_pdq_collect};
+use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect};
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
 use videoduplicate::quarantine::{
     append_move_log, replace_with_hardlink, undo_move, MoveRecord, QUARANTINE_DIR_NAME,
@@ -202,6 +202,46 @@ fn cleanup_label(action: &FileAction) -> &'static str {
         FileAction::Trash => "Recycle bin",
         FileAction::Delete => "Delete permanently",
         FileAction::MoveTo(_) => "Move to folder",
+    }
+}
+
+/// Order-independent key of a pair, the way the ignore list stores it.
+fn pair_key(a: &Path, b: &Path) -> (String, String) {
+    let a_key = a.to_string_lossy().to_string();
+    let b_key = b.to_string_lossy().to_string();
+    if a_key <= b_key {
+        (a_key, b_key)
+    } else {
+        (b_key, a_key)
+    }
+}
+
+/// Pair filter of a scan: a pair may group only when it is not on the ignore
+/// list and not a pair of two reference (master) files.
+fn pair_filter<'a>(
+    ignored: &'a HashSet<(String, String)>,
+    reference_folders: &'a [PathBuf],
+) -> impl Fn(&Path, &Path) -> bool + 'a {
+    move |a, b| {
+        !ignored.contains(&pair_key(a, b)) && pair_allowed_by_reference(a, b, reference_folders)
+    }
+}
+
+/// Defense in depth for the cleanup planner: reference-folder members are
+/// masters and never cleanup targets, even when a group slipped through.
+fn without_reference_actions(plan: ActionPlan, reference_folders: &[PathBuf]) -> ActionPlan {
+    if reference_folders.is_empty() {
+        return plan;
+    }
+    let mut actions = plan.actions;
+    actions.retain(|planned| {
+        !reference_folders
+            .iter()
+            .any(|folder| planned.path.starts_with(folder))
+    });
+    ActionPlan {
+        reclaimed_bytes: actions.iter().map(|planned| planned.size).sum(),
+        actions,
     }
 }
 
@@ -627,28 +667,17 @@ impl GuiApp {
                     .map(|pairs| pairs.into_iter().collect())
                     .unwrap_or_default();
                 let reference_folders = config.reference_folders.clone();
-                let pair_allowed = |a: &Path, b: &Path| {
-                    let a_key = a.to_string_lossy().to_string();
-                    let b_key = b.to_string_lossy().to_string();
-                    let key = if a_key <= b_key {
-                        (a_key, b_key)
-                    } else {
-                        (b_key, a_key)
-                    };
-                    // Compose both pair filters: keep the pair only when it is
-                    // not ignored and not a pair of two reference (master) files.
-                    !ignored.contains(&key)
-                        && pair_allowed_by_reference(a, b, &reference_folders)
-                };
+                let pair_allowed = pair_filter(&ignored, &reference_folders);
                 // PDQ has its own grouping pipeline: its groups replace the
                 // pair-comparison ones. The normal entries stay, so metadata and
-                // keeper lookups still work.
+                // keeper lookups still work. Both pipelines share the pair
+                // filter, so ignored pairs and two-master pairs never group.
                 let mut note = None;
                 let groups = if config.fingerprint == FingerprintKind::PDQ {
                     let pdq = scan_pdq_collect(&root, &config, &mut cache, &source)
                         .map_err(|err| format!("PDQ scan failed: {err:#}"))?;
                     note = pdq_note(&pdq.errors);
-                    compare_pdq_entries(&pdq.entries, &config)
+                    compare_pdq_entries_with(&pdq.entries, &config, pair_allowed)
                 } else {
                     compare_entries_with(&outcome.entries, &config, pair_allowed)
                 };
@@ -990,16 +1019,18 @@ impl GuiApp {
     }
 
     /// Current cleanup plan for the selection: the same keeper protection as
-    /// the move flow, with the action picked in the toolbar.
+    /// the move flow, with the action picked in the toolbar. Reference-folder
+    /// members are never planned, even if a group slipped through.
     fn plan_cleanup(&mut self) -> ActionPlan {
         self.refresh_keeper_memo();
-        actions::plan(
+        let plan = actions::plan(
             &self.groups,
             self.keeper_memo.effective(),
             &self.selected,
             self.cleanup_action.clone(),
             &self.entry_facts(),
-        )
+        );
+        without_reference_actions(plan, &self.config.reference_folders)
     }
 
     /// Draws the cleanup preview window: the planned actions, their reclaimed
@@ -1085,6 +1116,8 @@ impl GuiApp {
             return;
         };
         self.action_confirm = false;
+        // Re-check the masters: the preview may predate a reference change.
+        let plan = without_reference_actions(plan, &self.config.reference_folders);
         let deleting = plan
             .actions
             .iter()
@@ -1688,6 +1721,8 @@ impl eframe::App for GuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use videoduplicate::pdq::PdqHash;
+    use videoduplicate::pdq_scan::{compare_pdq_entries, PdqEntry};
     use videoduplicate::probe::EntryKind;
     use videoduplicate::quality::QualityCriterion;
 
@@ -1813,6 +1848,81 @@ mod tests {
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].moved, moved);
+    }
+
+    fn pdq_entry(path: &str, hash: u64) -> PdqEntry {
+        PdqEntry {
+            path: PathBuf::from(path),
+            duration: 10.0,
+            hashes: vec![PdqHash([hash; 4])],
+        }
+    }
+
+    #[test]
+    fn ignored_pdq_pairs_are_not_grouped() {
+        let entries = vec![pdq_entry("a.mp4", 7), pdq_entry("b.mp4", 7)];
+        let ignored: HashSet<(String, String)> =
+            HashSet::from([("a.mp4".to_string(), "b.mp4".to_string())]);
+        let pair_allowed = pair_filter(&ignored, &[]);
+
+        assert!(
+            compare_pdq_entries_with(&entries, &Config::default(), pair_allowed).is_empty(),
+            "an ignored pair must not group in PDQ mode"
+        );
+        // The unfiltered wrapper keeps the old behavior.
+        assert_eq!(compare_pdq_entries(&entries, &Config::default()).len(), 1);
+    }
+
+    #[test]
+    fn reference_folders_filter_pdq_pairs() {
+        let masters = [PathBuf::from("C:/library")];
+        let ignored = HashSet::new();
+        let pair_allowed = pair_filter(&ignored, &masters);
+
+        assert!(!pair_allowed(
+            Path::new("C:/library/a.mp4"),
+            Path::new("C:/library/b.mp4")
+        ));
+        assert!(pair_allowed(
+            Path::new("C:/library/a.mp4"),
+            Path::new("C:/downloads/c.mp4")
+        ));
+    }
+
+    #[test]
+    fn reference_folder_members_are_never_planned_for_cleanup() {
+        let groups = vec![NearDuplicateGroup {
+            paths: vec![
+                PathBuf::from("C:/library/a.mp4"),
+                PathBuf::from("C:/library/b.mp4"),
+                PathBuf::from("C:/downloads/c.mp4"),
+            ],
+            difference: 0.1,
+        }];
+        let keepers = vec![Some(PathBuf::from("C:/library/a.mp4"))];
+        let selected: HashSet<PathBuf> = groups[0].paths.iter().cloned().collect();
+        let facts = HashMap::from([
+            (PathBuf::from("C:/library/b.mp4"), (10, 1)),
+            (PathBuf::from("C:/downloads/c.mp4"), (20, 1)),
+        ]);
+        let plan = actions::plan(&groups, &keepers, &selected, FileAction::Delete, &facts);
+        assert!(
+            plan.actions
+                .iter()
+                .any(|planned| planned.path == PathBuf::from("C:/library/b.mp4")),
+            "without the guard the master is a cleanup target"
+        );
+
+        let plan = without_reference_actions(plan, &[PathBuf::from("C:/library")]);
+
+        assert_eq!(
+            plan.actions
+                .iter()
+                .map(|planned| planned.path.clone())
+                .collect::<Vec<_>>(),
+            vec![PathBuf::from("C:/downloads/c.mp4")]
+        );
+        assert_eq!(plan.reclaimed_bytes, 20, "reclaimed bytes follow the kept actions");
     }
 
     #[test]
