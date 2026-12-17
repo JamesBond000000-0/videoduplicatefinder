@@ -1,13 +1,52 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use videoduplicate::actions::{execute, plan, FileAction};
 use videoduplicate::cache::Cache;
 use videoduplicate::config::Config;
 use videoduplicate::exact::find_duplicates;
 use videoduplicate::replication::replication_report;
+use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
-use videoduplicate::scan::{compare_entries, find_partial_clips, scan};
+use videoduplicate::scan::{compare_entries, find_partial_clips, mtime_millis, scan, NearDuplicateGroup};
+use videoduplicate::selection::select_all_but_keeper;
 use videoduplicate::session::SessionData;
+
+/// Parses the `--action` value. `move-to` is not offered on the command line.
+fn parse_action(value: &str) -> Option<FileAction> {
+    match value {
+        "quarantine" => Some(FileAction::MoveToQuarantine),
+        "trash" => Some(FileAction::Trash),
+        "delete" => Some(FileAction::Delete),
+        _ => None,
+    }
+}
+
+fn action_label(action: &FileAction) -> &'static str {
+    match action {
+        FileAction::MoveToQuarantine => "quarantine",
+        FileAction::MoveTo(_) => "move-to",
+        FileAction::Trash => "trash",
+        FileAction::Delete => "delete",
+    }
+}
+
+/// Human-readable byte size, e.g. `1.5 MiB`.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
 
 fn usage() -> ! {
     eprintln!(
@@ -32,6 +71,10 @@ fn usage() -> ! {
            --ai-model <path>  ONNX model (default: models/dinov2-small-int8.onnx)\n\
            --save-session <path>  write the results as a restorable JSON session\n\
            --keep <n>         report over/under-replicated groups at n copies\n\
+           --action <kind>    act on exact duplicates: quarantine, trash or delete\n\
+           --apply            run the planned actions (default: dry run)\n\
+           --report-json <path>  write the results as a JSON report\n\
+           --report-csv <path>   write the near-duplicate groups as a CSV report\n\
          \n\
          videoduplicate show-session <file.json>   print a saved session\n\
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
@@ -49,6 +92,10 @@ fn main() -> ExitCode {
     let mut ai_model = PathBuf::from("models/dinov2-small-int8.onnx");
     let mut save_session: Option<PathBuf> = None;
     let mut keep: Option<usize> = None;
+    let mut action: Option<FileAction> = None;
+    let mut apply = false;
+    let mut report_json: Option<PathBuf> = None;
+    let mut report_csv: Option<PathBuf> = None;
     let mut config = Config::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -80,6 +127,16 @@ fn main() -> ExitCode {
                         .unwrap_or_else(|| usage()),
                 )
             }
+            "--action" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                action = Some(parse_action(&value).unwrap_or_else(|| {
+                    eprintln!("unknown action: {value}");
+                    usage()
+                }));
+            }
+            "--apply" => apply = true,
+            "--report-json" => report_json = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "--report-csv" => report_csv = Some(args.next().unwrap_or_else(|| usage()).into()),
             other => {
                 eprintln!("unknown option: {other}");
                 usage();
@@ -87,23 +144,91 @@ fn main() -> ExitCode {
         }
     }
 
+    if apply && action.is_none() {
+        eprintln!("--apply needs --action");
+        usage();
+    }
+
     match command.as_str() {
         "exact" => {
-            match find_duplicates(&root) {
-                Ok(groups) if groups.is_empty() => {
-                    println!("No exact duplicates found in {}", root.display());
-                }
-                Ok(groups) => {
-                    println!("{} exact duplicate group(s) in {}:", groups.len(), root.display());
-                    for group in groups {
-                        println!("\n[{}]", &group.hash[..12]);
-                        for file in &group.files {
-                            println!("  {}", file.display());
-                        }
-                    }
-                }
+            let groups = match find_duplicates(&root) {
+                Ok(groups) => groups,
                 Err(err) => {
                     eprintln!("Error scanning {}: {err}", root.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            if groups.is_empty() {
+                println!("No exact duplicates found in {}", root.display());
+            } else if action.is_none() {
+                println!("{} exact duplicate group(s) in {}:", groups.len(), root.display());
+                for group in &groups {
+                    println!("\n[{}]", &group.hash[..12]);
+                    for file in &group.files {
+                        println!("  {}", file.display());
+                    }
+                }
+            }
+            if let Some(action) = action {
+                // Exact groups have no keeper: `plan` protects each group's
+                // first (sorted) path, so the selection is every other member.
+                let near_groups: Vec<NearDuplicateGroup> = groups
+                    .iter()
+                    .map(|group| {
+                        let mut paths = group.files.clone();
+                        paths.sort();
+                        NearDuplicateGroup { paths, difference: 0.0 }
+                    })
+                    .collect();
+                let selected = select_all_but_keeper(&near_groups);
+                // The facts used to re-verify a destructive action come from
+                // the files on disk right now.
+                let mut facts: HashMap<PathBuf, (u64, i64)> = HashMap::new();
+                for path in &selected {
+                    match std::fs::metadata(path) {
+                        Ok(meta) => {
+                            facts.insert(path.clone(), (meta.len(), mtime_millis(&meta)));
+                        }
+                        Err(err) => eprintln!("warning: cannot read {}: {err}", path.display()),
+                    }
+                }
+                let action_plan = plan(&near_groups, &[], &selected, action, &facts);
+                if action_plan.actions.is_empty() {
+                    println!("\nNothing to do.");
+                    return ExitCode::SUCCESS;
+                }
+                if apply {
+                    println!("\nRunning {} action(s):", action_plan.actions.len());
+                } else {
+                    println!("\nPlanned actions (dry run, use --apply to run):");
+                }
+                for planned in &action_plan.actions {
+                    println!(
+                        "  {:<10} {}  ({})",
+                        action_label(&planned.action),
+                        planned.path.display(),
+                        format_bytes(planned.size)
+                    );
+                }
+                let report = execute(&root, &action_plan, !apply);
+                for (path, error) in &report.failed {
+                    eprintln!("failed: {}: {error}", path.display());
+                }
+                if apply {
+                    println!(
+                        "\n{} action(s) done, {} failed, {} reclaimed",
+                        report.done.len(),
+                        report.failed.len(),
+                        format_bytes(report.reclaimed_bytes)
+                    );
+                } else {
+                    println!(
+                        "\nWould reclaim {} across {} file(s)",
+                        format_bytes(action_plan.reclaimed_bytes),
+                        action_plan.actions.len()
+                    );
+                }
+                if !report.failed.is_empty() {
                     return ExitCode::FAILURE;
                 }
             }
@@ -331,6 +456,37 @@ fn main() -> ExitCode {
                         println!("  extra: {}", path.display());
                     }
                 }
+                if report_json.is_some() || report_csv.is_some() {
+                    let report = ReportData::capture(
+                        &root,
+                        &config,
+                        &outcome.entries,
+                        &groups,
+                        &partial_groups,
+                    );
+                    if let Some(path) = &report_json {
+                        match report.write_json(path) {
+                            Ok(()) => println!("\nJSON report saved to {}", path.display()),
+                            Err(err) => {
+                                eprintln!("Cannot write JSON report {}: {err}", path.display());
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    if let Some(path) = &report_csv {
+                        match report.write_csv(path) {
+                            Ok(()) => println!("CSV report saved to {}", path.display()),
+                            Err(err) => {
+                                eprintln!("Cannot write CSV report {}: {err}", path.display());
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                }
+            } else if report_json.is_some() || report_csv.is_some() {
+                eprintln!(
+                    "warning: reports need the compare or find command; nothing written for scan"
+                );
             }
             ExitCode::SUCCESS
         }
