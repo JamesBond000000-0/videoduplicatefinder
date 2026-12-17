@@ -38,6 +38,18 @@ pub struct Config {
     /// Folders whose files are master copies: a pair with both files inside
     /// them is never reported as a duplicate.
     pub reference_folders: Vec<std::path::PathBuf>,
+    /// Files smaller than this many bytes are skipped by the walk.
+    pub min_file_size: Option<u64>,
+    /// Files larger than this many bytes are skipped by the walk.
+    pub max_file_size: Option<u64>,
+    /// Directory patterns pruned from the walk (`*` matches any string).
+    pub excluded_dirs: Vec<String>,
+    /// Deepest path level the walk descends to; files at this depth are kept.
+    pub max_depth: Option<usize>,
+    /// Also descend into hidden dot-directories (the quarantine folder stays excluded).
+    pub include_hidden_dirs: bool,
+    /// Report hard links to the same file as one file instead of duplicates.
+    pub treat_hardlinks_as_one: bool,
 }
 
 impl Default for Config {
@@ -66,6 +78,12 @@ impl Default for Config {
             enable_ai_partial_detection: false,
             ai_partial_hit_percent: 89.0,
             reference_folders: Vec::new(),
+            min_file_size: None,
+            max_file_size: None,
+            excluded_dirs: Vec::new(),
+            max_depth: None,
+            include_hidden_dirs: false,
+            treat_hardlinks_as_one: true,
         }
     }
 }
@@ -117,6 +135,12 @@ mod tests {
         assert!(config.partial_clip_require_visual_match);
         assert_eq!(config.partial_clip_visual_threshold, 0.85);
         assert!(config.reference_folders.is_empty());
+        assert_eq!(config.min_file_size, None);
+        assert_eq!(config.max_file_size, None);
+        assert!(config.excluded_dirs.is_empty());
+        assert_eq!(config.max_depth, None);
+        assert!(!config.include_hidden_dirs);
+        assert!(config.treat_hardlinks_as_one);
     }
 
     // ---- ported from VDF DurationToleranceTests ----
