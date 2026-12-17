@@ -322,6 +322,21 @@ pub fn whash(gray: &[u8]) -> u64 {
     hash
 }
 
+/// 64-bit hash of one sampled frame under the selected fingerprint kind.
+///
+/// `Gray` and `PHash` reuse the already computed pHash. `PDQ` hashes come from
+/// its own pipeline, so the pair comparator never asks for one.
+pub fn hash_for(kind: crate::config::FingerprintKind, gray: &[u8], phash: u64) -> u64 {
+    use crate::config::FingerprintKind;
+    match kind {
+        FingerprintKind::Gray | FingerprintKind::PHash => phash,
+        FingerprintKind::AHash => ahash(gray),
+        FingerprintKind::DHash => dhash(gray),
+        FingerprintKind::WHash => whash(gray),
+        FingerprintKind::PDQ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
