@@ -47,6 +47,35 @@ impl TolerancePreset {
     }
 }
 
+/// ONNX model contract: input tensor name, optional output name, input side
+/// and per-channel normalization. Defaults match the DINOv2-small export.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AiModelSpec {
+    /// Name of the NCHW f32 input tensor.
+    pub input_name: String,
+    /// Output tensor to read; `None` tries image_embeds/pooler_output/last_hidden_state.
+    pub output_name: Option<String>,
+    /// Side of the square RGB frame fed to the model.
+    pub input_size: usize,
+    /// Per-channel mean subtracted before scaling.
+    pub mean: [f32; 3],
+    /// Per-channel standard deviation divisor.
+    pub std: [f32; 3],
+}
+
+impl Default for AiModelSpec {
+    fn default() -> Self {
+        Self {
+            input_name: "pixel_values".to_string(),
+            output_name: None,
+            input_size: 224,
+            mean: [0.485, 0.456, 0.406],
+            std: [0.229, 0.224, 0.225],
+        }
+    }
+}
+
 /// Matching configuration, mirroring VDF's defaults.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -104,6 +133,8 @@ pub struct Config {
     pub enable_ai_similarity: bool,
     /// Mean embedding cosine a pair must reach to be grouped by AI similarity.
     pub ai_similarity_threshold: f32,
+    /// Input/output names, input side and normalization of the ONNX model.
+    pub ai_model_spec: AiModelSpec,
     /// Folders whose files are master copies: a pair with both files inside
     /// them is never reported as a duplicate.
     pub reference_folders: Vec<std::path::PathBuf>,
@@ -155,6 +186,7 @@ impl Default for Config {
             ai_partial_hit_percent: 89.0,
             enable_ai_similarity: false,
             ai_similarity_threshold: 0.90,
+            ai_model_spec: AiModelSpec::default(),
             reference_folders: Vec::new(),
             min_file_size: None,
             max_file_size: None,
@@ -345,6 +377,38 @@ mod tests {
         // Old settings files without the key still load.
         let old: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(old.fingerprint, FingerprintKind::Gray);
+    }
+
+    #[test]
+    fn ai_model_spec_defaults_and_roundtrips() {
+        let spec = AiModelSpec::default();
+        assert_eq!(spec.input_name, "pixel_values");
+        assert_eq!(spec.input_size, 224);
+        let config = Config {
+            ai_model_spec: AiModelSpec { input_size: 384, ..AiModelSpec::default() },
+            ..Config::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back.ai_model_spec.input_size, 384);
+    }
+
+    #[test]
+    fn ai_model_spec_fills_missing_fields_from_defaults() {
+        let default = AiModelSpec::default();
+        assert_eq!(default.output_name, None);
+        assert_eq!(default.mean, [0.485, 0.456, 0.406]);
+        assert_eq!(default.std, [0.229, 0.224, 0.225]);
+
+        // A settings file from before the spec existed still loads.
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.ai_model_spec, AiModelSpec::default());
+
+        // A partial spec object keeps the remaining defaults.
+        let partial: Config =
+            serde_json::from_str(r#"{"ai_model_spec": {"input_size": 384}}"#).unwrap();
+        assert_eq!(partial.ai_model_spec.input_size, 384);
+        assert_eq!(partial.ai_model_spec.input_name, "pixel_values");
+        assert_eq!(partial.ai_model_spec.mean, AiModelSpec::default().mean);
     }
 
     #[test]

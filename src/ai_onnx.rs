@@ -1,8 +1,10 @@
-//! ONNX Runtime adapter for DINOv2-small frame embeddings.
+//! ONNX Runtime adapter for frame embeddings.
 //!
-//! Enabled with the `onnx` feature. The model is not bundled: pass a path to a
-//! DINOv2-small ONNX export (input `pixel_values`, NCHW RGB 224x224, ImageNet
-//! normalization) and the runtime binaries are provided by the `ort` crate.
+//! Enabled with the `onnx` feature. The model is not bundled: pass a path to
+//! an ONNX export and, optionally, a `config::AiModelSpec` describing its
+//! input name, input side, normalization and output name. The default spec
+//! matches the DINOv2-small export (input `pixel_values`, NCHW RGB 224x224,
+//! ImageNet normalization, 384-d output).
 
 #[cfg(feature = "onnx")]
 mod inner {
@@ -15,27 +17,31 @@ mod inner {
         ai_partial_interval_seconds, match_dense_frames, DenseRecord,
         AI_PARTIAL_MAX_FRAMES_PER_FILE,
     };
-    use crate::config::Config;
+    use crate::config::{AiModelSpec, Config};
     use crate::partial::{assign_partial_clip_groups, PartialMatch};
     use crate::probe::EntryKind;
     use crate::sample::FrameSource;
     use crate::scan::{PartialClipGroup, PartialClipMatch, ScannedEntry};
 
-    pub const INPUT_SIDE: usize = 224;
-
-    const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-    const STD: [f32; 3] = [0.229, 0.224, 0.225];
-
-    /// DINOv2-small ONNX session producing 384-d embeddings.
+    /// ONNX session producing [`crate::ai::DIMENSIONS`]-wide embeddings.
     pub struct OnnxEmbedder {
         _environment: ort::environment::Environment,
         session: Session,
+        /// Input name, input side, normalization and output name of the model.
+        spec: AiModelSpec,
         /// `model file stem-input side`: keys cached embeddings to the model.
         model_id: String,
     }
 
     impl OnnxEmbedder {
+        /// Loads `model_path` with the default DINOv2-small contract.
         pub fn new(model_path: &Path) -> anyhow::Result<Self> {
+            Self::with_spec(model_path, &AiModelSpec::default())
+        }
+
+        /// Loads `model_path` and keeps `spec` as the input/output contract.
+        pub fn with_spec(model_path: &Path, spec: &AiModelSpec) -> anyhow::Result<Self> {
+            anyhow::ensure!(spec.input_size > 0, "model input size must be greater than zero");
             let environment = ort::init().with_name("videoduplicate").build()?;
             let session = Session::builder(&environment)?
                 .commit_from_file(model_path)
@@ -47,13 +53,14 @@ mod inner {
             Ok(Self {
                 _environment: environment,
                 session,
-                model_id: format!("{stem}-{INPUT_SIDE}"),
+                spec: spec.clone(),
+                model_id: format!("{stem}-{}", spec.input_size),
             })
         }
 
         /// Side length of the square RGB frame the model consumes.
         pub fn input_side(&self) -> usize {
-            INPUT_SIDE
+            self.spec.input_size
         }
 
         /// Cache identity of this model: file stem plus input side, so a
@@ -64,38 +71,29 @@ mod inner {
 
         /// Embeds one `size` x `size` RGB24 frame into a quantized, L2-normalized vector.
         pub fn embed_rgb(&mut self, rgb: &[u8], size: usize) -> anyhow::Result<Vec<i8>> {
+            let input = super::normalize_frame(rgb, size, &self.spec.mean, &self.spec.std)?;
             anyhow::ensure!(
-                rgb.len() == size * size * 3,
-                "expected {size}x{size} RGB24 frame, got {} bytes",
-                rgb.len()
+                size == self.spec.input_size,
+                "frame side {size} does not match the model input side {}",
+                self.spec.input_size
             );
 
-            // NCHW, ImageNet-normalized.
-            let plane = size * size;
-            let mut input = vec![0f32; 3 * plane];
-            for (pixel, channels) in rgb.chunks_exact(3).enumerate() {
-                for c in 0..3 {
-                    input[c * plane + pixel] = (channels[c] as f32 / 255.0 - MEAN[c]) / STD[c];
-                }
-            }
-
             let tensor = ort::value::Tensor::from_array(([1usize, 3, size, size], input))?;
-            let outputs = self.session.run(ort::inputs!["pixel_values" => tensor])?;
+            let outputs = self.session.run(ort::inputs![self.spec.input_name.as_str() => tensor])?;
 
-            let value = outputs
-                .get("image_embeds")
-                .or_else(|| outputs.get("pooler_output"))
-                .or_else(|| outputs.get("last_hidden_state"))
-                .context("model has no image_embeds/pooler_output/last_hidden_state output")?;
+            let mut candidates: Vec<&str> = Vec::with_capacity(4);
+            if let Some(name) = self.spec.output_name.as_deref() {
+                candidates.push(name);
+            }
+            candidates.extend(["image_embeds", "pooler_output", "last_hidden_state"]);
+            let value = candidates
+                .iter()
+                .find_map(|name| outputs.get(*name))
+                .with_context(|| {
+                    format!("model has no output named one of {}", candidates.join(", "))
+                })?;
             let (shape, data) = value.try_extract_tensor::<f32>()?;
-
-            let dimensions = crate::ai::DIMENSIONS;
-            // last_hidden_state is [1, tokens, dims]: take the CLS token (index 0).
-            let embedding: Vec<f32> = if shape.len() == 3 {
-                data[0..dimensions].to_vec()
-            } else {
-                data[0..dimensions].to_vec()
-            };
+            let embedding = super::select_embedding(shape, data)?;
 
             // L2 normalize, then int8 quantize.
             let norm: f32 = embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -109,7 +107,7 @@ mod inner {
 
         /// Embeds one 224x224 RGB24 frame.
         pub fn embed_rgb224(&mut self, rgb: &[u8]) -> anyhow::Result<Vec<i8>> {
-            self.embed_rgb(rgb, INPUT_SIDE)
+            self.embed_rgb(rgb, 224)
         }
     }
 
@@ -129,7 +127,9 @@ mod inner {
             let usable = crate::fingerprint::verify_rgb_frame_values(frame, 80.0)
                 && previous != Some(frame.as_slice());
             if usable {
-                record.frames.push(Some(embedder.embed_rgb224(frame)?));
+                record
+                    .frames
+                    .push(Some(embedder.embed_rgb(frame, embedder.input_side())?));
             } else {
                 record.frames.push(None);
             }
@@ -216,9 +216,126 @@ mod inner {
 #[cfg(feature = "onnx")]
 pub use inner::{build_dense_record, find_ai_partial_clips, OnnxEmbedder};
 
+#[cfg(feature = "onnx")]
+use anyhow::Context;
+
+/// Converts an RGB24 frame to NCHW f32, normalized per channel. The length
+/// check runs before any ONNX session is touched.
+#[cfg(feature = "onnx")]
+fn normalize_frame(
+    rgb: &[u8],
+    size: usize,
+    mean: &[f32; 3],
+    std: &[f32; 3],
+) -> anyhow::Result<Vec<f32>> {
+    let plane = size.checked_mul(size).context("frame side is too large")?;
+    let expected = plane.checked_mul(3).context("frame side is too large")?;
+    anyhow::ensure!(
+        rgb.len() == expected,
+        "expected {size}x{size} RGB24 frame, got {} bytes",
+        rgb.len()
+    );
+
+    let mut input = vec![0f32; expected];
+    for (pixel, channels) in rgb.chunks_exact(3).enumerate() {
+        for c in 0..3 {
+            input[c * plane + pixel] = (channels[c] as f32 / 255.0 - mean[c]) / std[c];
+        }
+    }
+    Ok(input)
+}
+
+/// Takes the first [`crate::ai::DIMENSIONS`] values of a rank-2 `[batch, dims]`
+/// or rank-3 `[batch, tokens, dims]` model output. A narrower output is a clear
+/// error, never a silent short embedding or a panic.
+#[cfg(feature = "onnx")]
+fn select_embedding(shape: &[i64], data: &[f32]) -> anyhow::Result<Vec<f32>> {
+    let dimensions = crate::ai::DIMENSIONS;
+    anyhow::ensure!(
+        shape.len() == 2 || shape.len() == 3,
+        "expected a rank-2 or rank-3 embedding output, got shape {shape:?}"
+    );
+    let width = usize::try_from(shape.last().copied().unwrap_or(0)).unwrap_or(0);
+    anyhow::ensure!(
+        width >= dimensions,
+        "model output has {width} dimensions, expected at least {dimensions}"
+    );
+    let values = data.len();
+    anyhow::ensure!(
+        values >= dimensions,
+        "model output has {values} values, expected at least {dimensions}"
+    );
+    Ok(data[..dimensions].to_vec())
+}
+
 #[cfg(all(test, feature = "onnx"))]
 mod tests {
     use super::*;
+    use crate::config::AiModelSpec;
+
+    #[test]
+    fn embed_rgb_rejects_wrong_frame_size() {
+        // The length check runs before any session use.
+        let spec = AiModelSpec::default();
+        let embedder = OnnxEmbedder::with_spec(std::path::Path::new("missing.onnx"), &spec);
+        assert!(embedder.is_err(), "a missing model is an error, not a panic");
+    }
+
+    #[test]
+    fn normalize_frame_rejects_wrong_length() {
+        let spec = AiModelSpec::default();
+        let error = normalize_frame(&[0u8; 10], 4, &spec.mean, &spec.std).unwrap_err();
+        assert!(error.to_string().contains("4x4 RGB24"), "{error}");
+    }
+
+    #[test]
+    fn normalize_frame_lays_out_nchw() {
+        let spec = AiModelSpec::default();
+        let mut rgb = vec![0u8; 2 * 2 * 3];
+        rgb[3 + 1] = 255; // pixel 1, green channel
+        let input = normalize_frame(&rgb, 2, &spec.mean, &spec.std).unwrap();
+        let plane = 4;
+        assert_eq!(input.len(), 3 * plane);
+
+        let channel = |value: u8, c: usize| (value as f32 / 255.0 - spec.mean[c]) / spec.std[c];
+        // NCHW: channel planes come first, pixels inside a plane.
+        assert_eq!(input[0], channel(0, 0)); // pixel 0, red plane
+        assert_eq!(input[1], channel(0, 0)); // pixel 1, red plane
+        assert!((input[plane + 1] - channel(255, 1)).abs() < 1e-6); // pixel 1, green plane
+        assert_eq!(input[plane], channel(0, 1)); // pixel 0, green plane
+        assert_eq!(input[2 * plane + 1], channel(0, 2)); // pixel 1, blue plane
+    }
+
+    #[test]
+    fn select_embedding_truncates_wide_outputs_to_the_contract() {
+        let dimensions = crate::ai::DIMENSIONS;
+        let wide: Vec<f32> = (0..512).map(|i| i as f32).collect();
+        let selected = select_embedding(&[1, 512], &wide).unwrap();
+        assert_eq!(selected.len(), dimensions);
+        assert_eq!(selected[dimensions - 1], (dimensions - 1) as f32);
+
+        // Rank 3 is [batch, tokens, dims]: truncation stays inside the CLS token.
+        let tokens: Vec<f32> = (0..3 * 512).map(|i| i as f32).collect();
+        let selected = select_embedding(&[1, 3, 512], &tokens).unwrap();
+        assert_eq!(selected.len(), dimensions);
+        assert_eq!(selected[dimensions - 1], (dimensions - 1) as f32);
+    }
+
+    #[test]
+    fn select_embedding_rejects_narrow_or_malformed_outputs() {
+        let dimensions = crate::ai::DIMENSIONS;
+        let narrow: Vec<f32> = (0..128).map(|i| i as f32).collect();
+        // 3 tokens of 128 dims must not be stitched into one fake 384-d vector.
+        let error = select_embedding(&[1, 3, 128], &narrow).unwrap_err();
+        assert!(error.to_string().contains("128"), "{error}");
+
+        // A wide declared shape with too little data is an error, not a panic.
+        let error = select_embedding(&[1, 512], &[0.0; 10]).unwrap_err();
+        assert!(error.to_string().contains("10"), "{error}");
+
+        let error = select_embedding(&[1, 1, 1, dimensions as i64], &[0.0; 512]).unwrap_err();
+        assert!(error.to_string().contains("rank-2 or rank-3"), "{error}");
+    }
 
     #[test]
     fn embeds_a_frame_when_the_model_is_available() {
@@ -233,5 +350,24 @@ mod tests {
         let embedding = embedder.embed_rgb224(&rgb).unwrap();
         assert_eq!(embedding.len(), crate::ai::DIMENSIONS);
         assert!(embedding.iter().any(|&value| value != 0));
+    }
+
+    #[test]
+    fn spec_controls_input_side_and_cache_identity_when_the_model_is_available() {
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("models/dinov2-small-int8.onnx");
+        if !model.exists() {
+            eprintln!("model not present - skipping");
+            return;
+        }
+        let spec = AiModelSpec { input_size: 384, ..AiModelSpec::default() };
+        let mut embedder = OnnxEmbedder::with_spec(&model, &spec).unwrap();
+        assert_eq!(embedder.input_side(), 384);
+        assert!(embedder.model_id().ends_with("-384"), "{}", embedder.model_id());
+
+        // A 224 frame must not be embedded (and cached) under a 384 identity.
+        let rgb = vec![0u8; 224 * 224 * 3];
+        let error = embedder.embed_rgb224(&rgb).unwrap_err();
+        assert!(error.to_string().contains("384"), "{error}");
     }
 }
