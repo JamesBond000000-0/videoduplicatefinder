@@ -34,7 +34,8 @@ fn usage() -> ! {
            --keep <n>         report over/under-replicated groups at n copies\n\
          \n\
          videoduplicate show-session <file.json>   print a saved session\n\
-         videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)"
+         videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
+         videoduplicate cache <prune|clear|vacuum> [--db <path>]   maintain the cache database"
     );
     std::process::exit(2);
 }
@@ -172,6 +173,32 @@ fn main() -> ExitCode {
                     eprintln!("PDQ scan error: {err:#}");
                     return ExitCode::FAILURE;
                 }
+            }
+            ExitCode::SUCCESS
+        }
+        "cache" => {
+            let cache = match Cache::open(&db) {
+                Ok(cache) => cache,
+                Err(err) => {
+                    eprintln!("Cannot open cache {}: {err}", db.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let action = root.to_string_lossy();
+            let result = match action.as_ref() {
+                "prune" => cache.prune_missing().map(|removed| {
+                    println!("Removed {removed} stale entries");
+                }),
+                "clear" => cache.clear().map(|()| println!("Cleared the cache")),
+                "vacuum" => cache.vacuum().map(|()| println!("Vacuumed the cache")),
+                other => {
+                    eprintln!("unknown cache command: {other}");
+                    usage();
+                }
+            };
+            if let Err(err) = result {
+                eprintln!("Cache {action} failed for {}: {err}", db.display());
+                return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
         }
