@@ -17,7 +17,8 @@ use videoduplicate::config::{Config, FingerprintKind};
 use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect};
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
 use videoduplicate::quarantine::{
-    append_move_log, replace_with_hardlink, undo_move, MoveRecord, QUARANTINE_DIR_NAME,
+    append_move_log, replace_with_hardlink, replace_with_hardlink_force, undo_move, MoveRecord,
+    QUARANTINE_DIR_NAME,
 };
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
@@ -95,6 +96,7 @@ impl Profile {
         let include_hidden_dirs = config.include_hidden_dirs;
         let scan_threads = config.scan_threads;
         let treat_hardlinks_as_one = config.treat_hardlinks_as_one;
+        let force_hardlink = config.force_hardlink;
 
         *config = Config {
             use_phashing: matches!(self, Profile::PHash | Profile::Combined),
@@ -119,6 +121,7 @@ impl Profile {
         config.include_hidden_dirs = include_hidden_dirs;
         config.scan_threads = scan_threads;
         config.treat_hardlinks_as_one = treat_hardlinks_as_one;
+        config.force_hardlink = force_hardlink;
     }
 }
 
@@ -1270,7 +1273,12 @@ impl GuiApp {
 
     fn execute_hardlink(&mut self, keeper: &Path, member: &Path) {
         self.pending_hardlink = None;
-        match replace_with_hardlink(keeper, member) {
+        let result = if self.config.force_hardlink {
+            replace_with_hardlink_force(keeper, member)
+        } else {
+            replace_with_hardlink(keeper, member)
+        };
+        match result {
             Ok(()) => {
                 self.start_scan();
                 let suffix = if self.scanning { "; rescanning..." } else { "" };
@@ -1762,6 +1770,7 @@ mod tests {
             bitrate: None,
             codec: None,
             fps: None,
+            captured_millis: None,
         }
     }
 
@@ -1773,6 +1782,7 @@ mod tests {
             min_file_size: Some(10),
             scan_threads: 1,
             treat_hardlinks_as_one: false,
+            force_hardlink: true,
             ..Config::default()
         };
         Profile::PHash.apply(&mut config);
@@ -1787,6 +1797,7 @@ mod tests {
         assert_eq!(config.min_file_size, Some(10));
         assert_eq!(config.scan_threads, 1);
         assert!(!config.treat_hardlinks_as_one);
+        assert!(config.force_hardlink);
         assert_eq!(config.reference_folders, vec![PathBuf::from("D:/masters")]);
     }
 
@@ -1801,6 +1812,7 @@ mod tests {
             include_hidden_dirs: true,
             scan_threads: 1,
             treat_hardlinks_as_one: false,
+            force_hardlink: true,
             ..Config::default()
         };
         Profile::PartialClips.apply(&mut config);
@@ -1808,6 +1820,7 @@ mod tests {
         assert_eq!(config.max_file_size, Some(20));
         assert_eq!(config.max_depth, Some(3));
         assert!(config.include_hidden_dirs);
+        assert!(config.force_hardlink);
     }
 
     #[test]

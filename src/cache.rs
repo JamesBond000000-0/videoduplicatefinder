@@ -34,6 +34,9 @@ pub struct CachedFile {
     pub codec: Option<String>,
     /// Frames per second of the first real video stream.
     pub fps: Option<f64>,
+    /// Capture time from EXIF or the container, in milliseconds since the
+    /// Unix epoch.
+    pub captured_millis: Option<i64>,
 }
 
 impl CachedFile {
@@ -170,7 +173,8 @@ CREATE TABLE IF NOT EXISTS files(
     height INTEGER,
     bitrate INTEGER,
     codec TEXT,
-    fps REAL
+    fps REAL,
+    captured_millis INTEGER
 );
 CREATE INDEX IF NOT EXISTS files_by_size ON files(size);
 CREATE INDEX IF NOT EXISTS files_by_hash ON files(content_hash);
@@ -233,7 +237,7 @@ CREATE TABLE IF NOT EXISTS ai_embeddings(
 );
 "#;
 
-const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps";
+const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps, captured_millis";
 
 fn encode_words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
@@ -291,6 +295,7 @@ fn row_to_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFile> {
         bitrate: row.get::<_, Option<i64>>(13)?.map(|value| value as u64),
         codec: row.get(14)?,
         fps: row.get(15)?,
+        captured_millis: row.get(16)?,
     })
 }
 
@@ -368,6 +373,7 @@ impl Cache {
             ("bitrate", "INTEGER"),
             ("codec", "TEXT"),
             ("fps", "REAL"),
+            ("captured_millis", "INTEGER"),
         ] {
             if !has_column(&conn, "files", column)? {
                 conn.execute(
@@ -423,8 +429,8 @@ impl Cache {
 
     pub fn upsert_file(&self, entry: &CachedFile) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT INTO files(path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            "INSERT INTO files(path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps, captured_millis)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(path) DO UPDATE SET
                size = excluded.size,
                mtime = excluded.mtime,
@@ -440,7 +446,8 @@ impl Cache {
                height = excluded.height,
                bitrate = excluded.bitrate,
                codec = excluded.codec,
-               fps = excluded.fps",
+               fps = excluded.fps,
+               captured_millis = excluded.captured_millis",
             rusqlite::params![
                 entry.path,
                 entry.size as i64,
@@ -458,6 +465,7 @@ impl Cache {
                 entry.bitrate.map(|value| value as i64),
                 entry.codec,
                 entry.fps,
+                entry.captured_millis,
             ],
         )?;
         Ok(())
@@ -948,6 +956,7 @@ mod tests {
             bitrate: None,
             codec: None,
             fps: None,
+            captured_millis: None,
         }
     }
 
@@ -1001,6 +1010,7 @@ mod tests {
             bitrate: Some(4_000_000),
             codec: Some("h264".into()),
             fps: Some(29.97),
+            captured_millis: Some(1_588_748_889_000),
             ..file("a.mp4", 10, 1, None)
         };
         cache.upsert_file(&entry).unwrap();
@@ -1230,6 +1240,37 @@ mod tests {
         assert_eq!(cache.get_pdq_samples("a.mp4").unwrap(), vec![(0.5, [9, 9, 9, 9])]);
         cache.delete_file("a.mp4").unwrap();
         assert!(cache.get_pdq_samples("a.mp4").unwrap().is_empty());
+    }
+
+    #[test]
+    fn old_files_table_gains_the_captured_millis_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files(
+                     path TEXT PRIMARY KEY,
+                     size INTEGER NOT NULL,
+                     mtime INTEGER NOT NULL,
+                     content_hash TEXT,
+                     duration REAL NOT NULL DEFAULT 0,
+                     kind INTEGER NOT NULL DEFAULT 0,
+                     flags INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO files(path, size, mtime) VALUES('a.mp4', 10, 1);",
+            )
+            .unwrap();
+        }
+        let cache = Cache::open(&path).unwrap();
+        let mut entry = cache.get_file("a.mp4").unwrap().unwrap();
+        assert_eq!(entry.captured_millis, None, "migrated rows start unset");
+        entry.captured_millis = Some(1_234);
+        cache.upsert_file(&entry).unwrap();
+        assert_eq!(
+            cache.get_file("a.mp4").unwrap().unwrap().captured_millis,
+            Some(1_234)
+        );
     }
 
     #[test]

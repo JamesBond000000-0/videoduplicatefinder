@@ -119,6 +119,92 @@ fn parse_duration(raw: &str) -> f64 {
     0.0
 }
 
+/// Parses an RFC 3339 timestamp into milliseconds since the Unix epoch (UTC).
+///
+/// Accepts a `T`, `t` or space separator, an optional fraction and `Z`, `z`,
+/// `+HH:MM`/`-HH:MM` or `+HHMM`/`-HHMM` offsets; a missing offset means UTC.
+pub fn parse_rfc3339_millis(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
+        let slice = bytes.get(range)?;
+        if !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse().ok()
+    };
+    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let year = digits(0..4)?;
+    let month = digits(5..7)?;
+    let day = digits(8..10)?;
+    if !matches!(bytes.get(10), Some(b'T' | b't' | b' ')) {
+        return None;
+    }
+    if bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':') {
+        return None;
+    }
+    let hour = digits(11..13)?;
+    let minute = digits(14..16)?;
+    let second = digits(17..19)?;
+
+    let mut pos = 19usize;
+    let mut millis = 0i64;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let start = pos;
+        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        if pos == start {
+            return None;
+        }
+        let mut three: String = text[start..pos].chars().take(3).collect();
+        while three.len() < 3 {
+            three.push('0');
+        }
+        millis = three.parse().ok()?;
+    }
+
+    let offset_seconds = match bytes.get(pos) {
+        None => 0,
+        Some(b'Z' | b'z') => {
+            pos += 1;
+            0
+        }
+        Some(&sign @ (b'+' | b'-')) => {
+            let hours = digits(pos + 1..pos + 3)?;
+            let minutes = match bytes.get(pos + 3) {
+                Some(b':') => digits(pos + 4..pos + 6)?,
+                Some(_) => digits(pos + 3..pos + 5)?,
+                None => 0,
+            };
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            pos += if bytes.get(pos + 3) == Some(&b':') { 6 } else { 5 };
+            let sign = if sign == b'-' { -1 } else { 1 };
+            sign * (hours * 3600 + minutes * 60)
+        }
+        Some(_) => return None,
+    };
+    if pos != bytes.len() {
+        return None;
+    }
+
+    let utc = crate::exif::civil_to_millis(year, month, day, hour, minute, second, millis)?;
+    utc.checked_sub(offset_seconds * 1000)
+}
+
+/// Capture time of a probed file from its container tags, when ffprobe
+/// reports a `creation_time`.
+pub fn creation_time_millis(info: &MediaInfo) -> Option<i64> {
+    info.tags
+        .get("creation_time")
+        .and_then(|text| parse_rfc3339_millis(text))
+}
+
 /// Merges `source` tags into `target` with lowercased keys; later calls win.
 /// Keys are visited in sorted order so case-insensitive collisions resolve
 /// deterministically despite the source being a `HashMap`.
@@ -288,5 +374,29 @@ mod tests {
     fn missing_tags_are_an_empty_map() {
         let info = parse_ffprobe_json(r#"{ "streams": [], "format": {} }"#).unwrap();
         assert!(info.tags.is_empty());
+    }
+
+    #[test]
+    fn parses_creation_time_tag() {
+        let json = r#"{ "streams": [], "format": { "tags": { "creation_time": "2020-05-06T07:08:09Z" } } }"#;
+        let info = parse_ffprobe_json(json).unwrap();
+        assert_eq!(creation_time_millis(&info), Some(1_588_748_889_000));
+    }
+
+    #[test]
+    fn creation_time_accepts_fractions_and_offsets() {
+        assert_eq!(parse_rfc3339_millis("2020-05-06T07:08:09.250Z"), Some(1_588_748_889_250));
+        assert_eq!(parse_rfc3339_millis("2020-05-06T08:08:09+01:00"), Some(1_588_748_889_000));
+        assert_eq!(parse_rfc3339_millis("2020-05-06T06:08:09-0100"), Some(1_588_748_889_000));
+        assert_eq!(parse_rfc3339_millis("2020-05-06 07:08:09"), Some(1_588_748_889_000));
+    }
+
+    #[test]
+    fn invalid_creation_time_is_none() {
+        assert_eq!(parse_rfc3339_millis("not a date"), None);
+        assert_eq!(parse_rfc3339_millis("2020-13-06T07:08:09Z"), None);
+        assert_eq!(parse_rfc3339_millis("2020-05-06T07:08:09Z trailing"), None);
+        let info = parse_ffprobe_json(r#"{ "streams": [], "format": { "tags": {} } }"#).unwrap();
+        assert_eq!(creation_time_millis(&info), None);
     }
 }

@@ -49,6 +49,9 @@ pub struct ScannedEntry {
     pub codec: Option<String>,
     /// Frames per second of the first real video stream.
     pub fps: Option<f64>,
+    /// Capture time from EXIF (images) or the container's creation_time
+    /// (videos), in milliseconds since the Unix epoch.
+    pub captured_millis: Option<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -359,11 +362,14 @@ fn scan_one(
             }
             let cached = cached.expect("checked above");
             let mut attributes = MediaAttributes::from_cached(&cached);
+            let mut captured_millis = cached.captured_millis;
             // Rows migrated from an older database keep the attributes unset:
             // probe once, store the result and reuse it from then on.
             if kind == EntryKind::Video && attributes.is_empty() {
                 let info = source.probe(path)?;
                 attributes = MediaAttributes::from_media_info(&info);
+                captured_millis =
+                    captured_millis.or_else(|| crate::probe::creation_time_millis(&info));
                 cache.upsert_file(&CachedFile {
                     mtime,
                     width: attributes.width,
@@ -371,6 +377,7 @@ fn scan_one(
                     bitrate: attributes.bitrate,
                     codec: attributes.codec.clone(),
                     fps: attributes.fps,
+                    captured_millis,
                     ..cached.clone()
                 })?;
             }
@@ -402,6 +409,7 @@ fn scan_one(
                 bitrate: attributes.bitrate,
                 codec: attributes.codec,
                 fps: attributes.fps,
+                captured_millis,
             }))
         }
         _ => {
@@ -417,6 +425,12 @@ fn scan_one(
                 .as_ref()
                 .map(MediaAttributes::from_media_info)
                 .unwrap_or_default();
+            let captured_millis = match kind {
+                EntryKind::Video => media
+                    .as_ref()
+                    .and_then(crate::probe::creation_time_millis),
+                EntryKind::Image => crate::exif::exif_timestamp_millis(path),
+            };
             let mut samples = Vec::new();
             for &position in &expected {
                 let timestamp = match kind {
@@ -460,6 +474,7 @@ fn scan_one(
                 bitrate: attributes.bitrate,
                 codec: attributes.codec.clone(),
                 fps: attributes.fps,
+                captured_millis,
             })?;
             cache.put_samples(&path_key, &samples)?;
             let audio_fingerprint =
@@ -484,6 +499,7 @@ fn scan_one(
                 bitrate: attributes.bitrate,
                 codec: attributes.codec,
                 fps: attributes.fps,
+                captured_millis,
             }))
         }
     }
@@ -606,6 +622,7 @@ pub fn media_facts(entry: &ScannedEntry) -> crate::quality::MediaFacts {
         fps: entry.fps,
         duration: entry.duration,
         modified_millis: Some(entry.mtime),
+        captured_millis: entry.captured_millis,
     }
 }
 
@@ -1028,6 +1045,7 @@ mod tests {
         duration: f64,
         frame: Vec<u8>,
         fail_path: Option<PathBuf>,
+        creation_time: Option<String>,
         probe_calls: AtomicUsize,
         frame_calls: AtomicUsize,
     }
@@ -1038,6 +1056,7 @@ mod tests {
                 duration: 10.0,
                 frame: vec![frame_byte; GRAY_LEN],
                 fail_path: None,
+                creation_time: None,
                 probe_calls: AtomicUsize::new(0),
                 frame_calls: AtomicUsize::new(0),
             }
@@ -1050,10 +1069,14 @@ mod tests {
             if self.fail_path.as_deref() == Some(path) {
                 anyhow::bail!("probe failed");
             }
+            let mut tags = std::collections::BTreeMap::new();
+            if let Some(creation_time) = &self.creation_time {
+                tags.insert("creation_time".to_string(), creation_time.clone());
+            }
             Ok(MediaInfo {
                 duration_seconds: self.duration,
                 bitrate_bps: Some(1_500_000),
-                tags: Default::default(),
+                tags,
                 streams: vec![crate::probe::StreamInfo {
                     index: 0,
                     codec_type: "video".to_string(),
@@ -1152,6 +1175,30 @@ mod tests {
         assert_eq!(outcome.entries[0].bitrate, Some(1_500_000), "cached bitrate");
         assert_eq!(outcome.entries[0].codec.as_deref(), Some("h264"), "cached codec");
         assert_eq!(outcome.entries[0].fps, Some(30.0), "cached fps");
+    }
+
+    #[test]
+    fn creation_time_fills_captured_millis_and_is_cached() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        write_file(&media.join("a.mp4"), b"video-a");
+        let path_key = media.join("a.mp4").to_string_lossy().to_string();
+
+        let mut source = FakeSource::new(128);
+        source.creation_time = Some("2020-05-06T07:08:09Z".to_string());
+        let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
+        assert_eq!(outcome.entries[0].captured_millis, Some(1_588_748_889_000));
+        assert_eq!(
+            cache.get_file(&path_key).unwrap().unwrap().captured_millis,
+            Some(1_588_748_889_000)
+        );
+
+        // A second scan takes the capture time from the cache, without probing.
+        source.probe_calls.store(0, Ordering::SeqCst);
+        let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
+        assert_eq!(outcome.entries[0].captured_millis, Some(1_588_748_889_000));
+        assert_eq!(source.probe_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1353,6 +1400,7 @@ mod tests {
             bitrate: None,
             codec: None,
             fps: None,
+            captured_millis: None,
         }
     }
 
@@ -1365,6 +1413,7 @@ mod tests {
         video.codec = Some("h264".to_string());
         video.fps = Some(29.97);
         video.mtime = 42;
+        video.captured_millis = Some(7);
 
         let facts = media_facts(&video);
         assert_eq!(facts.width, Some(1920));
@@ -1374,6 +1423,7 @@ mod tests {
         assert_eq!(facts.fps, Some(29.97));
         assert_eq!(facts.duration, 10.0);
         assert_eq!(facts.modified_millis, Some(42));
+        assert_eq!(facts.captured_millis, Some(7));
     }
 
     #[test]

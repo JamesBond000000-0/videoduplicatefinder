@@ -153,11 +153,39 @@ fn csv_field(value: &str) -> String {
 
 /// Replaces `duplicate` with a hard link to `keeper`, reclaiming the
 /// duplicate's disk space while keeping its path usable.
+///
+/// Refuses when the two files have different permissions: the replacement
+/// would silently change who can read or write the path.
 pub fn replace_with_hardlink(keeper: &Path, duplicate: &Path) -> std::io::Result<()> {
+    hardlink_replace(keeper, duplicate, false)
+}
+
+/// Like [`replace_with_hardlink`], but `force` skips the permission check
+/// (the user opted in through `Config::force_hardlink`).
+pub fn replace_with_hardlink_force(keeper: &Path, duplicate: &Path) -> std::io::Result<()> {
+    hardlink_replace(keeper, duplicate, true)
+}
+
+fn hardlink_replace(keeper: &Path, duplicate: &Path, force: bool) -> std::io::Result<()> {
     let keeper = keeper.canonicalize()?;
     let duplicate = duplicate.canonicalize()?;
     if keeper == duplicate {
         return Ok(());
+    }
+    if !force
+        && !permissions_equal(
+            &std::fs::metadata(&keeper)?,
+            &std::fs::metadata(&duplicate)?,
+        )
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} and {} have different permissions; enable force hardlink to replace anyway",
+                keeper.display(),
+                duplicate.display()
+            ),
+        ));
     }
 
     // Link under a temporary name first, so a failure never loses the duplicate.
@@ -176,6 +204,23 @@ pub fn replace_with_hardlink(keeper: &Path, duplicate: &Path) -> std::io::Result
     }
     std::fs::rename(&temp, &duplicate)?;
     Ok(())
+}
+
+/// True when both files carry the same permissions: the readonly flag
+/// everywhere, and mode's low 9 bits, uid and gid additionally on Unix.
+pub fn permissions_equal(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    let readonly_equal = a.permissions().readonly() == b.permissions().readonly();
+    #[cfg(unix)]
+    let readonly_equal = {
+        use std::os::unix::fs::MetadataExt;
+
+        const PERMISSION_BITS: u32 = 0o777;
+        readonly_equal
+            && (a.mode() & PERMISSION_BITS) == (b.mode() & PERMISSION_BITS)
+            && a.uid() == b.uid()
+            && a.gid() == b.gid()
+    };
+    readonly_equal
 }
 
 /// Appends audit rows (timestamp, original, moved) as CSV to `log_path`.
@@ -398,6 +443,57 @@ mod tests {
         assert!(replace_with_hardlink(&keeper, &duplicate).is_err());
         assert!(duplicate.exists());
         assert_eq!(fs::read(&duplicate).unwrap(), b"duplicate");
+    }
+
+    #[test]
+    fn hardlink_refuses_mismatched_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        let duplicate = dir.path().join("duplicate.mp4");
+        std::fs::write(&keeper, b"k").unwrap();
+        std::fs::write(&duplicate, b"d").unwrap();
+        let mut permissions = std::fs::metadata(&duplicate).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&duplicate, permissions).unwrap();
+
+        assert!(replace_with_hardlink(&keeper, &duplicate).is_err());
+        assert_eq!(std::fs::read(&duplicate).unwrap(), b"d", "nothing changed");
+    }
+
+    #[test]
+    fn hardlink_refuses_when_only_the_keeper_is_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        let duplicate = dir.path().join("duplicate.mp4");
+        std::fs::write(&keeper, b"k").unwrap();
+        std::fs::write(&duplicate, b"d").unwrap();
+        let mut permissions = std::fs::metadata(&keeper).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&keeper, permissions).unwrap();
+
+        assert!(replace_with_hardlink(&keeper, &duplicate).is_err());
+        assert_eq!(std::fs::read(&duplicate).unwrap(), b"d", "nothing changed");
+    }
+
+    #[test]
+    fn permissions_equal_compares_the_readonly_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        assert!(permissions_equal(
+            &std::fs::metadata(&a).unwrap(),
+            &std::fs::metadata(&b).unwrap()
+        ));
+
+        let mut permissions = std::fs::metadata(&b).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&b, permissions).unwrap();
+        assert!(!permissions_equal(
+            &std::fs::metadata(&a).unwrap(),
+            &std::fs::metadata(&b).unwrap()
+        ));
     }
 
     #[test]
