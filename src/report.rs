@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
-use crate::scan::{NearDuplicateGroup, PartialClipGroup, ScannedEntry};
+use crate::scan::{BrokenMedia, NearDuplicateGroup, PartialClipGroup, ScannedEntry};
 use crate::session::{SessionData, SessionEntry, SessionGroup, SessionPartialGroup};
 
 /// Version of the JSON report format written by [`ReportData::write_json`].
@@ -30,6 +30,10 @@ pub struct ReportData {
     pub entries: Vec<SessionEntry>,
     pub groups: Vec<SessionGroup>,
     pub partial_clips: Vec<SessionPartialGroup>,
+    /// Files that sampled but failed full-decode verification. Reports from
+    /// before this field existed simply have an empty list.
+    #[serde(default)]
+    pub broken: Vec<BrokenMedia>,
 }
 
 fn now_seconds() -> u64 {
@@ -71,6 +75,19 @@ impl ReportData {
         groups: &[NearDuplicateGroup],
         partial_clips: &[PartialClipGroup],
     ) -> Self {
+        Self::capture_with_broken(root, config, entries, groups, partial_clips, &[])
+    }
+
+    /// Like [`ReportData::capture`], also recording the broken-media list of
+    /// the scan (`--check-broken`).
+    pub fn capture_with_broken(
+        root: &Path,
+        config: &Config,
+        entries: &[ScannedEntry],
+        groups: &[NearDuplicateGroup],
+        partial_clips: &[PartialClipGroup],
+        broken: &[BrokenMedia],
+    ) -> Self {
         let session = SessionData::capture(root, entries, groups, partial_clips);
         ReportData {
             version: REPORT_VERSION,
@@ -80,6 +97,7 @@ impl ReportData {
             entries: session.entries,
             groups: session.groups,
             partial_clips: session.partial_clips,
+            broken: broken.to_vec(),
         }
     }
 
@@ -238,6 +256,24 @@ mod tests {
         assert!(text.starts_with("group,difference,keeper,path,size,duration\n"));
         assert!(text.contains("\"C:/media/a,b.mp4\""));
         assert!(text.lines().any(|line| line.contains(",true,")));
+    }
+
+    #[test]
+    fn broken_media_roundtrips_and_old_reports_still_load() {
+        let mut report = captured();
+        report.broken = vec![BrokenMedia {
+            path: PathBuf::from("C:/media/bad.mp4"),
+            reason: "invalid data".to_string(),
+        }];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.json");
+        report.write_json(&path).unwrap();
+        assert_eq!(ReportData::read_json(&path).unwrap().broken, report.broken);
+
+        // A report written before the field existed still loads.
+        let old = r#"{"version":1,"root":"x","generated_at":0,"config":{},"entries":[],"groups":[],"partial_clips":[]}"#;
+        let parsed: ReportData = serde_json::from_str(old).unwrap();
+        assert!(parsed.broken.is_empty());
     }
 
     #[test]

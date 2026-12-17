@@ -58,8 +58,18 @@ pub struct ScannedEntry {
 pub struct ScanOutcome {
     pub entries: Vec<ScannedEntry>,
     pub errors: Vec<(PathBuf, String)>,
+    /// Files that sampled fine but failed full-decode verification.
+    pub broken: Vec<BrokenMedia>,
     /// Extra paths that are hard links of a scanned entry, keyed by representative.
     pub aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
+}
+
+/// One media file that samples fine but does not decode end to end.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BrokenMedia {
+    pub path: PathBuf,
+    /// ffmpeg's stderr, or a generic message when the source cannot explain it.
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -310,7 +320,10 @@ impl MediaAttributes {
     }
 }
 
-fn scan_one(
+/// Samples one path: probe video metadata, reuse or refresh the cache entry,
+/// and decode the configured sample positions. Returns `None` when the cache
+/// says the file can be skipped.
+fn sample_one(
     path: &Path,
     kind: EntryKind,
     positions: &[f32],
@@ -505,6 +518,50 @@ fn scan_one(
     }
 }
 
+/// One path's scan result: the sampled entry (when one was produced) and,
+/// when full-decode verification ran and failed, the broken-media record.
+type ScannedPath = (Option<ScannedEntry>, Option<BrokenMedia>);
+
+/// Samples one path and, when `verify_media_decode` is set, fully decodes it.
+/// A file can be sampled successfully and still be broken; the two lists stay
+/// separate. A verification that cannot run is a normal scan error.
+fn scan_one(
+    path: &Path,
+    kind: EntryKind,
+    positions: &[f32],
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+) -> anyhow::Result<ScannedPath> {
+    let entry = sample_one(path, kind, positions, config, cache, source)?;
+    let mut broken = None;
+    if let (true, Some(entry)) = (config.verify_media_decode, &entry) {
+        broken = source
+            .verify_decode_reason(&entry.path)?
+            .map(|reason| BrokenMedia {
+                path: entry.path.clone(),
+                reason,
+            });
+    }
+    Ok((entry, broken))
+}
+
+/// Merges one path's result into the outcome: entries, broken media and errors
+/// each land in their own list.
+fn push_scan_result(outcome: &mut ScanOutcome, path: PathBuf, result: Result<ScannedPath, String>) {
+    match result {
+        Ok((entry, broken)) => {
+            if let Some(entry) = entry {
+                outcome.entries.push(entry);
+            }
+            if let Some(broken) = broken {
+                outcome.broken.push(broken);
+            }
+        }
+        Err(message) => outcome.errors.push((path, message)),
+    }
+}
+
 /// Walks `root`, reuses or refreshes cache entries, samples missing ones.
 ///
 /// The walk and hard-link folding run on the calling thread. When the device
@@ -534,29 +591,24 @@ pub fn scan(
             let Some(kind) = file_kind(&path, config.include_images) else {
                 continue;
             };
-            match scan_one(&path, kind, &positions, config, cache, source) {
-                Ok(Some(scanned)) => outcome.entries.push(scanned),
-                Ok(None) => {}
-                Err(err) => outcome.errors.push((path, format!("{err:#}"))),
-            }
+            let result = scan_one(&path, kind, &positions, config, cache, source)
+                .map_err(|err| format!("{err:#}"));
+            push_scan_result(&mut outcome, path, result);
         }
     } else {
         for (path, result) in
             scan_paths_parallel(&paths, &positions, config, cache.path(), source, threads)
         {
-            match result {
-                Ok(Some(scanned)) => outcome.entries.push(scanned),
-                Ok(None) => {}
-                Err(message) => outcome.errors.push((path, message)),
-            }
+            push_scan_result(&mut outcome, path, result);
         }
     }
     outcome.entries.sort_by(|a, b| a.path.cmp(&b.path));
+    outcome.broken.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(outcome)
 }
 
 /// One path's scan result, tagged with its path so the merge is order-independent.
-type PathScanResult = (PathBuf, Result<Option<ScannedEntry>, String>);
+type PathScanResult = (PathBuf, Result<ScannedPath, String>);
 
 /// Scans `paths` with `threads` workers that share the job queue but each own
 /// a cache connection. Returns the results sorted by path.
@@ -1045,6 +1097,7 @@ mod tests {
         duration: f64,
         frame: Vec<u8>,
         fail_path: Option<PathBuf>,
+        broken_path: Option<PathBuf>,
         creation_time: Option<String>,
         probe_calls: AtomicUsize,
         frame_calls: AtomicUsize,
@@ -1056,6 +1109,7 @@ mod tests {
                 duration: 10.0,
                 frame: vec![frame_byte; GRAY_LEN],
                 fail_path: None,
+                broken_path: None,
                 creation_time: None,
                 probe_calls: AtomicUsize::new(0),
                 frame_calls: AtomicUsize::new(0),
@@ -1099,6 +1153,10 @@ mod tests {
 
         fn audio_pcm(&self, _path: &Path) -> anyhow::Result<Vec<i16>> {
             Ok(vec![0i16; 11025])
+        }
+
+        fn verify_decodes(&self, path: &Path) -> anyhow::Result<bool> {
+            Ok(self.broken_path.as_deref() != Some(path))
         }
     }
 
@@ -1378,6 +1436,22 @@ mod tests {
         assert_eq!(outcome.entries.len(), 1);
         assert_eq!(outcome.errors.len(), 1);
         assert_eq!(outcome.errors[0].0, bad);
+    }
+
+    #[test]
+    fn undecodable_files_are_reported_as_broken() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        write_file(&media.join("bad.mp4"), b"bad");
+        write_file(&media.join("good.mp4"), b"good");
+        let mut source = FakeSource::new(128);
+        source.broken_path = Some(media.join("bad.mp4"));
+
+        let config = Config { verify_media_decode: true, ..Config::default() };
+        let outcome = scan(&media, &config, &mut cache, &source).unwrap();
+        assert_eq!(outcome.broken.len(), 1);
+        assert_eq!(outcome.broken[0].path, media.join("bad.mp4"));
     }
 
     fn entry(path: &str, duration: f64, frame_value: u8) -> ScannedEntry {

@@ -131,6 +131,7 @@ fn usage() -> ! {
            --combined         accept grayscale OR perceptual hash matches\n\
            --no-images        skip image files\n\
            --partial          enable partial-clip detection (audio fingerprint)\n\
+           --check-broken     fully decode every file and report broken media\n\
            --no-visual-confirm  skip visual confirmation of partial clips\n\
            --ai-partial       enable AI dense partial detection (needs --features onnx)\n\
            --ai-similarity    add whole-video AI similarity to grouping (needs --features onnx)\n\
@@ -190,6 +191,7 @@ fn main() -> ExitCode {
             "--combined" => config.combine_grayscale_and_phash = true,
             "--no-images" => config.include_images = false,
             "--partial" => config.enable_partial_clip_detection = true,
+            "--check-broken" => config.verify_media_decode = true,
             "--no-visual-confirm" => config.partial_clip_require_visual_match = false,
             "--ai-partial" => config.enable_ai_partial_detection = true,
             "--ai-similarity" => config.enable_ai_similarity = true,
@@ -549,6 +551,20 @@ fn main() -> ExitCode {
                 outcome.entries.len(),
                 root.display()
             );
+            if config.verify_media_decode {
+                if outcome.broken.is_empty() {
+                    println!("No broken media found in {}", root.display());
+                } else {
+                    println!(
+                        "\n{} broken media file(s) in {}:",
+                        outcome.broken.len(),
+                        root.display()
+                    );
+                    for broken in &outcome.broken {
+                        println!("  {}: {}", broken.path.display(), broken.reason);
+                    }
+                }
+            }
             if command != "scan" {
                 // One session serves both AI passes; the spec comes from config.
                 #[cfg(feature = "onnx")]
@@ -690,12 +706,13 @@ fn main() -> ExitCode {
                     }
                 }
                 if report_json.is_some() || report_csv.is_some() {
-                    let report = ReportData::capture(
+                    let report = ReportData::capture_with_broken(
                         &root,
                         &config,
                         &outcome.entries,
                         &groups,
                         &partial_groups,
+                        &outcome.broken,
                     );
                     if let Some(path) = &report_json {
                         match report.write_json(path) {

@@ -166,6 +166,8 @@ pub struct Config {
     pub force_hardlink: bool,
     /// `exact` mode compares every file, not only video extensions.
     pub exact_include_all_files: bool,
+    /// Fully decode every scanned file to detect broken media (explicit cost).
+    pub verify_media_decode: bool,
     /// Worker threads the scan may use; the storage device can lower it.
     pub scan_threads: usize,
 }
@@ -218,6 +220,7 @@ impl Default for Config {
             treat_hardlinks_as_one: true,
             force_hardlink: false,
             exact_include_all_files: false,
+            verify_media_decode: false,
             scan_threads: 4,
         }
     }
@@ -435,6 +438,15 @@ mod tests {
         assert_eq!(partial.ai_model_spec.input_size, 384);
         assert_eq!(partial.ai_model_spec.input_name, "pixel_values");
         assert_eq!(partial.ai_model_spec.mean, AiModelSpec::default().mean);
+    }
+
+    #[test]
+    fn verify_media_decode_defaults_off_and_old_settings_still_load() {
+        assert!(!Config::default().verify_media_decode);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(!old.verify_media_decode);
+        let on: Config = serde_json::from_str(r#"{"verify_media_decode": true}"#).unwrap();
+        assert!(on.verify_media_decode);
     }
 
     #[test]
