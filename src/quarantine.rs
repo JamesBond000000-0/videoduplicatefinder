@@ -10,6 +10,43 @@ pub struct MoveRecord {
     pub moved: PathBuf,
 }
 
+/// Moves `from` to `to`, falling back to copy + fsync + remove when the two
+/// paths live on different volumes (where a plain rename fails).
+pub fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) if is_cross_device(&err) => copy_then_remove(from, to),
+        Err(err) => Err(err),
+    }
+}
+
+fn is_cross_device(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    match err.raw_os_error() {
+        // ERROR_NOT_SAME_DEVICE on Windows, EXDEV on Unix.
+        Some(code) => (cfg!(windows) && code == 17) || (cfg!(unix) && code == 18),
+        None => false,
+    }
+}
+
+/// Copies `from` to `to`, flushes the copy to disk, then deletes `from`.
+///
+/// On any failure the copy at `to` is removed and `from` is left untouched.
+fn copy_then_remove(from: &Path, to: &Path) -> std::io::Result<()> {
+    let result = (|| {
+        std::fs::copy(from, to)?;
+        // Open with write access: on Windows, syncing a read-only handle fails.
+        std::fs::OpenOptions::new().write(true).open(to)?.sync_all()?;
+        std::fs::remove_file(from)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    result
+}
+
 /// Moves a duplicate file into `<root>/.duplicates/`, returning the new path.
 ///
 /// The file must exist, live inside `root`, and not already be quarantined.
@@ -63,7 +100,7 @@ pub fn move_to_quarantine(root: &Path, path: &Path) -> std::io::Result<PathBuf> 
         counter += 1;
     }
 
-    std::fs::rename(&canonical_path, &destination)?;
+    move_file(&canonical_path, &destination)?;
     Ok(destination)
 }
 
@@ -103,7 +140,7 @@ pub fn undo_move(record: &MoveRecord) -> std::io::Result<()> {
     if let Some(parent) = record.original.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::rename(&record.moved, &record.original)
+    move_file(&record.moved, &record.original)
 }
 
 fn csv_field(value: &str) -> String {
@@ -374,5 +411,30 @@ mod tests {
         append_move_log(&log, &records).unwrap();
         let contents = fs::read_to_string(&log).unwrap();
         assert!(contents.contains("\"C:/videos/a,b.mp4\""), "got: {contents}");
+    }
+
+    #[test]
+    fn move_file_moves_within_a_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("a.mp4");
+        let to = dir.path().join("sub/b.mp4");
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(&from, b"data").unwrap();
+
+        move_file(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), b"data");
+    }
+
+    #[test]
+    fn copy_fallback_leaves_the_source_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("a.mp4");
+        std::fs::write(&from, b"data").unwrap();
+        // Destination directory does not exist: the copy must fail cleanly.
+        let to = dir.path().join("missing/b.mp4");
+        assert!(copy_then_remove(&from, &to).is_err());
+        assert!(from.exists(), "the source must survive a failed fallback");
+        assert!(!to.exists());
     }
 }
