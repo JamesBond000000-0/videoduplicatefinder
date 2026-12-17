@@ -1,7 +1,7 @@
 # 優先バッチ + 視覚指紋選択 設計
 
 日付: 2026-12-17
-状態: ドラフト(builder check 前)
+状態: 実装済み(2026-12-17、タスク1〜12)
 関連: `docs/superpowers/specs/2026-12-16-competitive-parity-design.md`, `docs/IMPLEMENTATION-LIST.md`
 
 ## 1. 意図
