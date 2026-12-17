@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -54,6 +54,8 @@ pub struct ScannedEntry {
 pub struct ScanOutcome {
     pub entries: Vec<ScannedEntry>,
     pub errors: Vec<(PathBuf, String)>,
+    /// Extra paths that are hard links of a scanned entry, keyed by representative.
+    pub aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +88,125 @@ pub fn file_kind(path: &Path, include_images: bool) -> Option<EntryKind> {
     } else {
         None
     }
+}
+
+/// Enumerates the files kept by the scan filters under `root`, sorted.
+///
+/// Directories are pruned when hidden (unless `include_hidden_dirs`), when
+/// they are the `.duplicates` quarantine folder, deeper than `max_depth`,
+/// or matching an `excluded_dirs` pattern. Files outside the size range are
+/// dropped.
+pub fn walk_files(root: &Path, config: &Config) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let walker = WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 || !entry.file_type().is_dir() {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            // The quarantine folder is never scanned, hidden or not.
+            if name == ".duplicates" {
+                return false;
+            }
+            if name.starts_with('.') && !config.include_hidden_dirs {
+                return false;
+            }
+            if config.max_depth.is_some_and(|max| entry.depth() >= max) {
+                return false;
+            }
+            let path = entry.path().to_string_lossy();
+            !config
+                .excluded_dirs
+                .iter()
+                .any(|pattern| dir_matches_pattern(&path, pattern))
+        });
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let size = metadata.len();
+        if config.min_file_size.is_some_and(|min| size < min) {
+            continue;
+        }
+        if config.max_file_size.is_some_and(|max| size > max) {
+            continue;
+        }
+        files.push(entry.into_path());
+    }
+    files.sort();
+    files
+}
+
+/// Simple wildcard match of a directory path against an exclude pattern:
+/// `*` matches any string and the pattern is tried against every path
+/// component. Case-insensitive on Windows.
+pub fn dir_matches_pattern(path: &str, pattern: &str) -> bool {
+    #[cfg(windows)]
+    let (path, pattern) = (path.to_lowercase(), pattern.to_lowercase());
+    #[cfg(not(windows))]
+    let (path, pattern) = (path.to_string(), pattern.to_string());
+    path.split(['/', '\\'])
+        .any(|component| wildcard_match(component, &pattern))
+}
+
+/// Anchored glob match where `*` matches any (possibly empty) string.
+fn wildcard_match(text: &str, pattern: &str) -> bool {
+    let (text, pattern) = (text.as_bytes(), pattern.as_bytes());
+    let (mut t, mut p) = (0, 0);
+    // Pattern position after the last star and the text position it was
+    // first tried at, for backtracking.
+    let mut backtrack: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            backtrack = Some((p + 1, t));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            t += 1;
+            p += 1;
+        } else if let Some((star_p, star_t)) = backtrack {
+            p = star_p;
+            t = star_t + 1;
+            backtrack = Some((star_p, star_t + 1));
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Collapses hard links (different paths, one file on disk) to a single
+/// representative. Returns the representatives and, per representative, the
+/// alias paths that were folded into it.
+pub fn fold_hardlinks(paths: Vec<PathBuf>) -> (Vec<PathBuf>, BTreeMap<PathBuf, Vec<PathBuf>>) {
+    let mut by_identity: HashMap<same_file::Handle, Vec<PathBuf>> = HashMap::new();
+    let mut representatives = Vec::new();
+    for path in paths {
+        match same_file::Handle::from_path(&path) {
+            Ok(handle) => by_identity.entry(handle).or_default().push(path),
+            // No identity (e.g. a broken link): keep the path on its own.
+            Err(_) => representatives.push(path),
+        }
+    }
+    let mut aliases = BTreeMap::new();
+    for (_, mut group) in by_identity {
+        group.sort();
+        group.dedup();
+        let representative = group.remove(0);
+        if !group.is_empty() {
+            aliases.insert(representative.clone(), group);
+        }
+        representatives.push(representative);
+    }
+    representatives.sort();
+    (representatives, aliases)
 }
 
 /// Modification time in milliseconds since the Unix epoch.
@@ -373,24 +494,15 @@ pub fn scan(
     let mut outcome = ScanOutcome::default();
     let positions = sample_positions(config.thumbnail_count);
 
-    // Hidden dot-directories (the quarantine folder among them) are never scanned.
-    let walker = WalkDir::new(root).follow_links(false).into_iter().filter_entry(
-        |entry| {
-            entry.depth() == 0
-                || !(entry.file_type().is_dir()
-                    && entry.file_name().to_string_lossy().starts_with('.'))
-        },
-    );
+    let mut paths = walk_files(root, config);
+    paths.retain(|path| file_kind(path, config.include_images).is_some());
+    if config.treat_hardlinks_as_one {
+        let (folded, aliases) = fold_hardlinks(paths);
+        paths = folded;
+        outcome.aliases = aliases;
+    }
 
-    for entry in walker {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.into_path();
+    for path in paths {
         let Some(kind) = file_kind(&path, config.include_images) else {
             continue;
         };
@@ -1186,5 +1298,69 @@ mod tests {
             find_partial_clips(&[source_entry, clip_entry], &config, &FakeSource::new(128))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn walk_applies_size_depth_hidden_and_exclude_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(root.join(".cache")).unwrap();
+        std::fs::create_dir_all(root.join("exports")).unwrap();
+        std::fs::create_dir_all(root.join(".duplicates")).unwrap();
+        std::fs::write(root.join("small.mp4"), b"x").unwrap();
+        std::fs::write(root.join("big.mp4"), vec![0u8; 2048]).unwrap();
+        std::fs::write(root.join("sub/mid.mp4"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join("sub/deep/deep.mp4"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join(".cache/hidden.mp4"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join("exports/exported.mp4"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join(".duplicates/moved.mp4"), vec![0u8; 1024]).unwrap();
+
+        let config = Config {
+            min_file_size: Some(512),
+            max_file_size: Some(4096),
+            excluded_dirs: vec!["exports".into()],
+            max_depth: Some(2),
+            ..Config::default()
+        };
+        let found = walk_files(&root, &config);
+        let sep = std::path::MAIN_SEPARATOR;
+        let expected: Vec<PathBuf> =
+            vec![root.join("big.mp4"), root.join(format!("sub{sep}mid.mp4"))];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn quarantine_dir_stays_excluded_even_when_hidden_dirs_are_included() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        std::fs::create_dir_all(root.join(".duplicates")).unwrap();
+        std::fs::create_dir_all(root.join(".cache")).unwrap();
+        std::fs::write(root.join(".duplicates/a.mp4"), b"a").unwrap();
+        std::fs::write(root.join(".cache/b.mp4"), b"b").unwrap();
+
+        let config = Config { include_hidden_dirs: true, ..Config::default() };
+        let found = walk_files(&root, &config);
+        assert_eq!(found, vec![root.join(".cache/b.mp4")]);
+    }
+
+    #[test]
+    fn wildcard_patterns_match_full_paths_case_insensitively() {
+        assert!(dir_matches_pattern("C:/media/Exports/clip", "exports*"));
+        assert!(dir_matches_pattern("C:/media/sub/temp_x", "*temp*"));
+        assert!(!dir_matches_pattern("C:/media/sub/clip", "exports"));
+    }
+
+    #[test]
+    fn hardlinks_fold_to_one_representative_with_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("a.mp4");
+        let link = dir.path().join("b.mp4");
+        std::fs::write(&original, b"same").unwrap();
+        std::fs::hard_link(&original, &link).unwrap();
+
+        let (representatives, aliases) = fold_hardlinks(vec![link.clone(), original.clone()]);
+        assert_eq!(representatives, vec![original.clone()]);
+        assert_eq!(aliases.get(&original).unwrap(), &vec![link]);
     }
 }

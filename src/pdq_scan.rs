@@ -4,8 +4,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use walkdir::WalkDir;
-
 use crate::cache::{decide, Cache, CacheDecision, CachedFile};
 use crate::compare::duration_matches;
 use crate::config::Config;
@@ -14,7 +12,7 @@ use crate::group::{connected_components, daisy_chain_split};
 use crate::pdq::{pdq_hash, PdqHash};
 use crate::probe::EntryKind;
 use crate::sample::FrameSource;
-use crate::scan::{content_hash, file_kind, mtime_millis, NearDuplicateGroup};
+use crate::scan::{content_hash, file_kind, mtime_millis, walk_files, NearDuplicateGroup};
 
 const MATRIX_BUDGET_BYTES: u64 = 1 << 30;
 
@@ -40,15 +38,7 @@ pub fn scan_pdq(
     let expected: Vec<f64> = positions.iter().map(|&p| p as f64).collect();
     let mut entries = Vec::new();
 
-    for entry in WalkDir::new(root).follow_links(false) {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.into_path();
+    for path in walk_files(root, config) {
         if file_kind(&path, false) != Some(EntryKind::Video) {
             continue;
         }
