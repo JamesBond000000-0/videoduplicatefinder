@@ -1,3 +1,18 @@
+/// Visual fingerprint used for near-duplicate comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FingerprintKind {
+    /// Legacy grayscale comparison, honoring `use_phashing` / `combine_grayscale_and_phash`.
+    #[default]
+    Gray,
+    PHash,
+    /// Perceptual quantizer hash: grouped by the PDQ pipeline, not the pair comparator.
+    PDQ,
+    AHash,
+    DHash,
+    WHash,
+}
+
 /// Matching configuration, mirroring VDF's defaults.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -9,6 +24,9 @@ pub struct Config {
     pub phash_required_matching_sample_ratio: f32,
     pub use_phashing: bool,
     pub combine_grayscale_and_phash: bool,
+    /// Visual fingerprint for comparison; when not `Gray` it wins over the
+    /// legacy pHash flags above.
+    pub fingerprint: FingerprintKind,
     /// Duration prefilter tolerance in percent (default 20).
     pub percent_duration_difference: f64,
     pub duration_difference_min_seconds: f64,
@@ -60,6 +78,7 @@ impl Default for Config {
             phash_required_matching_sample_ratio: 0.6,
             use_phashing: false,
             combine_grayscale_and_phash: false,
+            fingerprint: FingerprintKind::Gray,
             percent_duration_difference: 20.0,
             duration_difference_min_seconds: 0.0,
             duration_difference_max_seconds: 0.0,
@@ -230,6 +249,17 @@ mod tests {
         config.phash_required_matching_sample_ratio = 0.4;
         assert_eq!(config.required_phash_matches(5), 2);
         assert_eq!(config.required_phash_matches(1), 1);
+    }
+
+    #[test]
+    fn fingerprint_kind_roundtrips_and_defaults_to_gray() {
+        assert_eq!(Config::default().fingerprint, FingerprintKind::Gray);
+        let config = Config { fingerprint: FingerprintKind::DHash, ..Config::default() };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back.fingerprint, FingerprintKind::DHash);
+        // Old settings files without the key still load.
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.fingerprint, FingerprintKind::Gray);
     }
 
     #[test]

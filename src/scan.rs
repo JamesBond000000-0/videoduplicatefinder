@@ -7,8 +7,8 @@ use walkdir::WalkDir;
 
 use crate::audio::fingerprint_from_pcm;
 use crate::cache::{decide, Cache, CacheDecision, CachedFile, CachedSample};
-use crate::compare::{compare, duration_matches, mean_ssim, SampleSet};
-use crate::config::Config;
+use crate::compare::{compare, derived_hashes, duration_matches, mean_ssim, SampleSet};
+use crate::config::{Config, FingerprintKind};
 use crate::fingerprint::{phash, sample_positions, sample_timestamp, verify_gray_scale};
 use crate::group::{connected_components, daisy_chain_split};
 use crate::partial::{
@@ -595,15 +595,27 @@ pub fn compare_entries_with(
 
     let mut pairs: HashMap<(usize, usize), f32> = HashMap::new();
 
-    // Recall-safe candidate reduction for pHash mode: a pair that passes the
-    // sample quorum must have at least one sample within the bit threshold, so
-    // the union of BK-tree neighborhoods over all positions is a superset.
-    let use_phash_only = config.use_phashing && !config.combine_grayscale_and_phash;
-    let candidate_pairs: Option<std::collections::HashSet<(usize, usize)>> = use_phash_only.then(|| {
-        let max_bits = ((1.0 - config.percent / 100.0) * 64.0).floor() as u32;
-        let phashes: Vec<Vec<u64>> = prepared.iter().map(|set| set.phashes.clone()).collect();
-        phash_candidate_pairs(&phashes, max_bits)
-    });
+    // Recall-safe candidate reduction: only while the active fingerprint is a
+    // 64-bit hash the pair comparator actually uses, and rotation-tolerant
+    // matching is off. Grayscale/combined comparison can accept pairs whose
+    // pHash disagrees, and PDQ is grouped elsewhere, so those get no tree. The
+    // rotation flag arrives in Task 8; this is the single place to add it.
+    let rotation_comparison_enabled = false;
+    let reduction_kind = match config.fingerprint {
+        FingerprintKind::PHash
+        | FingerprintKind::AHash
+        | FingerprintKind::DHash
+        | FingerprintKind::WHash => Some(config.fingerprint),
+        FingerprintKind::Gray | FingerprintKind::PDQ => None,
+    };
+    let candidate_pairs: Option<std::collections::HashSet<(usize, usize)>> = reduction_kind
+        .filter(|_| !rotation_comparison_enabled)
+        .map(|kind| {
+            let max_bits = ((1.0 - config.percent / 100.0) * 64.0).floor() as u32;
+            let hashes: Vec<Vec<u64>> =
+                prepared.iter().map(|set| derived_hashes(set, kind)).collect();
+            phash_candidate_pairs(&hashes, max_bits)
+        });
 
     for i in 0..usable.len() {
         for j in i + 1..usable.len() {
@@ -1203,6 +1215,22 @@ mod tests {
             }
         }
         assert!(quorum_pairs > 0, "test data must contain quorum matches");
+    }
+
+    #[test]
+    fn bk_candidate_reduction_follows_the_active_fingerprint() {
+        // Identical gray frames but opposite pHashes: in AHash mode the pair
+        // must survive the candidate reduction, whose tree is built from the
+        // active fingerprint's hashes, not from the stored pHashes.
+        let mut a = entry("a.mp4", 10.0, 128);
+        let mut b = entry("b.mp4", 10.0, 128);
+        a.samples[0].phash = 0;
+        b.samples[0].phash = u64::MAX;
+        let config = Config {
+            fingerprint: crate::config::FingerprintKind::AHash,
+            ..Config::default()
+        };
+        assert_eq!(compare_entries(&[a, b], &config).len(), 1);
     }
 
     #[test]

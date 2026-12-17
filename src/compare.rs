@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, FingerprintKind};
 use crate::fingerprint::{percentage_difference, percentage_difference_masked};
 
 /// Per-entry sampled data used by the comparison functions.
@@ -76,6 +76,20 @@ pub fn compare_phash(a: &[u64], b: &[u64], config: &Config) -> Option<f32> {
     if difference.is_nan() { None } else { Some(difference) }
 }
 
+/// Per-position hashes of a sample set under the selected fingerprint kind.
+pub fn derived_hashes(set: &SampleSet, kind: FingerprintKind) -> Vec<u64> {
+    if kind == FingerprintKind::PHash {
+        return set.phashes.clone();
+    }
+    set.gray
+        .iter()
+        .enumerate()
+        .map(|(i, frame)| {
+            crate::fingerprint::hash_for(kind, frame, set.phashes.get(i).copied().unwrap_or(0))
+        })
+        .collect()
+}
+
 /// Pair verdict: dispatches to grayscale, pHash or combined mode.
 pub fn compare(a: &SampleSet, b: &SampleSet, config: &Config) -> Option<f32> {
     let normal = compare_direction(a, b, config);
@@ -121,6 +135,15 @@ fn flip_sample_set(set: &SampleSet) -> SampleSet {
 }
 
 fn compare_direction(a: &SampleSet, b: &SampleSet, config: &Config) -> Option<f32> {
+    // A non-Gray fingerprint wins over the legacy pHash flags. PDQ pairs are
+    // grouped by the PDQ pipeline, so the pair comparator never handles them.
+    if config.fingerprint != FingerprintKind::Gray {
+        return match config.fingerprint {
+            FingerprintKind::PDQ => None,
+            FingerprintKind::PHash => compare_phash(&a.phashes, &b.phashes, config),
+            kind => compare_phash(&derived_hashes(a, kind), &derived_hashes(b, kind), config),
+        };
+    }
     if config.combine_grayscale_and_phash {
         let gray = compare_gray(&a.gray, &b.gray, config);
         let phash = compare_phash(&a.phashes, &b.phashes, config);
@@ -300,6 +323,31 @@ mod tests {
             phashes: vec![u64::MAX],
         };
         assert!(compare(&a, &b, &config).is_some());
+    }
+
+    #[test]
+    fn fingerprint_kind_selects_the_comparison() {
+        let a = SampleSet { gray: vec![frame(128)], phashes: vec![0] };
+        let b = SampleSet { gray: vec![frame(128)], phashes: vec![u64::MAX] };
+        // pHash disagrees, gray agrees: the selected kind decides.
+        assert_eq!(compare(&a, &b, &Config { fingerprint: FingerprintKind::PHash, ..Config::default() }), None);
+        assert!(compare(&a, &b, &Config { fingerprint: FingerprintKind::Gray, ..Config::default() }).is_some());
+    }
+
+    #[test]
+    fn pdq_kind_is_not_handled_by_the_pair_comparator() {
+        let a = SampleSet { gray: vec![frame(1)], phashes: vec![1] };
+        let config = Config { fingerprint: FingerprintKind::PDQ, ..Config::default() };
+        assert_eq!(compare(&a, &a, &config), None);
+    }
+
+    #[test]
+    fn ahash_mode_compares_ahash_not_phash() {
+        let img = vec![128u8; crate::fingerprint::GRAY_LEN];
+        let a = SampleSet { gray: vec![img.clone()], phashes: vec![0] };
+        let b = SampleSet { gray: vec![img], phashes: vec![u64::MAX] };
+        let config = Config { fingerprint: FingerprintKind::AHash, ..Config::default() };
+        assert_eq!(compare(&a, &b, &config), Some(0.0));
     }
 
     #[test]
