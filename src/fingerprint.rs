@@ -214,6 +214,114 @@ pub fn phash(gray: &[u8]) -> u64 {
     hash
 }
 
+/// 64-bit average hash (aHash) of a 32x32 gray frame: the frame is reduced to
+/// an 8x8 grid of 4x4 block means and a bit is set for every block mean above
+/// the mean of the 64 block values (row-major, bit i = i-th block).
+///
+/// # Panics
+/// When `gray` is not exactly 1024 bytes.
+pub fn ahash(gray: &[u8]) -> u64 {
+    const N: usize = GRAY_SIDE;
+    const BLOCK: usize = N / 8;
+
+    assert_eq!(gray.len(), GRAY_LEN, "expected 32x32=1024 bytes");
+
+    let mut means = [0f32; 64];
+    let mut total = 0f32;
+    for by in 0..8 {
+        for bx in 0..8 {
+            let mut sum = 0u32;
+            for y in 0..BLOCK {
+                for x in 0..BLOCK {
+                    sum += gray[(by * BLOCK + y) * N + bx * BLOCK + x] as u32;
+                }
+            }
+            let mean = sum as f32 / (BLOCK * BLOCK) as f32;
+            means[by * 8 + bx] = mean;
+            total += mean;
+        }
+    }
+    let average = total / 64.0;
+
+    let mut hash = 0u64;
+    for (i, &mean) in means.iter().enumerate() {
+        if mean > average {
+            hash |= 1u64 << i;
+        }
+    }
+    hash
+}
+
+/// 64-bit difference hash (dHash) of a 32x32 gray frame: on an 8x8 grid of
+/// samples, a bit is set when the left sample is brighter than its right
+/// neighbour (row-major, bit i = (y, x) with i = y * 8 + x).
+///
+/// # Panics
+/// When `gray` is not exactly 1024 bytes.
+pub fn dhash(gray: &[u8]) -> u64 {
+    const N: usize = GRAY_SIDE;
+
+    assert_eq!(gray.len(), GRAY_LEN, "expected 32x32=1024 bytes");
+
+    let sample = |x: usize, y: usize| -> u8 {
+        let sx = (x as f32 * 31.0 / 8.0).round() as usize;
+        let sy = (y as f32 * 31.0 / 7.0).round() as usize;
+        gray[sy * N + sx]
+    };
+
+    let mut hash = 0u64;
+    for y in 0..8 {
+        for x in 0..8 {
+            if sample(x, y) > sample(x + 1, y) {
+                hash |= 1u64 << (y * 8 + x);
+            }
+        }
+    }
+    hash
+}
+
+/// 64-bit wavelet hash (wHash) of a 32x32 gray frame: two levels of 2D Haar
+/// low-pass filtering leave an 8x8 block of coefficients, and a bit is set for
+/// every coefficient above their median (row-major, bit i = i-th coefficient).
+///
+/// # Panics
+/// When `gray` is not exactly 1024 bytes.
+pub fn whash(gray: &[u8]) -> u64 {
+    const N: usize = GRAY_SIDE;
+
+    assert_eq!(gray.len(), GRAY_LEN, "expected 32x32=1024 bytes");
+
+    let mut current: Vec<f32> = gray.iter().map(|&v| v as f32).collect();
+    let mut side = N;
+    for _ in 0..2 {
+        let half = side / 2;
+        let mut next = vec![0f32; half * half];
+        for y in 0..half {
+            for x in 0..half {
+                let top_left = current[(2 * y) * side + 2 * x];
+                let top_right = current[(2 * y) * side + 2 * x + 1];
+                let bottom_left = current[(2 * y + 1) * side + 2 * x];
+                let bottom_right = current[(2 * y + 1) * side + 2 * x + 1];
+                next[y * half + x] = (top_left + top_right + bottom_left + bottom_right) * 0.25;
+            }
+        }
+        current = next;
+        side = half;
+    }
+
+    let mut sorted = current.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = (sorted[31] + sorted[32]) * 0.5;
+
+    let mut hash = 0u64;
+    for (i, &value) in current.iter().enumerate() {
+        if value > median {
+            hash |= 1u64 << i;
+        }
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,5 +673,60 @@ mod tests {
             let distance = (actual ^ expected).count_ones();
             assert!(distance <= 2, "frame {i}: hamming {distance} exceeds 2-bit tolerance");
         }
+    }
+
+    // ---- 64-bit hash variants: aHash / dHash / wHash ----
+
+    #[test]
+    fn new_hashes_are_stable_and_length_checked() {
+        let frame: Vec<u8> = (0..GRAY_LEN).map(|i| (i % 251) as u8).collect();
+        for hash in [ahash, dhash, whash] {
+            assert_eq!(hash(&frame), hash(&frame));
+        }
+    }
+
+    #[test]
+    fn flat_frame_has_zero_ahash() {
+        // No block is above the mean when every pixel is equal.
+        assert_eq!(ahash(&[128u8; GRAY_LEN]), 0);
+    }
+
+    #[test]
+    fn horizontal_gradient_is_all_zero_for_dhash() {
+        // dhash bit = left sample > right sample: a rising gradient never sets it.
+        let mut frame = vec![0u8; GRAY_LEN];
+        for y in 0..32 {
+            for x in 0..32 {
+                frame[y * 32 + x] = x as u8;
+            }
+        }
+        assert_eq!(dhash(&frame), 0);
+    }
+
+    #[test]
+    fn ahash_of_a_gradient_has_half_the_bits_set() {
+        let mut frame = vec![0u8; GRAY_LEN];
+        for y in 0..32 {
+            for x in 0..32 {
+                frame[y * 32 + x] = x as u8;
+            }
+        }
+        // 8 columns of block means span 4..28: half are above the mean.
+        assert_eq!(ahash(&frame).count_ones(), 32);
+    }
+
+    #[test]
+    fn inverted_frame_differs_for_every_hash() {
+        let frame: Vec<u8> = (0..GRAY_LEN).map(|i| ((i * 7) % 251) as u8).collect();
+        let inverted: Vec<u8> = frame.iter().map(|v| 255 - v).collect();
+        for hash in [ahash, dhash, whash] {
+            assert!( (hash(&frame) ^ hash(&inverted)).count_ones() > 20 );
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn ahash_rejects_wrong_length() {
+        ahash(&[0u8; 512]);
     }
 }
