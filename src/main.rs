@@ -145,8 +145,12 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match videoduplicate::pdq_scan::scan_pdq(&root, &config, &mut cache, &source) {
-                Ok(entries) => {
+            match videoduplicate::pdq_scan::scan_pdq_collect(&root, &config, &mut cache, &source) {
+                Ok(outcome) => {
+                    for (path, message) in &outcome.errors {
+                        eprintln!("warning: PDQ scan skipped {}: {message}", path.display());
+                    }
+                    let entries = outcome.entries;
                     let groups = videoduplicate::pdq_scan::compare_pdq_entries(&entries, &config);
                     println!("{} media file(s) analyzed with PDQ", entries.len());
                     if groups.is_empty() {

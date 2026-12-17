@@ -50,6 +50,21 @@ impl CachedFile {
     }
 }
 
+/// Cached PDQ identity of one file, kept apart from the gray `files` row so
+/// the two fingerprint pipelines never clobber each other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdqFileState {
+    pub path: String,
+    pub size: u64,
+    /// Modification time in milliseconds since the Unix epoch.
+    pub mtime: i64,
+    pub content_hash: Option<String>,
+    pub duration: f64,
+    pub algorithm: u32,
+    pub version: u32,
+    pub thumbnail_count: u32,
+}
+
 /// One cached sampled frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CachedSample {
@@ -146,6 +161,16 @@ CREATE TABLE IF NOT EXISTS pdq_samples(
     hash BLOB NOT NULL,
     PRIMARY KEY(path, position)
 );
+CREATE TABLE IF NOT EXISTS pdq_files(
+    path TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    content_hash TEXT,
+    duration REAL NOT NULL DEFAULT 0,
+    algorithm INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 0,
+    thumbnail_count INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS thumbnails(
     path TEXT NOT NULL,
     mtime INTEGER NOT NULL,
@@ -196,6 +221,19 @@ fn row_to_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFile> {
         bitrate: row.get::<_, Option<i64>>(13)?.map(|value| value as u64),
         codec: row.get(14)?,
         fps: row.get(15)?,
+    })
+}
+
+fn row_to_pdq_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<PdqFileState> {
+    Ok(PdqFileState {
+        path: row.get(0)?,
+        size: row.get::<_, i64>(1)? as u64,
+        mtime: row.get(2)?,
+        content_hash: row.get(3)?,
+        duration: row.get(4)?,
+        algorithm: row.get::<_, i64>(5)? as u32,
+        version: row.get::<_, i64>(6)? as u32,
+        thumbnail_count: row.get::<_, i64>(7)? as u32,
     })
 }
 
@@ -321,6 +359,7 @@ impl Cache {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM samples WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM pdq_samples WHERE path = ?1", [path])?;
+        tx.execute("DELETE FROM pdq_files WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM thumbnails WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
         tx.commit()
@@ -443,6 +482,7 @@ impl Cache {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM samples", [])?;
         tx.execute("DELETE FROM pdq_samples", [])?;
+        tx.execute("DELETE FROM pdq_files", [])?;
         tx.execute("DELETE FROM thumbnails", [])?;
         tx.execute("DELETE FROM files", [])?;
         tx.commit()
@@ -486,6 +526,49 @@ impl Cache {
             Ok((position, hash))
         })?;
         rows.collect()
+    }
+
+    /// Cached PDQ identity of `path`, if the PDQ pipeline has seen it.
+    pub fn get_pdq_file(&self, path: &str) -> rusqlite::Result<Option<PdqFileState>> {
+        self.conn
+            .query_row(
+                "SELECT path, size, mtime, content_hash, duration, algorithm, version, thumbnail_count
+                 FROM pdq_files WHERE path = ?1",
+                [path],
+                row_to_pdq_file,
+            )
+            .map(Some)
+            .or_else(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+    }
+
+    /// Stores (or replaces) the PDQ identity of one file.
+    pub fn upsert_pdq_file(&self, state: &PdqFileState) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO pdq_files(path, size, mtime, content_hash, duration, algorithm, version, thumbnail_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(path) DO UPDATE SET
+               size = excluded.size,
+               mtime = excluded.mtime,
+               content_hash = excluded.content_hash,
+               duration = excluded.duration,
+               algorithm = excluded.algorithm,
+               version = excluded.version,
+               thumbnail_count = excluded.thumbnail_count",
+            rusqlite::params![
+                state.path,
+                state.size as i64,
+                state.mtime,
+                state.content_hash,
+                state.duration,
+                state.algorithm,
+                state.version,
+                state.thumbnail_count,
+            ],
+        )?;
+        Ok(())
     }
 
     /// Cached thumbnail for exactly this file state and timestamp, if present.
@@ -884,6 +967,18 @@ mod tests {
         assert_eq!(cache.get_pdq_samples("a.mp4").unwrap(), vec![(0.5, [9, 9, 9, 9])]);
         cache.delete_file("a.mp4").unwrap();
         assert!(cache.get_pdq_samples("a.mp4").unwrap().is_empty());
+    }
+
+    #[test]
+    fn pdq_state_roundtrips_and_is_deleted_with_the_file() {
+        let (_dir, cache) = temp_cache();
+        let state = PdqFileState { path: "a.mp4".into(), size: 10, mtime: 1, content_hash: Some("h".into()),
+            duration: 2.0, algorithm: 2, version: 1, thumbnail_count: 3 };
+        assert_eq!(cache.get_pdq_file("a.mp4").unwrap(), None);
+        cache.upsert_pdq_file(&state).unwrap();
+        assert_eq!(cache.get_pdq_file("a.mp4").unwrap(), Some(state));
+        cache.delete_file("a.mp4").unwrap();
+        assert_eq!(cache.get_pdq_file("a.mp4").unwrap(), None);
     }
 
     #[test]
