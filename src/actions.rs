@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::quarantine::{move_file, move_to_quarantine_if_unchanged};
 use crate::scan::{mtime_millis, NearDuplicateGroup};
+use crate::selection::is_under_any;
 
 /// What should happen to one planned file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +43,8 @@ pub struct ActionReport {
 ///
 /// Every keeper is protected - `keepers[i]`, or the group's first path when
 /// there is none - even when the same path is a duplicate in another group.
-/// Only selected, unprotected paths are planned, each path at most once.
+/// Only selected, unprotected paths are planned, each path at most once; paths
+/// under `protected_folders` (originals) are never planned.
 /// `facts` maps a path to its scanned `(size, mtime)`; unknown paths get
 /// `(0, 0)`. Actions are sorted by path.
 pub fn plan(
@@ -51,6 +53,7 @@ pub fn plan(
     selected: &HashSet<PathBuf>,
     action: FileAction,
     facts: &HashMap<PathBuf, (u64, i64)>,
+    protected_folders: &[PathBuf],
 ) -> ActionPlan {
     let protected: HashSet<PathBuf> = groups
         .iter()
@@ -68,7 +71,11 @@ pub fn plan(
     let mut actions = Vec::new();
     for group in groups {
         for path in &group.paths {
-            if !selected.contains(path) || protected.contains(path) || !seen.insert(path.clone()) {
+            if !selected.contains(path)
+                || protected.contains(path)
+                || is_under_any(path, protected_folders)
+                || !seen.insert(path.clone())
+            {
                 continue;
             }
             let (size, mtime) = facts.get(path).copied().unwrap_or((0, 0));
@@ -155,7 +162,7 @@ mod tests {
         let selected: HashSet<PathBuf> = ["a", "b", "c"].into_iter().map(PathBuf::from).collect();
         let facts = ["a", "b", "c"].into_iter().map(|p| (PathBuf::from(p), (10, 1))).collect();
 
-        let plan = plan(&groups, &keepers, &selected, FileAction::MoveToQuarantine, &facts);
+        let plan = plan(&groups, &keepers, &selected, FileAction::MoveToQuarantine, &facts, &[]);
         // a is a keeper, b is a keeper of the second group: only c is planned.
         assert_eq!(plan.actions.iter().map(|a| a.path.clone()).collect::<Vec<_>>(), vec![PathBuf::from("c")]);
         assert_eq!(plan.reclaimed_bytes, 10);
@@ -241,7 +248,7 @@ mod tests {
         let selected: HashSet<PathBuf> = ["a", "b"].into_iter().map(PathBuf::from).collect();
         let facts = HashMap::new();
 
-        let plan = plan(&groups, &keepers, &selected, FileAction::Delete, &facts);
+        let plan = plan(&groups, &keepers, &selected, FileAction::Delete, &facts, &[]);
 
         assert_eq!(plan.actions.len(), 1);
         assert_eq!(plan.actions[0].path, PathBuf::from("b"));
@@ -257,11 +264,37 @@ mod tests {
         let selected: HashSet<PathBuf> = ["c", "a"].into_iter().map(PathBuf::from).collect();
         let facts = HashMap::new();
 
-        let plan = plan(&groups, &keepers, &selected, FileAction::Trash, &facts);
+        let plan = plan(&groups, &keepers, &selected, FileAction::Trash, &facts, &[]);
 
         assert_eq!(plan.actions.iter().map(|a| a.path.clone()).collect::<Vec<_>>(),
                    vec![PathBuf::from("a"), PathBuf::from("c")]);
         assert!(plan.actions.iter().all(|a| a.action == FileAction::Trash));
+    }
+
+    #[test]
+    fn plan_never_touches_protected_paths() {
+        let groups = [NearDuplicateGroup { paths: vec!["backup/a".into(), "work/a".into()], difference: 0.0 }];
+        let selected: HashSet<PathBuf> = groups[0].paths.iter().cloned().collect();
+        let facts: HashMap<PathBuf, (u64, i64)> = groups[0].paths.iter().map(|p| (p.clone(), (10, 1))).collect();
+        let plan = plan(&groups, &[None], &selected, FileAction::MoveToQuarantine, &facts, &[PathBuf::from("backup")]);
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].path, PathBuf::from("work/a"));
+    }
+
+    #[test]
+    fn plan_skips_protected_paths_even_when_not_the_keeper() {
+        let groups = [group(&["work/a", "backup/a"])];
+        let selected: HashSet<PathBuf> = groups[0].paths.iter().cloned().collect();
+        let facts = HashMap::new();
+        let plan = plan(
+            &groups,
+            &[Some(PathBuf::from("work/a"))],
+            &selected,
+            FileAction::Delete,
+            &facts,
+            &[PathBuf::from("backup")],
+        );
+        assert!(plan.actions.is_empty());
     }
 
     #[test]

@@ -31,7 +31,8 @@ use videoduplicate::scan::compare_entries_with_ai;
 #[cfg(not(feature = "onnx"))]
 use videoduplicate::scan::compare_entries_with;
 use videoduplicate::selection::{
-    effective_keeper, movable_paths_for, pair_allowed_by_reference, select_all_but,
+    effective_keeper_protected, is_under_any, movable_paths_protected, pair_allowed_by_reference,
+    select_all_but,
 };
 use videoduplicate::session::SessionData;
 use videoduplicate::settings::{GuiSettings, LoadedSettings, SETTINGS_FILE_NAME};
@@ -450,12 +451,14 @@ impl KeeperMemo {
 
 /// Effective keeper and best-quality member of every group. Facts come from
 /// `entries_by_path` (a missing entry ranks as unknown), never from a scan of
-/// the whole entry list per member.
+/// the whole entry list per member. Members under `originals` win the keeper
+/// choice.
 pub(crate) fn resolve_keepers(
     groups: &[NearDuplicateGroup],
     keepers: &HashMap<usize, PathBuf>,
     entries_by_path: &HashMap<&Path, &ScannedEntry>,
     criteria: &QualityCriteria,
+    originals: &[PathBuf],
 ) -> (Vec<Option<PathBuf>>, Vec<Option<usize>>) {
     let mut effective = Vec::with_capacity(groups.len());
     let mut best = Vec::with_capacity(groups.len());
@@ -470,11 +473,12 @@ pub(crate) fn resolve_keepers(
                     .unwrap_or_default()
             })
             .collect();
-        effective.push(effective_keeper(
+        effective.push(effective_keeper_protected(
             &group.paths,
             &facts,
             criteria,
             keepers.get(&index).map(PathBuf::as_path),
+            originals,
         ));
         best.push(criteria.best_index(&facts));
     }
@@ -577,6 +581,11 @@ pub struct GuiApp {
     /// Per-member pan in UV units, clamped by `clamp_pan`.
     pub(crate) compare_pan: HashMap<PathBuf, egui::Vec2>,
     pub(crate) compare_show_diff: bool,
+}
+
+/// Hardlink replace is refused when either side is an original, unless forced.
+fn hardlink_allowed(keeper: &Path, member: &Path, originals: &[PathBuf], force: bool) -> bool {
+    force || !(is_under_any(keeper, originals) || is_under_any(member, originals))
 }
 
 impl GuiApp {
@@ -1051,6 +1060,7 @@ impl GuiApp {
             &self.selected,
             FileAction::MoveToQuarantine,
             &facts,
+            &self.config.originals_folders,
         );
         if plan.actions.is_empty() {
             self.status = "Nothing to move: every group keeps at least one file.".to_string();
@@ -1119,6 +1129,7 @@ impl GuiApp {
             &self.selected,
             self.cleanup_action.clone(),
             &self.entry_facts(),
+            &self.config.originals_folders,
         );
         without_reference_actions(plan, &self.config.reference_folders)
     }
@@ -1348,6 +1359,18 @@ impl GuiApp {
 
     fn execute_hardlink(&mut self, keeper: &Path, member: &Path) {
         self.pending_hardlink = None;
+        if !hardlink_allowed(
+            keeper,
+            member,
+            &self.config.originals_folders,
+            self.config.force_hardlink,
+        ) {
+            self.status = format!(
+                "Refusing to replace {} with a hardlink: it is inside an originals folder. Enable force hardlink to override.",
+                member.display()
+            );
+            return;
+        }
         let result = if self.config.force_hardlink {
             replace_with_hardlink_force(keeper, member)
         } else {
@@ -1478,8 +1501,13 @@ impl GuiApp {
             return;
         }
         let entries_by_path = entries_by_path(&self.entries);
-        let (effective, best) =
-            resolve_keepers(&self.groups, &self.keepers, &entries_by_path, &criteria);
+        let (effective, best) = resolve_keepers(
+            &self.groups,
+            &self.keepers,
+            &entries_by_path,
+            &criteria,
+            &self.config.originals_folders,
+        );
         self.keeper_memo.store(criteria, effective, best);
     }
 
@@ -1770,8 +1798,12 @@ impl eframe::App for GuiApp {
 
         if self.confirm_move {
             self.refresh_keeper_memo();
-            let movable =
-                movable_paths_for(&self.groups, &self.selected, self.keeper_memo.effective());
+            let movable = movable_paths_protected(
+                &self.groups,
+                &self.selected,
+                self.keeper_memo.effective(),
+                &self.config.originals_folders,
+            );
             let mut open = true;
             egui::Window::new("Move to quarantine?")
                 .collapsible(false)
@@ -2108,7 +2140,7 @@ mod tests {
             (PathBuf::from("C:/library/b.mp4"), (10, 1)),
             (PathBuf::from("C:/downloads/c.mp4"), (20, 1)),
         ]);
-        let plan = actions::plan(&groups, &keepers, &selected, FileAction::Delete, &facts);
+        let plan = actions::plan(&groups, &keepers, &selected, FileAction::Delete, &facts, &[]);
         assert!(
             plan.actions
                 .iter()
@@ -2142,6 +2174,7 @@ mod tests {
             &selected,
             FileAction::MoveToQuarantine,
             &facts,
+            &[],
         );
         let fresh = actions::plan(
             &groups,
@@ -2149,6 +2182,7 @@ mod tests {
             &selected,
             FileAction::MoveToQuarantine,
             &facts,
+            &[],
         );
         // The keeper move swapped which file is the cleanup target.
         assert_eq!(preview.actions[0].path, PathBuf::from("b.mp4"));
@@ -2205,14 +2239,43 @@ mod tests {
         let criteria = QualityCriteria::default();
 
         let (effective, best) =
-            resolve_keepers(&groups, &HashMap::new(), &by_path, &criteria);
+            resolve_keepers(&groups, &HashMap::new(), &by_path, &criteria, &[]);
         assert_eq!(effective, vec![Some(PathBuf::from("high.mp4"))]);
         assert_eq!(best, vec![Some(1)]);
 
         // An explicit keeper overrides the quality pick.
         let keepers = HashMap::from([(0, PathBuf::from("low.mp4"))]);
-        let (effective, _) = resolve_keepers(&groups, &keepers, &by_path, &criteria);
+        let (effective, _) = resolve_keepers(&groups, &keepers, &by_path, &criteria, &[]);
         assert_eq!(effective, vec![Some(PathBuf::from("low.mp4"))]);
+    }
+
+    #[test]
+    fn hardlink_replace_refuses_originals_unless_forced() {
+        let originals = [PathBuf::from("backup")];
+        assert!(!hardlink_allowed(
+            Path::new("backup/a.mp4"),
+            Path::new("work/a.mp4"),
+            &originals,
+            false
+        ));
+        assert!(!hardlink_allowed(
+            Path::new("work/a.mp4"),
+            Path::new("backup/a.mp4"),
+            &originals,
+            false
+        ));
+        assert!(hardlink_allowed(
+            Path::new("work/a.mp4"),
+            Path::new("work/b.mp4"),
+            &originals,
+            false
+        ));
+        assert!(hardlink_allowed(
+            Path::new("backup/a.mp4"),
+            Path::new("work/a.mp4"),
+            &originals,
+            true
+        ));
     }
 
     #[test]

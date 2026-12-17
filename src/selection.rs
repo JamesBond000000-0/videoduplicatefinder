@@ -55,17 +55,29 @@ fn group_keeper<'a>(
         .or_else(|| paths.first().map(|path| path.as_path()))
 }
 
+/// Whether `path` is inside one of the protected folders.
+pub fn is_under_any(path: &std::path::Path, folders: &[std::path::PathBuf]) -> bool {
+    folders.iter().any(|folder| path.starts_with(folder))
+}
+
 /// Picks the keeper of one group: an explicit choice that is still a member
-/// wins, otherwise the best-quality member, otherwise the first path.
-pub fn effective_keeper(
+/// wins, then the first member under an originals folder (folders in order,
+/// paths sorted), then the best-quality member, then the first path.
+pub fn effective_keeper_protected(
     paths: &[std::path::PathBuf],
     facts: &[crate::quality::MediaFacts],
     criteria: &crate::quality::QualityCriteria,
     explicit: Option<&std::path::Path>,
+    protected: &[std::path::PathBuf],
 ) -> Option<std::path::PathBuf> {
     if let Some(explicit) = explicit {
         if paths.iter().any(|path| path == explicit) {
             return Some(explicit.to_path_buf());
+        }
+    }
+    for folder in protected {
+        if let Some(path) = paths.iter().filter(|path| path.starts_with(folder)).min() {
+            return Some(path.clone());
         }
     }
     if let Some(index) = criteria.best_index(facts) {
@@ -74,6 +86,47 @@ pub fn effective_keeper(
         }
     }
     paths.first().cloned()
+}
+
+/// Picks the keeper of one group: an explicit choice that is still a member
+/// wins, otherwise the best-quality member, otherwise the first path.
+pub fn effective_keeper(
+    paths: &[std::path::PathBuf],
+    facts: &[crate::quality::MediaFacts],
+    criteria: &crate::quality::QualityCriteria,
+    explicit: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    effective_keeper_protected(paths, facts, criteria, explicit, &[])
+}
+
+/// Selected paths that may be moved while every group keeps its keeper.
+///
+/// A group without an explicit keeper protects its first member, so a full
+/// selection never empties a group. Paths under `protected` folders are never
+/// movable.
+pub fn movable_paths_protected(
+    groups: &[NearDuplicateGroup],
+    selected: &std::collections::HashSet<std::path::PathBuf>,
+    keepers: &[Option<std::path::PathBuf>],
+    protected: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let mut movable = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        let keeper = group_keeper(
+            &group.paths,
+            keepers.get(index).and_then(|keeper| keeper.as_deref()),
+        );
+        for path in &group.paths {
+            if selected.contains(path)
+                && Some(path.as_path()) != keeper
+                && !is_under_any(path, protected)
+            {
+                movable.push(path.clone());
+            }
+        }
+    }
+    movable.sort();
+    movable
 }
 
 /// Selected paths that may be moved while every group keeps its keeper.
@@ -85,20 +138,7 @@ pub fn movable_paths_for(
     selected: &std::collections::HashSet<std::path::PathBuf>,
     keepers: &[Option<std::path::PathBuf>],
 ) -> Vec<std::path::PathBuf> {
-    let mut movable = Vec::new();
-    for (index, group) in groups.iter().enumerate() {
-        let keeper = group_keeper(
-            &group.paths,
-            keepers.get(index).and_then(|keeper| keeper.as_deref()),
-        );
-        for path in &group.paths {
-            if selected.contains(path) && Some(path.as_path()) != keeper {
-                movable.push(path.clone());
-            }
-        }
-    }
-    movable.sort();
-    movable
+    movable_paths_protected(groups, selected, keepers, &[])
 }
 
 /// Selects every member except the keeper of each group (explicit keeper,
@@ -276,6 +316,37 @@ mod tests {
         assert_eq!(
             movable_paths_for(&groups, &selected(&["a.mp4", "b.mp4"]), &keepers),
             vec![PathBuf::from("b.mp4")]
+        );
+    }
+
+    #[test]
+    fn originals_win_the_keeper_choice() {
+        let paths = vec![PathBuf::from("work/a.mp4"), PathBuf::from("backup/a.mp4")];
+        let facts = vec![MediaFacts::default(), MediaFacts::default()];
+        let originals = vec![PathBuf::from("backup")];
+        assert_eq!(
+            effective_keeper_protected(&paths, &facts, &QualityCriteria::default(), None, &originals),
+            Some(PathBuf::from("backup/a.mp4"))
+        );
+    }
+
+    #[test]
+    fn originals_are_never_movable() {
+        let groups = [NearDuplicateGroup { paths: vec!["backup/a".into(), "work/a".into()], difference: 0.0 }];
+        let selected: HashSet<PathBuf> = groups[0].paths.iter().cloned().collect();
+        let originals = vec![PathBuf::from("backup")];
+        let movable = movable_paths_protected(&groups, &selected, &[None], &originals);
+        assert_eq!(movable, vec![PathBuf::from("work/a")]);
+    }
+
+    #[test]
+    fn originals_are_never_movable_even_when_not_the_keeper() {
+        let groups = [group(&["work/a", "backup/a"])];
+        let keepers = [Some(PathBuf::from("work/a"))];
+        let all = selected(&["work/a", "backup/a"]);
+        assert_eq!(
+            movable_paths_protected(&groups, &all, &keepers, &[PathBuf::from("backup")]),
+            Vec::<PathBuf>::new()
         );
     }
 

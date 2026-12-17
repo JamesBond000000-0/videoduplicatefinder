@@ -290,7 +290,14 @@ fn main() -> ExitCode {
                         Err(err) => eprintln!("warning: cannot read {}: {err}", path.display()),
                     }
                 }
-                let action_plan = plan(&near_groups, &[], &selected, action, &facts);
+                let action_plan = plan(
+                    &near_groups,
+                    &[],
+                    &selected,
+                    action,
+                    &facts,
+                    &config.originals_folders,
+                );
                 if action_plan.actions.is_empty() {
                     println!("\nNothing to do.");
                     return ExitCode::SUCCESS;
