@@ -118,6 +118,14 @@ pub struct Config {
     pub partial_clip_similarity_threshold: f32,
     pub partial_clip_require_visual_match: bool,
     pub partial_clip_visual_threshold: f32,
+    /// Minimum tag similarity (0-1) for the music mode.
+    pub music_tag_threshold: f32,
+    /// Minimum audio-content similarity (0-1) when `music_compare_content` is on.
+    pub music_content_threshold: f32,
+    /// Duration prefilter tolerance of the music mode, in percent.
+    pub music_duration_tolerance_percent: f64,
+    /// Music mode: compare audio content in addition to tags.
+    pub music_compare_content: bool,
     /// Also compare horizontally mirrored frames (rotation/flip tolerance).
     pub compare_horizontally_flipped: bool,
     /// Also compare frames rotated by 90/180/270 degrees.
@@ -178,6 +186,10 @@ impl Default for Config {
             partial_clip_similarity_threshold: 0.80,
             partial_clip_require_visual_match: true,
             partial_clip_visual_threshold: 0.85,
+            music_tag_threshold: 0.85,
+            music_content_threshold: 0.80,
+            music_duration_tolerance_percent: 5.0,
+            music_compare_content: false,
             compare_horizontally_flipped: false,
             compare_rotated: false,
             use_ssim_confirmation: false,
@@ -437,5 +449,17 @@ mod tests {
         assert_eq!(Config { hash_side: 20, ..Config::default() }.effective_hash_side(), 16);
         assert_eq!(Config { hash_side: 100, ..Config::default() }.effective_hash_side(), 32);
         assert_eq!(Config::default().effective_hash_side(), 8);
+    }
+
+    #[test]
+    fn music_thresholds_have_defaults_and_old_settings_still_load() {
+        let config = Config::default();
+        assert_eq!(config.music_tag_threshold, 0.85);
+        assert_eq!(config.music_content_threshold, 0.80);
+        assert_eq!(config.music_duration_tolerance_percent, 5.0);
+        assert!(!config.music_compare_content);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.music_tag_threshold, 0.85);
+        assert_eq!(old.music_duration_tolerance_percent, 5.0);
     }
 }

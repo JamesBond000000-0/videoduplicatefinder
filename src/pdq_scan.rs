@@ -455,6 +455,7 @@ mod tests {
                 duration_seconds: 10.0,
                 bitrate_bps: None,
                 streams: Vec::new(),
+                tags: Default::default(),
             })
         }
 

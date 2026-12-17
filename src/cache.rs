@@ -65,6 +65,21 @@ pub struct PdqFileState {
     pub thumbnail_count: u32,
 }
 
+/// Cached music metadata and audio fingerprint of one file, keyed by path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MusicFileState {
+    pub path: String,
+    pub size: u64,
+    /// Modification time in milliseconds since the Unix epoch.
+    pub mtime: i64,
+    pub content_hash: Option<String>,
+    pub duration: f64,
+    /// Raw lowercase ffprobe tags.
+    pub tags: std::collections::BTreeMap<String, String>,
+    /// Chromaprint-style audio fingerprint, when content comparison ran.
+    pub audio_fingerprint: Option<Vec<u32>>,
+}
+
 /// One cached sampled frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CachedSample {
@@ -103,16 +118,32 @@ pub fn decide(
     mtime: i64,
     current_hash: impl FnOnce() -> Option<String>,
 ) -> CacheDecision {
-    let Some(cached) = cached else {
+    decide_identity(
+        cached.map(|entry| (entry.size, entry.mtime, entry.content_hash.as_deref())),
+        size,
+        mtime,
+        current_hash,
+    )
+}
+
+/// [`decide`] over raw identity fields, for cache rows with their own type
+/// (PDQ, music) that still follow the same size/mtime/hash validation order.
+pub(crate) fn decide_identity(
+    cached: Option<(u64, i64, Option<&str>)>,
+    size: u64,
+    mtime: i64,
+    current_hash: impl FnOnce() -> Option<String>,
+) -> CacheDecision {
+    let Some((cached_size, cached_mtime, cached_hash)) = cached else {
         return CacheDecision::Resample;
     };
-    if cached.size != size {
+    if cached_size != size {
         return CacheDecision::Resample;
     }
-    if cached.mtime == mtime {
+    if cached_mtime == mtime {
         return CacheDecision::Reuse;
     }
-    match cached.content_hash.as_deref() {
+    match cached_hash {
         Some(stored) if current_hash().as_deref() == Some(stored) => CacheDecision::KeepAnalysis,
         _ => CacheDecision::Resample,
     }
@@ -171,6 +202,15 @@ CREATE TABLE IF NOT EXISTS pdq_files(
     algorithm INTEGER NOT NULL DEFAULT 0,
     version INTEGER NOT NULL DEFAULT 0,
     thumbnail_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS music_files(
+    path TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    content_hash TEXT,
+    duration REAL NOT NULL DEFAULT 0,
+    tags TEXT,
+    audio_fp BLOB
 );
 CREATE TABLE IF NOT EXISTS thumbnails(
     path TEXT NOT NULL,
@@ -264,6 +304,30 @@ fn row_to_pdq_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<PdqFileState> {
         algorithm: row.get::<_, i64>(5)? as u32,
         version: row.get::<_, i64>(6)? as u32,
         thumbnail_count: row.get::<_, i64>(7)? as u32,
+    })
+}
+
+/// Tags are stored as one JSON object so unknown keys survive untouched.
+fn encode_tags(tags: &std::collections::BTreeMap<String, String>) -> String {
+    serde_json::to_string(tags).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn decode_tags(text: Option<String>) -> std::collections::BTreeMap<String, String> {
+    text.and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn row_to_music_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<MusicFileState> {
+    Ok(MusicFileState {
+        path: row.get(0)?,
+        size: row.get::<_, i64>(1)? as u64,
+        mtime: row.get(2)?,
+        content_hash: row.get(3)?,
+        duration: row.get(4)?,
+        tags: decode_tags(row.get(5)?),
+        audio_fingerprint: row
+            .get::<_, Option<Vec<u8>>>(6)?
+            .map(|bytes| decode_words(&bytes)),
     })
 }
 
@@ -422,6 +486,7 @@ impl Cache {
         tx.execute("DELETE FROM samples WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM pdq_samples WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM pdq_files WHERE path = ?1", [path])?;
+        tx.execute("DELETE FROM music_files WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM thumbnails WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM ai_embeddings WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
@@ -608,6 +673,7 @@ impl Cache {
         tx.execute("DELETE FROM samples", [])?;
         tx.execute("DELETE FROM pdq_samples", [])?;
         tx.execute("DELETE FROM pdq_files", [])?;
+        tx.execute("DELETE FROM music_files", [])?;
         tx.execute("DELETE FROM thumbnails", [])?;
         tx.execute("DELETE FROM ai_embeddings", [])?;
         tx.execute("DELETE FROM files", [])?;
@@ -722,6 +788,47 @@ impl Cache {
                 state.algorithm,
                 state.version,
                 state.thumbnail_count,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Cached music state of `path`, if the music mode has seen it.
+    pub fn get_music_file(&self, path: &str) -> rusqlite::Result<Option<MusicFileState>> {
+        self.conn
+            .query_row(
+                "SELECT path, size, mtime, content_hash, duration, tags, audio_fp
+                 FROM music_files WHERE path = ?1",
+                [path],
+                row_to_music_file,
+            )
+            .map(Some)
+            .or_else(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+    }
+
+    /// Stores (or replaces) the music state of one file.
+    pub fn upsert_music_file(&self, state: &MusicFileState) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO music_files(path, size, mtime, content_hash, duration, tags, audio_fp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path) DO UPDATE SET
+               size = excluded.size,
+               mtime = excluded.mtime,
+               content_hash = excluded.content_hash,
+               duration = excluded.duration,
+               tags = excluded.tags,
+               audio_fp = excluded.audio_fp",
+            rusqlite::params![
+                state.path,
+                state.size as i64,
+                state.mtime,
+                state.content_hash,
+                state.duration,
+                encode_tags(&state.tags),
+                state.audio_fingerprint.as_deref().map(encode_words),
             ],
         )?;
         Ok(())
@@ -1190,5 +1297,57 @@ mod tests {
 
         assert_eq!(cache.get_file("a.mp4").unwrap(), None);
         assert!(cache.get_samples("a.mp4").unwrap().is_empty());
+    }
+
+    // ---- music ----
+
+    fn music_state(path: &str) -> MusicFileState {
+        MusicFileState {
+            path: path.to_string(),
+            size: 10,
+            mtime: 1,
+            content_hash: Some("h".into()),
+            duration: 3.0,
+            tags: [
+                ("title".to_string(), "Song".to_string()),
+                ("artist".to_string(), "A".to_string()),
+            ]
+            .into(),
+            audio_fingerprint: Some(vec![0xDEADBEEF, 0, 0x12345678]),
+        }
+    }
+
+    #[test]
+    fn music_file_state_roundtrips_and_is_deleted_with_the_file() {
+        let (_dir, cache) = temp_cache();
+        let state = music_state("a.mp3");
+        assert_eq!(cache.get_music_file("a.mp3").unwrap(), None);
+        cache.upsert_music_file(&state).unwrap();
+        assert_eq!(cache.get_music_file("a.mp3").unwrap(), Some(state));
+        cache.delete_file("a.mp3").unwrap();
+        assert_eq!(cache.get_music_file("a.mp3").unwrap(), None);
+    }
+
+    #[test]
+    fn music_file_upsert_replaces_the_previous_row() {
+        let (_dir, cache) = temp_cache();
+        cache.upsert_music_file(&music_state("a.mp3")).unwrap();
+        let mut updated = music_state("a.mp3");
+        updated.size = 20;
+        updated.tags.insert("album".to_string(), "Album".to_string());
+        updated.audio_fingerprint = None;
+        cache.upsert_music_file(&updated).unwrap();
+        let loaded = cache.get_music_file("a.mp3").unwrap().unwrap();
+        assert_eq!(loaded.size, 20);
+        assert_eq!(loaded.tags.get("album").map(String::as_str), Some("Album"));
+        assert_eq!(loaded.audio_fingerprint, None);
+    }
+
+    #[test]
+    fn clear_removes_music_files() {
+        let (_dir, cache) = temp_cache();
+        cache.upsert_music_file(&music_state("a.mp3")).unwrap();
+        cache.clear().unwrap();
+        assert_eq!(cache.get_music_file("a.mp3").unwrap(), None);
     }
 }
