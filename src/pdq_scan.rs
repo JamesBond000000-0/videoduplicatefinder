@@ -210,10 +210,24 @@ pub fn compare_pdq(a: &[PdqHash], b: &[PdqHash], config: &Config) -> Option<f32>
 
 /// Groups PDQ entries by similarity, validating with the daisy-chain splitter.
 pub fn compare_pdq_entries(entries: &[PdqEntry], config: &Config) -> Vec<NearDuplicateGroup> {
+    compare_pdq_entries_with(entries, config, |_, _| true)
+}
+
+/// Like [`compare_pdq_entries`], but `pair_allowed` can exclude candidate
+/// pairs (ignore lists, reference folders), mirroring
+/// [`crate::scan::compare_entries_with`].
+pub fn compare_pdq_entries_with(
+    entries: &[PdqEntry],
+    config: &Config,
+    pair_allowed: impl Fn(&Path, &Path) -> bool,
+) -> Vec<NearDuplicateGroup> {
     let mut pairs: HashMap<(usize, usize), f32> = HashMap::new();
     for i in 0..entries.len() {
         for j in i + 1..entries.len() {
             if !duration_matches(entries[i].duration, entries[j].duration, config) {
+                continue;
+            }
+            if !pair_allowed(&entries[i].path, &entries[j].path) {
                 continue;
             }
             if let Some(difference) = compare_pdq(&entries[i].hashes, &entries[j].hashes, config) {

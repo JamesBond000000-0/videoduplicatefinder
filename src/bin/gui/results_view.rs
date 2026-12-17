@@ -466,6 +466,7 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
     let focused_group = app.focused_group;
     let selected = &app.selected;
     let groups = &app.groups;
+    let aliases = &app.aliases;
     let active_sort = app.sort_column;
     let descending = app.sort_descending;
 
@@ -593,7 +594,12 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
                     row.col(|ui| {
                         let entry = entries_by_path.get(data.path.as_path()).copied();
                         match column {
-                            Column::Path => widgets::path_label(ui, &data.path),
+                            Column::Path => {
+                                let alias_note = aliases.get(&data.path).map(|paths| {
+                                    format!("{} hardlink alias(es)", paths.len())
+                                });
+                                widgets::path_label(ui, &data.path, alias_note.as_deref());
+                            }
                             _ => {
                                 // The keeper is the baseline: it has no delta.
                                 let delta = match (show_delta, is_keeper, entry, keeper_entry) {
