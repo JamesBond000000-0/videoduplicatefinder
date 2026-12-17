@@ -307,6 +307,41 @@ impl Config {
     }
 }
 
+/// Parses `YYYY-MM-DD` as UTC midnight, in milliseconds since the Unix epoch.
+/// Malformed or out-of-range dates return `None`.
+pub fn parse_date_millis(text: &str) -> Option<i64> {
+    let mut parts = text.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=9999).contains(&year) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400_000)
+}
+
+/// Days since the Unix epoch for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_index = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,6 +574,14 @@ mod tests {
         let old: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(old.music_tag_threshold, 0.85);
         assert_eq!(old.music_duration_tolerance_percent, 5.0);
+    }
+
+    #[test]
+    fn dates_parse_as_utc_midnight() {
+        assert_eq!(parse_date_millis("1970-01-02"), Some(86_400_000));
+        assert_eq!(parse_date_millis("2020-05-06"), Some(1_588_723_200_000));
+        assert_eq!(parse_date_millis("not a date"), None);
+        assert_eq!(parse_date_millis("2020-13-01"), None);
     }
 
     #[test]

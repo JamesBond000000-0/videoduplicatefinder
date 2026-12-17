@@ -145,6 +145,16 @@ pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
     let mut outcome = WalkOutcome::default();
 
     for root in roots {
+        // A file named directly is kept as-is: the user chose it, so it
+        // bypasses the selection filters; only an explicit exclude drops it,
+        // anchored at its parent directory.
+        if root.is_file() {
+            let relative = Path::new(root.file_name().unwrap_or_default());
+            if !patterns.is_excluded(relative, false) {
+                outcome.files.push(root.clone());
+            }
+            continue;
+        }
         let walker = WalkDir::new(root)
             .follow_links(config.follow_symlinks)
             .into_iter()
@@ -264,6 +274,28 @@ pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
 /// sorted.
 pub fn walk_files(root: &Path, config: &Config) -> Vec<PathBuf> {
     walk_roots(&[root.to_path_buf()], config).files
+}
+
+/// Reads a path list: NUL-separated when the input contains a NUL byte
+/// (find-style output), newline-separated otherwise. Blank entries are dropped.
+pub fn read_path_list(mut reader: impl std::io::BufRead) -> Vec<PathBuf> {
+    let mut bytes = Vec::new();
+    if reader.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let separator = if bytes.contains(&0) { 0 } else { b'\n' };
+    bytes
+        .split(|byte| *byte == separator)
+        .filter_map(|entry| {
+            let text = String::from_utf8_lossy(entry);
+            let text = text.trim_end_matches('\r');
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(text))
+            }
+        })
+        .collect()
 }
 
 /// Normalizes a configured extension: lowercase, without the leading dot.
@@ -707,13 +739,24 @@ fn push_scan_result(outcome: &mut ScanOutcome, path: PathBuf, result: Result<Sca
 }
 
 /// Walks `root`, reuses or refreshes cache entries, samples missing ones.
+pub fn scan(
+    root: &Path,
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+) -> anyhow::Result<ScanOutcome> {
+    scan_roots(&[root.to_path_buf()], config, cache, source)
+}
+
+/// Like [`scan`], over several roots: the walk covers every root and the
+/// per-file work is merged into one outcome.
 ///
 /// The walk and hard-link folding run on the calling thread. When the device
 /// and `scan_threads` allow it, the per-file work runs on worker threads, each
 /// with its own cache connection; results are merged in path order, so any
 /// thread count produces the same outcome.
-pub fn scan(
-    root: &Path,
+pub fn scan_roots(
+    roots: &[PathBuf],
     config: &Config,
     cache: &mut Cache,
     source: &dyn FrameSource,
@@ -721,7 +764,7 @@ pub fn scan(
     let mut outcome = ScanOutcome::default();
     let positions = sample_positions(config.thumbnail_count);
 
-    let walk = walk_roots(&[root.to_path_buf()], config);
+    let walk = walk_roots(roots, config);
     outcome.errors.extend(walk.skipped);
     let mut paths = walk.files;
     paths.retain(|path| file_kind(path, config.include_images).is_some());
@@ -731,7 +774,9 @@ pub fn scan(
         outcome.aliases = aliases;
     }
 
-    let threads = crate::device::effective_parallelism(root, config.scan_threads).min(paths.len());
+    let device_root = roots.first().map_or(Path::new("."), PathBuf::as_path);
+    let threads =
+        crate::device::effective_parallelism(device_root, config.scan_threads).min(paths.len());
     if threads <= 1 {
         for path in paths {
             let Some(kind) = file_kind(&path, config.include_images) else {
@@ -1888,6 +1933,45 @@ mod tests {
         let config = Config { include_hidden_dirs: true, ..Config::default() };
         let found = walk_files(&root, &config);
         assert_eq!(found, vec![root.join(".cache/b.mp4")]);
+    }
+
+    #[test]
+    fn path_lists_read_newlines_and_nul() {
+        let lines = b"C:/a.mp4\nC:/b.mp4\n";
+        assert_eq!(read_path_list(&lines[..]), vec![PathBuf::from("C:/a.mp4"), PathBuf::from("C:/b.mp4")]);
+        let nul = b"C:/a.mp4\0C:/b.mp4\0";
+        assert_eq!(read_path_list(&nul[..]), vec![PathBuf::from("C:/a.mp4"), PathBuf::from("C:/b.mp4")]);
+    }
+
+    #[test]
+    fn explicit_file_roots_bypass_walk_filters_but_not_excludes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        fs::create_dir_all(&root).unwrap();
+        let clip = root.join("clip.mp4");
+        write_file(&clip, b"x");
+        set_mtime(&clip, 1_600_000_000);
+        let note = root.join("notes.txt");
+        write_file(&note, b"y");
+
+        // A named file skips the extension, size and date filters.
+        let config = Config {
+            include_extensions: vec!["mkv".into()],
+            min_file_size: Some(1024),
+            modified_after_millis: Some(1_700_000_000_000),
+            ..Config::default()
+        };
+        assert_eq!(
+            walk_roots(&[clip.clone(), note.clone()], &config).files,
+            vec![clip.clone(), note.clone()]
+        );
+
+        // An explicit exclude still drops it.
+        let config = Config {
+            excluded_patterns: vec!["clip.mp4".into()],
+            ..Config::default()
+        };
+        assert_eq!(walk_roots(&[clip], &config).files, Vec::<PathBuf>::new());
     }
 
     #[test]

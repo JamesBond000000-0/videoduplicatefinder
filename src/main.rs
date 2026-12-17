@@ -4,15 +4,15 @@ use std::process::ExitCode;
 
 use videoduplicate::actions::{execute, plan, FileAction};
 use videoduplicate::cache::Cache;
-use videoduplicate::config::{Config, FingerprintKind};
+use videoduplicate::config::{parse_date_millis, Config, FingerprintKind};
 use videoduplicate::exact::find_duplicates_with;
 use videoduplicate::lint::{lint, LintConfig, LintKind};
 use videoduplicate::replication::replication_report;
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    compare_entries_with_ai, find_partial_clips, mtime_millis, scan, AiEmbeddings,
-    NearDuplicateGroup, ScannedEntry,
+    compare_entries_with_ai, find_partial_clips, mtime_millis, read_path_list, scan_roots,
+    AiEmbeddings, NearDuplicateGroup, ScannedEntry,
 };
 use videoduplicate::selection::select_all_but_keeper;
 use videoduplicate::session::SessionData;
@@ -120,7 +120,7 @@ fn embed_ai_embeddings(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: videoduplicate <exact|scan|compare|find|music|names|dirs|lint> <folder> [options]\n\
+        "usage: videoduplicate <exact|scan|compare|find|music|names|dirs|lint> <folder> [more folders: find, scan] [options]\n\
          \n\
          commands:\n\
            exact    byte-identical duplicates only\n\
@@ -153,6 +153,16 @@ fn usage() -> ! {
            --apply            run the planned actions (default: dry run)\n\
            --report-json <path>  write the results as a JSON report\n\
            --report-csv <path>   write the near-duplicate groups as a CSV report\n\
+           --exclude <pattern>   drop matching paths (gitignore-style, repeatable)\n\
+           --follow-links     follow symbolic links during the walk\n\
+           --one-file-system  stay on the root's file system\n\
+           --modified-after <YYYY-MM-DD>   keep files modified on or after that UTC date\n\
+           --modified-before <YYYY-MM-DD>  keep files modified on or before that UTC date\n\
+           --extensions <a,b>  only keep these extensions\n\
+           --exclude-extensions <a,b>  drop these extensions\n\
+           --skip-unreadable  report unreadable files instead of failing on them\n\
+           --files-from <path|->  add the listed files/folders as roots (- reads stdin)\n\
+           --originals <folder>  folder of original copies to protect (repeatable)\n\
          \n\
          videoduplicate show-session <file.json>   print a saved session\n\
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
@@ -165,7 +175,6 @@ fn usage() -> ! {
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| usage());
-    let root = PathBuf::from(args.next().unwrap_or_else(|| usage()));
 
     let mut db = PathBuf::from("videoduplicate.db");
     let mut ai_model = PathBuf::from("models/dinov2-small-int8.onnx");
@@ -175,6 +184,8 @@ fn main() -> ExitCode {
     let mut apply = false;
     let mut report_json: Option<PathBuf> = None;
     let mut report_csv: Option<PathBuf> = None;
+    let mut positionals: Vec<PathBuf> = Vec::new();
+    let mut files_from_roots: Vec<PathBuf> = Vec::new();
     let mut config = Config::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -226,12 +237,79 @@ fn main() -> ExitCode {
             "--all-files" => config.exact_include_all_files = true,
             "--report-json" => report_json = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report-csv" => report_csv = Some(args.next().unwrap_or_else(|| usage()).into()),
-            other => {
+            "--exclude" => config
+                .excluded_patterns
+                .push(args.next().unwrap_or_else(|| usage())),
+            "--follow-links" => config.follow_symlinks = true,
+            "--one-file-system" => config.one_file_system = true,
+            "--modified-after" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.modified_after_millis = Some(parse_date_millis(&value).unwrap_or_else(|| {
+                    eprintln!("invalid date: {value} (expected YYYY-MM-DD)");
+                    usage()
+                }));
+            }
+            "--modified-before" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.modified_before_millis = Some(parse_date_millis(&value).unwrap_or_else(|| {
+                    eprintln!("invalid date: {value} (expected YYYY-MM-DD)");
+                    usage()
+                }));
+            }
+            "--extensions" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.include_extensions.extend(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            "--exclude-extensions" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.exclude_extensions.extend(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            "--skip-unreadable" => config.skip_unreadable = true,
+            "--files-from" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                let list = if value == "-" {
+                    read_path_list(std::io::stdin().lock())
+                } else {
+                    match std::fs::File::open(&value) {
+                        Ok(file) => read_path_list(std::io::BufReader::new(file)),
+                        Err(err) => {
+                            eprintln!("cannot read {value}: {err}");
+                            usage();
+                        }
+                    }
+                };
+                files_from_roots.extend(list);
+            }
+            "--originals" => config
+                .originals_folders
+                .push(args.next().unwrap_or_else(|| usage()).into()),
+            other if other.starts_with("--") => {
                 eprintln!("unknown option: {other}");
                 usage();
             }
+            other => positionals.push(PathBuf::from(other)),
         }
     }
+
+    let root = positionals.first().cloned().unwrap_or_else(|| usage());
+    let multi_root = matches!(command.as_str(), "find" | "scan");
+    if !multi_root && (!positionals[1..].is_empty() || !files_from_roots.is_empty()) {
+        eprintln!("only find and scan accept more than one root");
+        usage();
+    }
+    let roots: Vec<PathBuf> = positionals.into_iter().chain(files_from_roots).collect();
 
     if apply && action.is_none() {
         eprintln!("--apply needs --action");
@@ -564,7 +642,12 @@ fn main() -> ExitCode {
                 }
             };
             let source = CliFfmpeg::default();
-            let outcome = match scan(&root, &config, &mut cache, &source) {
+            let scan_input: &[PathBuf] = if command == "compare" {
+                std::slice::from_ref(&root)
+            } else {
+                &roots
+            };
+            let outcome = match scan_roots(scan_input, &config, &mut cache, &source) {
                 Ok(outcome) => outcome,
                 Err(err) => {
                     eprintln!("Error scanning {}: {err:#}", root.display());

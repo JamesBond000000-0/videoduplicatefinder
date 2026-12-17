@@ -23,7 +23,7 @@ use videoduplicate::quarantine::{
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    find_partial_clips, media_facts, mtime_millis, scan, BrokenMedia, NearDuplicateGroup,
+    find_partial_clips, media_facts, mtime_millis, scan_roots, BrokenMedia, NearDuplicateGroup,
     PartialClipGroup, ScannedEntry,
 };
 #[cfg(feature = "onnx")]
@@ -505,6 +505,7 @@ pub struct GuiApp {
     root: PathBuf,
     root_input: String,
     reference_input: String,
+    originals_input: String,
     db: PathBuf,
     settings_path: PathBuf,
     pub(crate) config: Config,
@@ -588,6 +589,17 @@ fn hardlink_allowed(keeper: &Path, member: &Path, originals: &[PathBuf], force: 
     force || !(is_under_any(keeper, originals) || is_under_any(member, originals))
 }
 
+/// Roots typed into the folder field: `;`-separated, trimmed, empty parts
+/// dropped.
+pub(crate) fn split_roots(input: &str) -> Vec<PathBuf> {
+    input
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
 impl GuiApp {
     pub fn new(root: Option<PathBuf>, ctx: &egui::Context) -> Self {
         let db = std::env::current_dir()
@@ -618,6 +630,7 @@ impl GuiApp {
             root: PathBuf::from(root_input.trim()),
             root_input,
             reference_input: settings.reference_input.clone(),
+            originals_input: String::new(),
             db,
             settings_path,
             config: settings.config.clone(),
@@ -717,15 +730,19 @@ impl GuiApp {
         if self.scanning {
             return;
         }
-        let root = PathBuf::from(self.root_input.trim());
-        if !root.is_dir() {
+        let roots = split_roots(&self.root_input);
+        let Some(root) = roots.first().cloned() else {
+            self.status = "Enter at least one folder path.".to_string();
+            return;
+        };
+        if let Some(missing) = roots.iter().find(|root| !root.is_dir()) {
             self.status = format!(
                 "Not a folder: {}. Choose a folder that exists.",
-                root.display()
+                missing.display()
             );
             return;
         }
-        self.root = root.clone();
+        self.root = root;
         self.aliases.clear();
         // A plan drawn for the previous results must not survive a rescan:
         // its paths could act on files that are no longer duplicates.
@@ -747,7 +764,7 @@ impl GuiApp {
                         "Cannot open the cache database: {err}. Check that the file is writable."
                     )
                 })?;
-                let outcome = scan(&root, &config, &mut cache, &source)
+                let outcome = scan_roots(&roots, &config, &mut cache, &source)
                     .map_err(|err| format!("Scan failed: {err:#}. Check the folder and try again."))?;
                 // Thumbnails of vanished or changed files can never be reused:
                 // drop them so the SQLite cache does not grow without bound.
@@ -764,10 +781,16 @@ impl GuiApp {
                 // keeper lookups still work. Both pipelines share the pair
                 // filter, so ignored pairs and two-master pairs never group.
                 let (groups, note) = if config.fingerprint == FingerprintKind::PDQ {
-                    let pdq = scan_pdq_collect(&root, &config, &mut cache, &source)
-                        .map_err(|err| format!("PDQ scan failed: {err:#}"))?;
-                    let groups = compare_pdq_entries_with(&pdq.entries, &config, pair_allowed);
-                    (groups, pdq_note(&pdq.errors))
+                    let mut pdq_entries = Vec::new();
+                    let mut pdq_errors = Vec::new();
+                    for root in &roots {
+                        let pdq = scan_pdq_collect(root, &config, &mut cache, &source)
+                            .map_err(|err| format!("PDQ scan failed: {err:#}"))?;
+                        pdq_entries.extend(pdq.entries);
+                        pdq_errors.extend(pdq.errors);
+                    }
+                    let groups = compare_pdq_entries_with(&pdq_entries, &config, pair_allowed);
+                    (groups, pdq_note(&pdq_errors))
                 } else {
                     compare_entries_for_gui(
                         &outcome.entries,
@@ -1484,6 +1507,66 @@ impl GuiApp {
         }
     }
 
+    /// Originals folders hold the only original copies: their members win the
+    /// keeper choice and are never cleanup targets. Mirrors the reference
+    /// section; changing the list invalidates the keeper memo.
+    fn originals_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Originals folder:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.originals_input)
+                    .desired_width(380.0)
+                    .hint_text("Folder with the original copies"),
+            );
+            let can_add = !self.scanning && !self.originals_input.trim().is_empty();
+            if ui
+                .add_enabled(can_add, egui::Button::new("Add originals folder"))
+                .on_disabled_hover_text("Enter a folder path first, and wait for the scan to finish")
+                .clicked()
+            {
+                let path = PathBuf::from(self.originals_input.trim());
+                if self.config.originals_folders.contains(&path) {
+                    self.status = format!("Already an originals folder: {}", path.display());
+                } else {
+                    self.config.originals_folders.push(path);
+                    self.originals_input.clear();
+                    self.keeper_memo.invalidate();
+                    self.start_scan();
+                    self.persist_settings();
+                }
+            }
+        });
+        if self.config.originals_folders.is_empty() {
+            ui.label("No originals folders: the best-quality member is the keeper.");
+            return;
+        }
+        // Snapshot the flag and defer the removal: the list closure borrows
+        // `config.originals_folders`, so it must not call `&mut self`.
+        let scanning = self.scanning;
+        let mut remove: Option<usize> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Originals folders:");
+            for (index, folder) in self.config.originals_folders.iter().enumerate() {
+                ui.group(|ui| {
+                    ui.label(folder.display().to_string());
+                    if ui
+                        .add_enabled(!scanning, egui::Button::new("Remove"))
+                        .on_disabled_hover_text("Wait for the scan to finish")
+                        .clicked()
+                    {
+                        remove = Some(index);
+                    }
+                });
+            }
+        });
+        if let Some(index) = remove {
+            self.config.originals_folders.remove(index);
+            self.keeper_memo.invalidate();
+            self.start_scan();
+            self.persist_settings();
+        }
+    }
+
     /// Quality criteria configured in the settings window.
     pub(crate) fn quality_criteria(&self) -> QualityCriteria {
         QualityCriteria {
@@ -1683,6 +1766,7 @@ impl eframe::App for GuiApp {
             }
         });
         self.reference_section(ui);
+        self.originals_section(ui);
         let mut dismiss_warning = false;
         ui.horizontal(|ui| {
             let can_move = !self.selected.is_empty() && !self.scanning;
@@ -1908,6 +1992,15 @@ mod tests {
             fps: None,
             captured_millis: None,
         }
+    }
+
+    #[test]
+    fn root_input_splits_on_semicolons() {
+        assert_eq!(
+            split_roots(" C:/a ; D:/b ;; "),
+            vec![PathBuf::from("C:/a"), PathBuf::from("D:/b")]
+        );
+        assert_eq!(split_roots(""), Vec::<PathBuf>::new());
     }
 
     #[test]
