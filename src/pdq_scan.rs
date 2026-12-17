@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::cache::{decide, Cache, CacheDecision, CachedFile};
+use crate::cache::{decide, Cache, CacheDecision, CachedFile, PdqFileState};
 use crate::compare::duration_matches;
 use crate::config::Config;
 use crate::fingerprint::{sample_positions, sample_timestamp};
@@ -27,29 +27,67 @@ pub struct PdqEntry {
     pub hashes: Vec<PdqHash>,
 }
 
-/// Probes and PDQ-hashes every video under `root`, reusing the cache.
-pub fn scan_pdq(
+/// One PDQ pass: the entries it produced and the files it had to skip.
+#[derive(Debug, Default)]
+pub struct PdqOutcome {
+    pub entries: Vec<PdqEntry>,
+    pub errors: Vec<(PathBuf, String)>,
+}
+
+/// Views a cached PDQ row through the shared cache-decision logic.
+fn pdq_state_as_cached(state: &PdqFileState) -> CachedFile {
+    CachedFile {
+        path: state.path.clone(),
+        size: state.size,
+        mtime: state.mtime,
+        content_hash: state.content_hash.clone(),
+        duration: state.duration,
+        kind: EntryKind::Video,
+        flags: 0,
+        audio_fingerprint: None,
+        fp_algorithm: state.algorithm,
+        fp_version: state.version,
+        thumbnail_count: state.thumbnail_count,
+        width: None,
+        height: None,
+        bitrate: None,
+        codec: None,
+        fps: None,
+    }
+}
+
+/// Probes and PDQ-hashes every video under `root`, reusing the cache and
+/// collecting per-file errors instead of aborting the whole pass.
+pub fn scan_pdq_collect(
     root: &Path,
     config: &Config,
     cache: &mut Cache,
     source: &dyn FrameSource,
-) -> anyhow::Result<Vec<PdqEntry>> {
+) -> anyhow::Result<PdqOutcome> {
     let positions = sample_positions(config.thumbnail_count);
     let expected: Vec<f64> = positions.iter().map(|&p| p as f64).collect();
-    let mut entries = Vec::new();
+    let mut outcome = PdqOutcome::default();
 
     for path in walk_files(root, config) {
         if file_kind(&path, false) != Some(EntryKind::Video) {
             continue;
         }
 
-        let metadata = std::fs::metadata(&path)?;
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                outcome.errors.push((path, err.to_string()));
+                continue;
+            }
+        };
         let size = metadata.len();
         let mtime = mtime_millis(&metadata);
         let path_key = path.to_string_lossy().to_string();
 
-        let cached = cache.get_file(&path_key)?;
+        // PDQ state lives in its own row: the gray `files` row is never touched.
+        let pdq_state = cache.get_pdq_file(&path_key)?;
         let cached_samples = cache.get_pdq_samples(&path_key)?;
+        let cached = pdq_state.as_ref().map(pdq_state_as_cached);
         let compatible = cached
             .as_ref()
             .map(|entry| entry.is_compatible(PDQ_ALGORITHM, PDQ_VERSION, expected.len()))
@@ -63,13 +101,16 @@ pub fn scan_pdq(
 
         match decision {
             CacheDecision::Reuse | CacheDecision::KeepAnalysis if compatible => {
+                let state = pdq_state.expect("compatible pdq cache entry");
                 if decision == CacheDecision::KeepAnalysis {
-                    cache.touch_mtime(&path_key, mtime)?;
+                    cache.upsert_pdq_file(&PdqFileState {
+                        mtime,
+                        ..state.clone()
+                    })?;
                 }
-                let cached = cached.expect("compatible cache entry");
-                entries.push(PdqEntry {
+                outcome.entries.push(PdqEntry {
                     path,
-                    duration: cached.duration,
+                    duration: state.duration,
                     hashes: cached_samples
                         .iter()
                         .map(|sample| PdqHash(sample.1))
@@ -77,41 +118,48 @@ pub fn scan_pdq(
                 });
             }
             _ => {
-                let duration = source.probe(&path)?.duration_seconds;
+                let duration = match source.probe(&path) {
+                    Ok(info) => info.duration_seconds,
+                    Err(err) => {
+                        outcome.errors.push((path, format!("{err:#}")));
+                        continue;
+                    }
+                };
                 let mut hashes = Vec::new();
                 let mut stored = Vec::new();
+                let mut failed = false;
                 for &position in &positions {
                     let timestamp =
                         sample_timestamp(duration, position, config.max_sampling_duration_seconds);
-                    if let Some(frame) = source.gray_frame_512(&path, timestamp)? {
-                        let hash = pdq_hash(&frame).0;
-                        hashes.push(hash);
-                        stored.push((position as f64, hash.0));
+                    match source.gray_frame_512(&path, timestamp) {
+                        Ok(Some(frame)) => {
+                            let hash = pdq_hash(&frame).0;
+                            hashes.push(hash);
+                            stored.push((position as f64, hash.0));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            outcome.errors.push((path.clone(), format!("{err:#}")));
+                            failed = true;
+                            break;
+                        }
                     }
                 }
-                if hashes.is_empty() {
+                if failed || hashes.is_empty() {
                     continue;
                 }
-                cache.upsert_file(&CachedFile {
+                cache.upsert_pdq_file(&PdqFileState {
                     path: path_key.clone(),
                     size,
                     mtime,
                     content_hash: content_hash(&path).ok(),
                     duration,
-                    kind: EntryKind::Video,
-                    flags: 0,
-                    audio_fingerprint: None,
-                    fp_algorithm: PDQ_ALGORITHM,
-                    fp_version: PDQ_VERSION,
+                    algorithm: PDQ_ALGORITHM,
+                    version: PDQ_VERSION,
                     thumbnail_count: expected.len() as u32,
-                    width: None,
-                    height: None,
-                    bitrate: None,
-                    codec: None,
-                    fps: None,
                 })?;
                 cache.put_pdq_samples(&path_key, &stored)?;
-                entries.push(PdqEntry {
+                outcome.entries.push(PdqEntry {
                     path,
                     duration,
                     hashes,
@@ -119,8 +167,18 @@ pub fn scan_pdq(
             }
         }
     }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
+    outcome.entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(outcome)
+}
+
+/// Probes and PDQ-hashes every video under `root`, reusing the cache.
+pub fn scan_pdq(
+    root: &Path,
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+) -> anyhow::Result<Vec<PdqEntry>> {
+    Ok(scan_pdq_collect(root, config, cache, source)?.entries)
 }
 
 /// Quorum comparison over 256-bit PDQ hashes (same semantics as pHash).
@@ -219,6 +277,7 @@ mod tests {
         probe_calls: Cell<usize>,
         frame_calls: Cell<usize>,
         frame: Vec<u8>,
+        fail_path: Option<PathBuf>,
     }
 
     impl FakePdqSource {
@@ -227,6 +286,7 @@ mod tests {
                 probe_calls: Cell::new(0),
                 frame_calls: Cell::new(0),
                 frame: (0..512 * 512).map(|i| (i % 251) as u8).collect(),
+                fail_path: None,
             }
         }
     }
@@ -255,12 +315,69 @@ mod tests {
 
         fn gray_frame_512(
             &self,
-            _path: &Path,
+            path: &Path,
             _timestamp_seconds: f64,
         ) -> anyhow::Result<Option<Vec<u8>>> {
             self.frame_calls.set(self.frame_calls.get() + 1);
+            if self.fail_path.as_deref() == Some(path) {
+                anyhow::bail!("cannot decode {}", path.display());
+            }
             Ok(Some(self.frame.clone()))
         }
+    }
+
+    #[test]
+    fn pdq_scan_does_not_clobber_the_gray_row() {
+        // Seed the files row as the gray scan would.
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        let file = media.join("a.mp4");
+        std::fs::write(&file, b"video-a").unwrap();
+        let mut cache = Cache::open(&dir.path().join("cache.db")).unwrap();
+        let key = file.to_string_lossy().to_string();
+        let metadata = std::fs::metadata(&file).unwrap();
+        let gray_row = CachedFile {
+            path: key.clone(),
+            size: metadata.len(),
+            mtime: mtime_millis(&metadata),
+            content_hash: None,
+            duration: 10.0,
+            kind: EntryKind::Video,
+            flags: 0,
+            audio_fingerprint: None,
+            fp_algorithm: crate::fingerprint::FINGERPRINT_ALGORITHM_GRAY_PHASH,
+            fp_version: crate::fingerprint::FINGERPRINT_VERSION,
+            thumbnail_count: 4,
+            width: Some(320),
+            height: Some(180),
+            bitrate: None,
+            codec: None,
+            fps: None,
+        };
+        cache.upsert_file(&gray_row).unwrap();
+
+        scan_pdq(&media, &Config::default(), &mut cache, &FakePdqSource::new()).unwrap();
+
+        let after = cache.get_file(&key).unwrap().unwrap();
+        assert_eq!(after.width, Some(320), "PDQ must not overwrite gray attributes");
+        assert_eq!(after.fp_algorithm, crate::fingerprint::FINGERPRINT_ALGORITHM_GRAY_PHASH);
+    }
+
+    #[test]
+    fn one_bad_file_does_not_abort_the_pdq_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        std::fs::write(media.join("bad.mp4"), b"bad").unwrap();
+        std::fs::write(media.join("good.mp4"), b"good").unwrap();
+        let mut cache = Cache::open(&dir.path().join("cache.db")).unwrap();
+        let mut source = FakePdqSource::new();
+        source.fail_path = Some(media.join("bad.mp4"));
+
+        let outcome = scan_pdq_collect(&media, &Config::default(), &mut cache, &source).unwrap();
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(outcome.errors.len(), 1);
     }
 
     #[test]
