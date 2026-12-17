@@ -8,6 +8,7 @@ pub mod compare;
 pub mod confidence;
 pub mod config;
 pub mod device;
+pub mod eval;
 pub mod exact;
 pub mod fingerprint;
 pub mod group;
