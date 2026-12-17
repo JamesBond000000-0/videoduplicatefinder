@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use videoduplicate::actions::{execute, plan, FileAction};
 use videoduplicate::cache::Cache;
-use videoduplicate::config::Config;
+use videoduplicate::config::{Config, FingerprintKind};
 use videoduplicate::exact::find_duplicates_with;
 use videoduplicate::lint::{lint, LintConfig, LintKind};
 use videoduplicate::replication::replication_report;
@@ -16,6 +16,16 @@ use videoduplicate::scan::{
 };
 use videoduplicate::selection::select_all_but_keeper;
 use videoduplicate::session::SessionData;
+
+/// Note printed before a PDQ scan: PDQ groups on its own hashes, so the AI
+/// similarity pass cannot run alongside it.
+fn ai_not_used_note(config: &Config) -> Option<&'static str> {
+    if config.fingerprint == FingerprintKind::PDQ && config.enable_ai_similarity {
+        Some("AI similarity is not used with the PDQ fingerprint")
+    } else {
+        None
+    }
+}
 
 /// Parses the `--action` value. `move-to` is not offered on the command line.
 fn parse_action(value: &str) -> Option<FileAction> {
@@ -350,6 +360,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "pdq" => {
+            // The pdq command compares PDQ hashes, whatever the config says;
+            // the note helper keys off the fingerprint.
+            config.fingerprint = FingerprintKind::PDQ;
+            if let Some(note) = ai_not_used_note(&config) {
+                println!("{note}");
+            }
             let source = CliFfmpeg::default();
             let mut cache = match Cache::open(&db) {
                 Ok(cache) => cache,
@@ -746,5 +762,20 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_note_is_shown_only_for_pdq_with_ai() {
+        let pdq_ai = Config { fingerprint: FingerprintKind::PDQ, enable_ai_similarity: true, ..Config::default() };
+        assert_eq!(ai_not_used_note(&pdq_ai), Some("AI similarity is not used with the PDQ fingerprint"));
+        let pdq = Config { fingerprint: FingerprintKind::PDQ, ..Config::default() };
+        assert_eq!(ai_not_used_note(&pdq), None);
+        let ai = Config { enable_ai_similarity: true, ..Config::default() };
+        assert_eq!(ai_not_used_note(&ai), None);
     }
 }
