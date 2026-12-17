@@ -950,7 +950,7 @@ pub fn embed_ai_frames(
             continue;
         }
         let path_key = entry.path.to_string_lossy().to_string();
-        let cached = cache.get_ai_embeddings(&path_key, &model_id)?;
+        let cached = cache.get_ai_embeddings(&path_key, &model_id, entry.size, entry.mtime)?;
         let cache_is_current = cached.len() == expected.len()
             && cached
                 .iter()
@@ -1008,7 +1008,7 @@ pub fn embed_ai_frames(
         if failed {
             values.resize(expected.len(), None);
         } else {
-            cache.put_ai_embeddings(&path_key, &model_id, &fresh)?;
+            cache.put_ai_embeddings(&path_key, &model_id, entry.size, entry.mtime, &fresh)?;
         }
         embeddings.insert(entry.path.clone(), values);
     }
