@@ -1,0 +1,569 @@
+pub const GRAY_SIDE: usize = 32;
+pub const GRAY_LEN: usize = GRAY_SIDE * GRAY_SIDE;
+
+/// Cache identity of the visual fingerprint pipeline: bump the version when a
+/// change alters the produced hashes, so old cache entries are resampled.
+pub const FINGERPRINT_ALGORITHM_GRAY_PHASH: u32 = 1;
+pub const FINGERPRINT_VERSION: u32 = 1;
+
+pub const BLACK_PIXEL_LIMIT: u8 = 0x20;
+pub const WHITE_PIXEL_LIMIT: u8 = 0xF0;
+pub const BRIGHTNESS_SCALE_PER_PIXEL: f32 = 256.0;
+
+/// Relative positions (between 0 and 1, both exclusive) of the frames sampled per
+/// video: evenly spaced, never the very first or last frame. Accumulated in f32
+/// exactly like VDF, because the values key the cached gray frames.
+pub fn sample_positions(thumbnail_count: usize) -> Vec<f32> {
+    let mut positions = Vec::with_capacity(thumbnail_count);
+    let mut position_counter = 0f32;
+    for _ in 0..thumbnail_count {
+        position_counter += 1.0f32 / (thumbnail_count + 1) as f32;
+        positions.push(position_counter);
+    }
+    positions
+}
+
+/// Timestamp in seconds for a sample position, capped by `max_sampling_duration`.
+pub fn sample_timestamp(duration: f64, position: f32, max_sampling_duration: f64) -> f64 {
+    let effective = if max_sampling_duration > 0.0 {
+        duration.min(max_sampling_duration)
+    } else {
+        duration
+    };
+    effective * position as f64
+}
+
+/// Mean absolute difference per pixel, scaled to 0..1 (VDF `PercentageDifference`).
+pub fn percentage_difference(a: &[u8], b: &[u8]) -> f32 {
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "gray frame length mismatch: {} vs {} bytes",
+        a.len(),
+        b.len()
+    );
+    let diff: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| x.abs_diff(y) as u64)
+        .sum();
+    diff as f32 / a.len() as f32 / BRIGHTNESS_SCALE_PER_PIXEL
+}
+
+/// Like [`percentage_difference`] but skips near-black / near-white pixel pairs
+/// (VDF `PercentageDifferenceWithoutSpecificPixels`).
+pub fn percentage_difference_masked(
+    a: &[u8],
+    b: &[u8],
+    ignore_black_pixels: bool,
+    ignore_white_pixels: bool,
+) -> f32 {
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "gray frame length mismatch: {} vs {} bytes",
+        a.len(),
+        b.len()
+    );
+    if !ignore_black_pixels && !ignore_white_pixels {
+        return percentage_difference(a, b);
+    }
+    let mut diff: u64 = 0;
+    let mut counter: u64 = 0;
+    for (&x, &y) in a.iter().zip(b) {
+        if ignore_black_pixels && !(x > BLACK_PIXEL_LIMIT && y > BLACK_PIXEL_LIMIT) {
+            continue;
+        }
+        if ignore_white_pixels && !(x < WHITE_PIXEL_LIMIT && y < WHITE_PIXEL_LIMIT) {
+            continue;
+        }
+        diff += x.abs_diff(y) as u64;
+        counter += 1;
+    }
+    diff as f32 / counter as f32 / BRIGHTNESS_SCALE_PER_PIXEL
+}
+
+/// False when at least `dark_percent`% of pixels are near-black (dark frame guard).
+pub fn verify_gray_scale(data: &[u8], dark_percent: f64) -> bool {
+    let dark_pixels = data
+        .iter()
+        .filter(|&&value| value <= BLACK_PIXEL_LIMIT)
+        .count();
+    100.0 / data.len() as f64 * (dark_pixels as f64) < dark_percent
+}
+
+/// Dark-frame check for RGB24 frames: a pixel is dark when every channel is at
+/// or below the black-pixel limit; fails when at least `dark_percent`% are dark.
+pub fn verify_rgb_frame_values(rgb: &[u8], dark_percent: f64) -> bool {
+    let pixels = rgb.len() / 3;
+    if pixels == 0 {
+        return false;
+    }
+    let dark = rgb
+        .chunks_exact(3)
+        .filter(|channels| {
+            channels[0] <= BLACK_PIXEL_LIMIT
+                && channels[1] <= BLACK_PIXEL_LIMIT
+                && channels[2] <= BLACK_PIXEL_LIMIT
+        })
+        .count();
+    100.0 / pixels as f64 * (dark as f64) < dark_percent
+}
+
+/// Mirrors a gray image horizontally (each row reversed).
+pub fn flip_gray(gray: &[u8], side: usize) -> Vec<u8> {
+    assert_eq!(gray.len(), side * side, "gray image must be side x side");
+    let mut flipped = vec![0u8; gray.len()];
+    for y in 0..side {
+        for x in 0..side {
+            flipped[y * side + x] = gray[y * side + (side - 1 - x)];
+        }
+    }
+    flipped
+}
+
+/// Structural similarity (SSIM) of two equal-sized 8-bit gray images.
+pub fn ssim(a: &[u8], b: &[u8], width: usize, height: usize) -> f32 {
+    assert_eq!(a.len(), b.len(), "images must have the same length");
+    assert_eq!(a.len(), width * height, "length must equal width * height");
+    let n = a.len() as f64;
+    if n == 0.0 {
+        return 1.0;
+    }
+    let mean_a = a.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let mean_b = b.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let mut variance_a = 0f64;
+    let mut variance_b = 0f64;
+    let mut covariance = 0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        let dx = x as f64 - mean_a;
+        let dy = y as f64 - mean_b;
+        variance_a += dx * dx;
+        variance_b += dy * dy;
+        covariance += dx * dy;
+    }
+    variance_a /= n;
+    variance_b /= n;
+    covariance /= n;
+
+    // Standard SSIM constants for 8-bit data.
+    const C1: f64 = (0.01 * 255.0) * (0.01 * 255.0);
+    const C2: f64 = (0.03 * 255.0) * (0.03 * 255.0);
+    let numerator = (2.0 * mean_a * mean_b + C1) * (2.0 * covariance + C2);
+    let denominator =
+        (mean_a * mean_a + mean_b * mean_b + C1) * (variance_a + variance_b + C2);
+    (numerator / denominator) as f32
+}
+
+/// 64-bit perceptual hash of a 32x32 gray frame (VDF `ComputePHashFromGray32x32`).
+///
+/// # Panics
+/// When `gray` is not exactly 1024 bytes.
+pub fn phash(gray: &[u8]) -> u64 {
+    const N: usize = GRAY_SIDE;
+    const K: usize = 8;
+
+    assert_eq!(gray.len(), GRAY_LEN, "expected 32x32=1024 bytes");
+
+    let alpha = (2.0f32 / N as f32).sqrt();
+    let mut cos = [0f32; K * N];
+    for k in 0..K {
+        for i in 0..N {
+            let angle = ((2 * i + 1) * (k + 1)) as f64 * std::f64::consts::PI / (2.0 * N as f64);
+            cos[k * N + i] = angle.cos() as f32;
+        }
+    }
+
+    // Row pass: temp[u * N + y] = alpha * dot(row y, cos[u]).
+    let mut temp = [0f32; K * N];
+    for (y, row) in gray.chunks_exact(N).enumerate() {
+        for u in 0..K {
+            let mut sum = 0f32;
+            for (x, &pixel) in row.iter().enumerate() {
+                sum += pixel as f32 * cos[u * N + x];
+            }
+            temp[u * N + y] = alpha * sum;
+        }
+    }
+
+    // Column pass over the low-frequency 8x8 block.
+    let mut ac = [0f32; K * K];
+    let mut index = 0;
+    for v in 0..K {
+        for u in 0..K {
+            let column = &temp[u * N..u * N + N];
+            let mut sum = 0f32;
+            for y in 0..N {
+                sum += column[y] * cos[v * N + y];
+            }
+            ac[index] = alpha * sum;
+            index += 1;
+        }
+    }
+
+    let mut sorted = ac;
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = (sorted[31] + sorted[32]) * 0.5;
+
+    let mut hash = 0u64;
+    for (i, &value) in ac.iter().enumerate() {
+        if value > median {
+            hash |= 1u64 << i;
+        }
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- sample positions (ported from VDF SamplePositionsTests) ----
+
+    #[test]
+    fn one_frame_is_the_midpoint() {
+        assert_eq!(sample_positions(1), vec![0.5f32]);
+    }
+
+    #[test]
+    fn three_frames_are_the_quarters() {
+        assert_eq!(sample_positions(3), vec![0.25f32, 0.5, 0.75]);
+    }
+
+    #[test]
+    fn no_frames_is_empty() {
+        assert!(sample_positions(0).is_empty());
+    }
+
+    #[test]
+    fn positions_are_accumulated_like_vdf() {
+        let positions = sample_positions(50);
+        assert_eq!(positions.len(), 50);
+        let mut expected = 0f32;
+        for (i, position) in positions.iter().enumerate() {
+            expected += 1.0f32 / 51.0;
+            assert_eq!(*position, expected, "position {i} differs from f32 accumulation");
+        }
+        assert!(positions[0] > 0.0 && positions[49] < 1.0);
+    }
+
+    #[test]
+    fn timestamp_is_position_times_duration() {
+        assert_eq!(sample_timestamp(10.0, 0.5, 0.0), 5.0);
+        // Cap applies before the position is applied.
+        assert_eq!(sample_timestamp(100.0, 0.5, 10.0), 5.0);
+    }
+
+    // ---- percentage difference (ported from VDF GrayBytesUtilsTests) ----
+
+    #[test]
+    fn percentage_difference_max_is_almost_one() {
+        let black = [0u8; 1024];
+        let white = [255u8; 1024];
+        let diff = percentage_difference(&black, &white);
+        assert!((diff - 255.0 / 256.0).abs() < 1e-6, "got {diff}");
+    }
+
+    #[test]
+    fn percentage_difference_identical_is_zero() {
+        let img: Vec<u8> = (0..1024).map(|i| (i % 256) as u8).collect();
+        assert_eq!(percentage_difference(&img, &img), 0.0);
+    }
+
+    #[test]
+    fn percentage_difference_large_buffer_no_overflow() {
+        let a = [0u8; 4096];
+        let b = [255u8; 4096];
+        let diff = percentage_difference(&a, &b);
+        assert!((diff - 255.0 / 256.0).abs() < 1e-6, "got {diff}");
+    }
+
+    #[test]
+    fn masked_difference_ignores_black_and_white() {
+        let mut a = [0x10u8; 1024];
+        let mut b = [0x00u8; 1024];
+        a[0] = 0x80;
+        b[0] = 0x80;
+        assert_eq!(percentage_difference_masked(&a, &b, true, false), 0.0);
+
+        let mut a = [0xFFu8; 1024];
+        let mut b = [0xF8u8; 1024];
+        a[0] = 0x80;
+        b[0] = 0x80;
+        assert_eq!(percentage_difference_masked(&a, &b, false, true), 0.0);
+    }
+
+    #[test]
+    fn masked_difference_boundary_values_are_excluded() {
+        // Valid iff v > 0x20 AND v < 0xF0.
+        let mut a = [0x20u8; 1024];
+        let mut b = [0xF0u8; 1024];
+        a[0] = 0x80;
+        b[0] = 0x80;
+        a[1] = 0x21;
+        b[1] = 0x21;
+        a[2] = 0xEF;
+        b[2] = 0xEF;
+        assert_eq!(percentage_difference_masked(&a, &b, true, true), 0.0);
+    }
+
+    // ---- dark frame guard ----
+
+    #[test]
+    fn verify_gray_scale_thresholds() {
+        assert!(!verify_gray_scale(&[0u8; 1024], 80.0), "all black must fail");
+        assert!(verify_gray_scale(&[0xFFu8; 1024], 80.0), "all white must pass");
+
+        let mut just_below = [0x80u8; 100];
+        for px in just_below.iter_mut().take(79) {
+            *px = 0x00;
+        }
+        assert!(verify_gray_scale(&just_below, 80.0), "79% dark must pass");
+
+        let mut at_threshold = [0x80u8; 100];
+        for px in at_threshold.iter_mut().take(80) {
+            *px = 0x00;
+        }
+        assert!(!verify_gray_scale(&at_threshold, 80.0), "80% dark must fail");
+        assert!(verify_gray_scale(&at_threshold, 40.0) == false);
+        assert!(verify_gray_scale(&at_threshold, 90.0));
+    }
+
+    #[test]
+    fn verify_rgb_thresholds() {
+        assert!(!verify_rgb_frame_values(&[0u8; 300], 80.0), "all black must fail");
+        assert!(verify_rgb_frame_values(&[0xFFu8; 300], 80.0), "all white must pass");
+
+        let mut just_below = vec![0x80u8; 300];
+        for pixel in just_below.chunks_exact_mut(3).take(79) {
+            pixel.fill(0);
+        }
+        assert!(verify_rgb_frame_values(&just_below, 80.0), "79% dark must pass");
+
+        let mut at_threshold = vec![0x80u8; 300];
+        for pixel in at_threshold.chunks_exact_mut(3).take(80) {
+            pixel.fill(0);
+        }
+        assert!(!verify_rgb_frame_values(&at_threshold, 80.0), "80% dark must fail");
+    }
+
+    #[test]
+    fn flip_gray_reverses_each_row() {
+        let mut img = vec![0u8; 32 * 32];
+        for y in 0..32 {
+            for x in 0..32 {
+                img[y * 32 + x] = x as u8;
+            }
+        }
+        let flipped = flip_gray(&img, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                assert_eq!(flipped[y * 32 + x], (31 - x) as u8);
+            }
+        }
+        assert_eq!(flip_gray(&flipped, 32), img, "double flip is identity");
+    }
+
+    #[test]
+    fn flip_gray_handles_legacy_16x16() {
+        let mut img = vec![0u8; 16 * 16];
+        for y in 0..16 {
+            for x in 0..16 {
+                img[y * 16 + x] = (x * 7) as u8;
+            }
+        }
+        let flipped = flip_gray(&img, 16);
+        assert_eq!(flip_gray(&flipped, 16), img);
+        assert_eq!(flipped[0], img[15]);
+    }
+
+    #[test]
+    fn ssim_identical_images_is_one() {
+        let img: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let value = ssim(&img, &img, 32, 32);
+        assert!((value - 1.0).abs() < 1e-5, "got {value}");
+    }
+
+    #[test]
+    fn ssim_black_vs_white_is_near_zero() {
+        let black = [0u8; 1024];
+        let white = [255u8; 1024];
+        assert!(ssim(&black, &white, 32, 32) < 0.01);
+    }
+
+    #[test]
+    fn ssim_slight_change_stays_high() {
+        let img: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let mut modified = img.clone();
+        for value in modified.iter_mut().take(8) {
+            *value = value.saturating_add(3);
+        }
+        let value = ssim(&img, &modified, 32, 32);
+        assert!(value > 0.9 && value < 1.0, "got {value}");
+    }
+
+    // ---- perceptual hash (ported from VDF PerceptualHashTests) ----
+
+    fn xorshift_bytes(seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..GRAY_LEN)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0xFF) as u8
+            })
+            .collect()
+    }
+
+    fn blur(src: &[u8], radius: i32) -> Vec<u8> {
+        let mut dst = vec![0u8; GRAY_LEN];
+        for y in 0..32i32 {
+            for x in 0..32i32 {
+                let mut sum = 0i32;
+                let mut cnt = 0i32;
+                for dy in -radius..=radius {
+                    for dx in -radius..=radius {
+                        let yy = y + dy;
+                        let xx = x + dx;
+                        if !(0..32).contains(&yy) || !(0..32).contains(&xx) {
+                            continue;
+                        }
+                        sum += src[(yy * 32 + xx) as usize] as i32;
+                        cnt += 1;
+                    }
+                }
+                dst[(y * 32 + x) as usize] = (sum / cnt) as u8;
+            }
+        }
+        dst
+    }
+
+    #[test]
+    fn phash_is_stable_for_flat_frames() {
+        assert_eq!(phash(&[0u8; 1024]), phash(&[0u8; 1024]));
+        assert_eq!(phash(&[0xFFu8; 1024]), phash(&[0xFFu8; 1024]));
+    }
+
+    #[test]
+    fn phash_single_pixel_change_stays_similar() {
+        let mut img = xorshift_bytes(42);
+        let h1 = phash(&img);
+        img[512] ^= 0x10;
+        let h2 = phash(&img);
+        let distance = (h1 ^ h2).count_ones();
+        assert!(distance <= 10, "hamming {distance} too large for 1-pixel change");
+    }
+
+    #[test]
+    fn phash_very_different_inputs_differ() {
+        let textured = blur(&xorshift_bytes(7), 2);
+        let inverse: Vec<u8> = textured.iter().map(|v| 255 - v).collect();
+        let distance = (phash(&textured) ^ phash(&inverse)).count_ones();
+        assert!(distance > 20, "hamming {distance} too small for inverted image");
+    }
+
+    #[test]
+    #[should_panic]
+    fn phash_wrong_length_panics() {
+        phash(&[0u8; 512]);
+    }
+
+    /// Full N×N DCT reference (ported from the VDF test) that the production
+    /// 8×8-only implementation must match within 2 bits.
+    fn reference_full_dct(gray: &[u8]) -> u64 {
+        const N: usize = 32;
+        const K: usize = 8;
+        let mut cos = [[0f32; N]; N];
+        for (k, row) in cos.iter_mut().enumerate() {
+            for (i, c) in row.iter_mut().enumerate() {
+                *c = (((2 * i + 1) * k) as f64 * std::f64::consts::PI / (2.0 * N as f64)).cos()
+                    as f32;
+            }
+        }
+        let mut alpha = [0f32; N];
+        alpha[0] = (1.0 / N as f32).sqrt();
+        for a in alpha.iter_mut().skip(1) {
+            *a = (2.0 / N as f32).sqrt();
+        }
+
+        let input: Vec<f32> = gray.iter().map(|&v| v as f32).collect();
+        let mut temp = [0f32; N * N];
+        for y in 0..N {
+            for u in 0..N {
+                let mut sum = 0f32;
+                for x in 0..N {
+                    sum += input[y * N + x] * cos[u][x];
+                }
+                temp[y * N + u] = alpha[u] * sum;
+            }
+        }
+        let mut dct = [0f32; N * N];
+        for u in 0..N {
+            for v in 0..N {
+                let mut sum = 0f32;
+                for y in 0..N {
+                    sum += temp[y * N + u] * cos[v][y];
+                }
+                dct[v * N + u] = alpha[v] * sum;
+            }
+        }
+        let mut ac = [0f32; K * K];
+        let mut idx = 0;
+        for v in 1..=K {
+            for u in 1..=K {
+                ac[idx] = dct[v * N + u];
+                idx += 1;
+            }
+        }
+        let mut sorted = ac;
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = (sorted[31] + sorted[32]) * 0.5;
+        let mut hash = 0u64;
+        for (i, value) in ac.iter().enumerate() {
+            if *value > median {
+                hash |= 1u64 << i;
+            }
+        }
+        hash
+    }
+
+    fn corpus() -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        for seed in 0..8u64 {
+            let noise = xorshift_bytes(seed * 31 + 1);
+            frames.push(blur(&noise, 2));
+            frames.push(blur(&noise, 5));
+            // Low contrast
+            let base = (seed * 37 % 240) as i32;
+            let lc: Vec<u8> = noise.iter().map(|v| (base + (v % 12) as i32).min(255) as u8).collect();
+            frames.push(blur(&lc, 2));
+            // Dark fade
+            frames.push(blur(&noise, 3).iter().map(|v| v / 12).collect());
+            // Gradient + noise
+            let mut g = vec![0u8; GRAY_LEN];
+            let ax = (seed as f64 % 8.0) - 4.0;
+            let ay = ((seed * 3) as f64 % 8.0) - 4.0;
+            for y in 0..32 {
+                for x in 0..32 {
+                    let v = 128.0 + ax * (x as f64 - 16.0) + ay * (y as f64 - 16.0)
+                        + ((x * 7 + y * 13 + seed as usize) % 13) as f64
+                        - 6.0;
+                    g[y * 32 + x] = v.clamp(0.0, 255.0) as u8;
+                }
+            }
+            frames.push(g);
+        }
+        frames
+    }
+
+    #[test]
+    fn phash_matches_full_dct_reference_within_two_bits() {
+        for (i, frame) in corpus().iter().enumerate() {
+            let actual = phash(frame);
+            let expected = reference_full_dct(frame);
+            let distance = (actual ^ expected).count_ones();
+            assert!(distance <= 2, "frame {i}: hamming {distance} exceeds 2-bit tolerance");
+        }
+    }
+}

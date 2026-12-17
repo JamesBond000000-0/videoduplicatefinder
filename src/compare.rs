@@ -1,0 +1,365 @@
+use crate::config::Config;
+use crate::fingerprint::{percentage_difference, percentage_difference_masked};
+
+/// Per-entry sampled data used by the comparison functions.
+#[derive(Debug, Clone, Default)]
+pub struct SampleSet {
+    /// 32x32 gray frames, one per sampled position.
+    pub gray: Vec<Vec<u8>>,
+    /// 64-bit pHashes, one per sampled position.
+    pub phashes: Vec<u64>,
+}
+
+/// Duration prefilter: true when the durations are close enough to compare.
+pub fn duration_matches(a: f64, b: f64, config: &Config) -> bool {
+    let allowed = config
+        .duration_tolerance_seconds(a)
+        .min(config.duration_tolerance_seconds(b));
+    (a - b).abs() <= allowed
+}
+
+/// Grayscale comparison (VDF `TryCompareGrayVideos`).
+/// Returns the mean difference when the pair is a duplicate.
+pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32> {
+    assert_eq!(a.len(), b.len(), "sample count mismatch");
+    if a.is_empty() {
+        return None;
+    }
+    let difference_limit = (1.0 - config.percent / 100.0) * a.len() as f32;
+    let mut diff_sum = 0.0f32;
+    for (frame_a, frame_b) in a.iter().zip(b) {
+        diff_sum += if config.ignore_black_pixels || config.ignore_white_pixels {
+            percentage_difference_masked(
+                frame_a,
+                frame_b,
+                config.ignore_black_pixels,
+                config.ignore_white_pixels,
+            )
+        } else {
+            percentage_difference(frame_a, frame_b)
+        };
+        if diff_sum > difference_limit {
+            return None; // already exceeding the tolerated difference
+        }
+    }
+    let difference = diff_sum / a.len() as f32;
+    if difference.is_nan() { None } else { Some(difference) }
+}
+
+/// pHash comparison with quorum (VDF `TryComparePHashes`).
+/// Returns the mean dissimilarity when the pair is a duplicate.
+pub fn compare_phash(a: &[u64], b: &[u64], config: &Config) -> Option<f32> {
+    let sample_count = a.len().min(b.len());
+    if sample_count == 0 {
+        return None;
+    }
+    let required_matches = config.required_phash_matches(sample_count);
+    let difference_limit = config.percent / 100.0;
+    let max_bits = ((1.0 - difference_limit as f64) * 64.0).floor() as u32;
+
+    let mut matches = 0usize;
+    let mut diff_sum = 0.0f32;
+    for j in 0..sample_count {
+        let distance = (a[j] ^ b[j]).count_ones();
+        let similarity = 1.0 - distance as f32 / 64.0;
+        diff_sum += 1.0 - similarity;
+        if distance <= max_bits {
+            matches += 1;
+        } else if matches + (sample_count - j - 1) < required_matches {
+            return None; // quorum unreachable
+        }
+    }
+    if matches < required_matches {
+        return None;
+    }
+    let difference = diff_sum / sample_count as f32;
+    if difference.is_nan() { None } else { Some(difference) }
+}
+
+/// Pair verdict: dispatches to grayscale, pHash or combined mode.
+pub fn compare(a: &SampleSet, b: &SampleSet, config: &Config) -> Option<f32> {
+    let normal = compare_direction(a, b, config);
+    if !config.compare_horizontally_flipped {
+        return normal;
+    }
+    let flipped_a = flip_sample_set(a);
+    let flipped = compare_direction(&flipped_a, b, config);
+    match (normal, flipped) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Mean SSIM over paired frames (0..1).
+pub fn mean_ssim(a: &[Vec<u8>], b: &[Vec<u8>]) -> f32 {
+    use crate::fingerprint::{ssim, GRAY_SIDE};
+
+    assert_eq!(a.len(), b.len(), "sample count mismatch");
+    if a.is_empty() {
+        return 0.0;
+    }
+    let total: f32 = a
+        .iter()
+        .zip(b)
+        .map(|(frame_a, frame_b)| ssim(frame_a, frame_b, GRAY_SIDE, GRAY_SIDE))
+        .sum();
+    total / a.len() as f32
+}
+
+fn flip_sample_set(set: &SampleSet) -> SampleSet {
+    use crate::fingerprint::{flip_gray, phash, GRAY_SIDE};
+
+    let gray: Vec<Vec<u8>> = set
+        .gray
+        .iter()
+        .map(|frame| flip_gray(frame, GRAY_SIDE))
+        .collect();
+    let phashes = gray.iter().map(|frame| phash(frame)).collect();
+    SampleSet { gray, phashes }
+}
+
+fn compare_direction(a: &SampleSet, b: &SampleSet, config: &Config) -> Option<f32> {
+    if config.combine_grayscale_and_phash {
+        let gray = compare_gray(&a.gray, &b.gray, config);
+        let phash = compare_phash(&a.phashes, &b.phashes, config);
+        match (gray, phash) {
+            (Some(g), Some(p)) => Some(g.min(p)),
+            (Some(g), None) => Some(g),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        }
+    } else if config.use_phashing {
+        compare_phash(&a.phashes, &b.phashes, config)
+    } else {
+        compare_gray(&a.gray, &b.gray, config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(value: u8) -> Vec<u8> {
+        vec![value; crate::fingerprint::GRAY_LEN]
+    }
+
+    // ---- duration prefilter ----
+
+    #[test]
+    fn duration_within_tolerance_matches() {
+        let config = Config::default(); // 20%
+        assert!(duration_matches(10.0, 11.0, &config));
+        assert!(duration_matches(10.0, 12.0, &config));
+        assert!(!duration_matches(10.0, 12.5, &config));
+        // Tolerance = min of both sides' tolerance.
+        assert!(duration_matches(1.0, 1.2, &config));
+        assert!(!duration_matches(1.0, 1.3, &config));
+    }
+
+    // ---- grayscale comparison ----
+
+    #[test]
+    fn identical_frames_match_with_zero_difference() {
+        let config = Config::default();
+        let a = vec![frame(128)];
+        let b = vec![frame(128)];
+        assert_eq!(compare_gray(&a, &b, &config), Some(0.0));
+    }
+
+    #[test]
+    fn very_different_frames_do_not_match() {
+        let config = Config::default();
+        let a = vec![frame(0)];
+        let b = vec![frame(255)];
+        assert_eq!(compare_gray(&a, &b, &config), None);
+    }
+
+    #[test]
+    fn slightly_different_frames_match() {
+        let config = Config::default();
+        let a = vec![frame(128)];
+        let b = vec![frame(130)];
+        let difference = compare_gray(&a, &b, &config).unwrap();
+        assert!(difference < 0.01, "difference {difference}");
+    }
+
+    #[test]
+    fn grayscale_threshold_is_a_mean_over_positions() {
+        // One position identical, one maximally different: mean ~0.498 > 0.04 -> no match.
+        let config = Config::default();
+        let a = vec![frame(0), frame(0)];
+        let b = vec![frame(0), frame(255)];
+        assert_eq!(compare_gray(&a, &b, &config), None);
+    }
+
+    // ---- pHash comparison (ported from VDF PHashQuorumTests) ----
+
+    #[test]
+    fn phash_uses_all_samples_not_just_the_first() {
+        let config = Config {
+            use_phashing: true,
+            percent: 90.0,
+            phash_required_matching_sample_ratio: 1.0,
+            ..Config::default()
+        };
+        let a = [0u64, 0];
+        let b = [0u64, u64::MAX];
+        assert_eq!(compare_phash(&a, &b, &config), None);
+    }
+
+    #[test]
+    fn phash_quorum_catches_pairs_the_first_sample_misses() {
+        let config = Config {
+            use_phashing: true,
+            percent: 90.0,
+            ..Config::default() // ratio 0.6 -> ceil(4*0.6)=3 of 4
+        };
+        let a = [u64::MAX, 7, 7, 7];
+        let b = [0u64, 7, 7, 7];
+        let difference = compare_phash(&a, &b, &config).unwrap();
+        assert_eq!(difference, 0.25);
+    }
+
+    #[test]
+    fn phash_required_sample_ratio_is_honored() {
+        let mut config = Config {
+            use_phashing: true,
+            percent: 75.0,
+            ..Config::default()
+        };
+        let a = [0u64; 5];
+        let b = [0u64, 0, 0xFFFFF, 0xFFFFF, 0xFFFFF];
+        assert_eq!(compare_phash(&a, &b, &config), None);
+
+        config.phash_required_matching_sample_ratio = 0.4;
+        assert!(compare_phash(&a, &b, &config).is_some());
+    }
+
+    #[test]
+    fn phash_difference_is_averaged_over_all_samples() {
+        let config = Config {
+            use_phashing: true,
+            percent: 75.0,
+            phash_required_matching_sample_ratio: 1.0,
+            ..Config::default()
+        };
+        let a = [0u64, 0];
+        let b = [0u64, 0xFFFF];
+        let difference = compare_phash(&a, &b, &config).unwrap();
+        assert!((0.124..=0.126).contains(&difference), "difference {difference}");
+    }
+
+    #[test]
+    fn phash_full_and_partial_match_differences_are_comparable() {
+        let config = Config {
+            use_phashing: true,
+            percent: 90.0,
+            ..Config::default()
+        };
+        const SIX_BITS: u64 = 0x3F;
+        let full = [0u64; 4];
+        let full_near = [SIX_BITS; 4];
+        let full_diff = compare_phash(&full, &full_near, &config).unwrap();
+
+        let partial = [u64::MAX, 0, 0, 0];
+        let partial_diff = compare_phash(&partial, &full, &config).unwrap();
+        assert!(
+            full_diff < partial_diff,
+            "full {full_diff} must be lower than partial {partial_diff}"
+        );
+    }
+
+    // ---- dispatch ----
+
+    #[test]
+    fn combined_mode_accepts_either_algorithm() {
+        let config = Config {
+            combine_grayscale_and_phash: true,
+            ..Config::default()
+        };
+        // Frames far apart (gray fails) but identical hashes (pHash passes).
+        let a = SampleSet {
+            gray: vec![frame(0)],
+            phashes: vec![7],
+        };
+        let b = SampleSet {
+            gray: vec![frame(255)],
+            phashes: vec![7],
+        };
+        assert!(compare(&a, &b, &config).is_some());
+
+        // Gray passes, pHash fails.
+        let a = SampleSet {
+            gray: vec![frame(128)],
+            phashes: vec![0],
+        };
+        let b = SampleSet {
+            gray: vec![frame(128)],
+            phashes: vec![u64::MAX],
+        };
+        assert!(compare(&a, &b, &config).is_some());
+    }
+
+    #[test]
+    fn default_mode_uses_grayscale_only() {
+        let config = Config::default();
+        let a = SampleSet {
+            gray: vec![frame(0)],
+            phashes: vec![7],
+        };
+        let b = SampleSet {
+            gray: vec![frame(255)],
+            phashes: vec![7],
+        };
+        assert_eq!(compare(&a, &b, &config), None);
+    }
+
+    #[test]
+    fn mean_ssim_identical_frames_is_one() {
+        let a = vec![frame(128), frame(0)];
+        assert!((mean_ssim(&a, &a) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mean_ssim_different_frames_is_low() {
+        assert!(mean_ssim(&[frame(0)], &[frame(255)]) < 0.01);
+    }
+
+    #[test]
+    fn mean_ssim_averages_over_positions() {
+        let a = vec![frame(0), frame(0)];
+        let b = vec![frame(0), frame(255)];
+        let value = mean_ssim(&a, &b);
+        assert!(value > 0.4 && value < 0.6, "got {value}");
+    }
+
+    #[test]
+    fn flip_mode_matches_mirrored_frames() {
+        use crate::fingerprint::{flip_gray, phash, GRAY_LEN, GRAY_SIDE};
+
+        let mut img = vec![0u8; GRAY_LEN];
+        for y in 0..GRAY_SIDE {
+            for x in GRAY_SIDE / 2..GRAY_SIDE {
+                img[y * GRAY_SIDE + x] = 200;
+            }
+        }
+        let mirrored = flip_gray(&img, GRAY_SIDE);
+        let a = SampleSet {
+            phashes: vec![phash(&img)],
+            gray: vec![img],
+        };
+        let b = SampleSet {
+            phashes: vec![phash(&mirrored)],
+            gray: vec![mirrored],
+        };
+
+        assert_eq!(compare(&a, &b, &Config::default()), None);
+        let flipped_config = Config {
+            compare_horizontally_flipped: true,
+            ..Config::default()
+        };
+        assert_eq!(compare(&a, &b, &flipped_config), Some(0.0));
+    }
+}

@@ -1,0 +1,393 @@
+//! Persistent GUI settings, stored as JSON next to the cache database.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::quality::{QualityCriteria, QualityCriterion};
+
+/// File name of the GUI settings file, next to `videoduplicate.db`.
+pub const SETTINGS_FILE_NAME: &str = "videoduplicate_gui.json";
+/// Schema version written by this build.
+pub const SETTINGS_VERSION: u32 = 1;
+
+/// Which result-table columns are visible.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnVisibility {
+    pub path: bool,
+    pub size: bool,
+    pub duration: bool,
+    pub resolution: bool,
+    pub codec: bool,
+    pub bitrate: bool,
+    pub fps: bool,
+    pub similarity: bool,
+    pub modified: bool,
+}
+
+impl Default for ColumnVisibility {
+    fn default() -> Self {
+        Self {
+            path: true,
+            size: true,
+            duration: true,
+            resolution: true,
+            codec: true,
+            bitrate: true,
+            fps: true,
+            similarity: true,
+            modified: true,
+        }
+    }
+}
+
+/// User filter applied to the results list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResultsFilter {
+    /// A path must contain every substring to pass.
+    pub path_contains: Vec<String>,
+    /// A path containing any of these substrings is hidden.
+    pub path_not_contains: Vec<String>,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+}
+
+impl ResultsFilter {
+    /// Whether `path`/`size` passes the filter. On Windows the path
+    /// comparison is case-insensitive.
+    pub fn matches(&self, path: &Path, size: u64) -> bool {
+        if self.min_size.is_some_and(|min| size < min) {
+            return false;
+        }
+        if self.max_size.is_some_and(|max| size > max) {
+            return false;
+        }
+        let path = normalized(&path.to_string_lossy());
+        self.path_contains
+            .iter()
+            .all(|needle| path.contains(normalized(needle).as_str()))
+            && !self
+                .path_not_contains
+                .iter()
+                .any(|needle| path.contains(normalized(needle).as_str()))
+    }
+}
+
+/// Windows paths compare case-insensitively; elsewhere keep the exact text.
+fn normalized(text: &str) -> String {
+    #[cfg(windows)]
+    {
+        text.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text.to_string()
+    }
+}
+
+/// Everything the GUI remembers between runs. Unknown keys are ignored and
+/// missing keys fall back to the defaults.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuiSettings {
+    pub version: u32,
+    pub config: Config,
+    pub profile: Option<String>,
+    pub dark_mode: Option<bool>,
+    pub root_input: String,
+    pub reference_input: String,
+    pub session_path: String,
+    pub columns: ColumnVisibility,
+    pub filter: ResultsFilter,
+    pub quality_order: Vec<QualityCriterion>,
+    pub quality_disabled: Vec<QualityCriterion>,
+    pub compact_rows: bool,
+    pub show_delta: bool,
+    pub dupes_only: bool,
+    pub thumbnail_position_percent: f32,
+    pub thumbnail_cache_limit: usize,
+}
+
+impl Default for GuiSettings {
+    fn default() -> Self {
+        Self {
+            version: SETTINGS_VERSION,
+            config: Config::default(),
+            profile: None,
+            dark_mode: None,
+            root_input: String::new(),
+            reference_input: String::new(),
+            session_path: "session.json".to_string(),
+            columns: ColumnVisibility::default(),
+            filter: ResultsFilter::default(),
+            quality_order: QualityCriteria::default().order,
+            quality_disabled: Vec::new(),
+            compact_rows: false,
+            show_delta: true,
+            dupes_only: false,
+            thumbnail_position_percent: 0.0,
+            thumbnail_cache_limit: 256,
+        }
+    }
+}
+
+/// Result of reading the settings file.
+pub struct LoadedSettings {
+    pub settings: GuiSettings,
+    /// Human-readable problem with the file, shown in the toolbar.
+    pub warning: Option<String>,
+    /// True when the file must not be overwritten silently: it was written by
+    /// a newer schema version or could not be read/parsed, so it may hold
+    /// fields this build would drop.
+    pub preserve_file: bool,
+}
+
+impl GuiSettings {
+    /// Reads the settings file. A missing file is not an error; an unreadable
+    /// file or a newer schema version is reported through the warning string
+    /// and marks the file as one to preserve.
+    pub fn load(path: &Path) -> LoadedSettings {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return LoadedSettings {
+                    settings: Self::default(),
+                    warning: None,
+                    preserve_file: false,
+                };
+            }
+            Err(err) => {
+                return LoadedSettings {
+                    settings: Self::default(),
+                    warning: Some(format!("Cannot read the settings file: {err}")),
+                    preserve_file: true,
+                };
+            }
+        };
+        match serde_json::from_str::<Self>(&text) {
+            Ok(settings) if settings.version > SETTINGS_VERSION => {
+                let warning = format!(
+                    "The settings file was written by a newer version ({}); some settings may be ignored.",
+                    settings.version
+                );
+                LoadedSettings {
+                    settings,
+                    warning: Some(warning),
+                    preserve_file: true,
+                }
+            }
+            Ok(settings) => LoadedSettings {
+                settings,
+                warning: None,
+                preserve_file: false,
+            },
+            Err(err) => LoadedSettings {
+                settings: Self::default(),
+                warning: Some(format!("Cannot read the settings file: {err}")),
+                preserve_file: true,
+            },
+        }
+    }
+
+    /// Copies the settings file to `<name>.bak` before it is overwritten.
+    /// Returns the backup path, or `None` when there was no file to keep.
+    pub fn backup(path: &Path) -> std::io::Result<Option<std::path::PathBuf>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let backup = path.with_extension("json.bak");
+        std::fs::copy(path, &backup)?;
+        Ok(Some(backup))
+    }
+
+    /// Writes the settings with this build's schema version stamped on them,
+    /// after backing the existing file up when `preserve` says it holds
+    /// content this build must not silently overwrite (a newer schema or an
+    /// unparsable file).
+    pub fn save_preserving(
+        &self,
+        path: &Path,
+        preserve: bool,
+    ) -> std::io::Result<Option<std::path::PathBuf>> {
+        let backup = if preserve { Self::backup(path)? } else { None };
+        self.save(path)?;
+        Ok(backup)
+    }
+
+    /// Writes the settings atomically: a temporary file is renamed over the
+    /// target so a crash never leaves a half-written file. The written file
+    /// always carries this build's schema version.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut settings = self.clone();
+        settings.version = SETTINGS_VERSION;
+        let json = serde_json::to_string_pretty(&settings).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::config::Config;
+
+    /// Writes a settings file carrying a newer schema version, by hand: the
+    /// save path always stamps this build's version.
+    fn write_newer_settings_file(path: &Path) {
+        let mut value = serde_json::to_value(GuiSettings::default()).unwrap();
+        value["version"] = serde_json::json!(SETTINGS_VERSION + 1);
+        std::fs::write(path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn missing_settings_file_gives_defaults_without_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = GuiSettings::load(&dir.path().join(SETTINGS_FILE_NAME));
+        assert_eq!(loaded.settings, GuiSettings::default());
+        assert!(loaded.warning.is_none());
+        assert!(!loaded.preserve_file);
+    }
+
+    #[test]
+    fn broken_settings_file_gives_defaults_and_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        std::fs::write(&path, "{ not json").unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert_eq!(loaded.settings, GuiSettings::default());
+        assert!(loaded.warning.is_some());
+        assert!(
+            loaded.preserve_file,
+            "a file that cannot be parsed must not be overwritten silently"
+        );
+    }
+
+    #[test]
+    fn newer_settings_version_is_reported_but_still_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        write_newer_settings_file(&path);
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.unwrap().contains("version"));
+        assert_eq!(loaded.settings.config, Config::default());
+        assert!(loaded.preserve_file);
+    }
+
+    #[test]
+    fn save_then_load_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            compact_rows: true,
+            filter: ResultsFilter {
+                path_contains: vec!["movie".into()],
+                ..Default::default()
+            },
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings, settings);
+    }
+
+    #[test]
+    fn save_stamps_the_current_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            version: SETTINGS_VERSION + 5,
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["version"], SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn save_preserving_backs_up_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        write_newer_settings_file(&path);
+        let original = std::fs::read_to_string(&path).unwrap();
+
+        let loaded = GuiSettings::load(&path);
+        let backup = loaded
+            .settings
+            .save_preserving(&path, loaded.preserve_file)
+            .unwrap()
+            .expect("a newer-version file must be backed up");
+
+        assert_eq!(backup, path.with_extension("json.bak"));
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["version"], SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn save_preserving_leaves_no_backup_without_preserve() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        GuiSettings::default().save(&path).unwrap();
+        assert_eq!(
+            GuiSettings::default()
+                .save_preserving(&path, false)
+                .unwrap(),
+            None
+        );
+        assert!(!path.with_extension("json.bak").exists());
+    }
+
+    #[test]
+    fn filter_matches_path_and_size() {
+        let filter = ResultsFilter {
+            path_contains: vec!["clip".into()],
+            path_not_contains: vec!["draft".into()],
+            min_size: Some(10),
+            max_size: Some(100),
+            ..Default::default()
+        };
+        assert!(filter.matches(Path::new("C:/v/clip a.mp4"), 50));
+        assert!(!filter.matches(Path::new("C:/v/clip a.mp4"), 5));
+        assert!(!filter.matches(Path::new("C:/v/draft clip.mp4"), 50));
+        assert!(!filter.matches(Path::new("C:/v/other.mp4"), 50));
+    }
+
+    #[test]
+    fn partial_settings_file_fills_missing_keys_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        std::fs::write(&path, r#"{"compact_rows": true, "unknown_key": 7}"#).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert!(!loaded.preserve_file);
+        assert!(loaded.settings.compact_rows);
+        assert_eq!(loaded.settings.version, SETTINGS_VERSION);
+        assert_eq!(loaded.settings.config, Config::default());
+    }
+
+    #[test]
+    fn columns_are_all_visible_by_default() {
+        let columns = ColumnVisibility::default();
+        assert!(columns.path && columns.size && columns.duration);
+        assert!(columns.resolution && columns.codec && columns.bitrate);
+        assert!(columns.fps && columns.similarity && columns.modified);
+    }
+}

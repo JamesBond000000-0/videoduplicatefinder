@@ -1,0 +1,378 @@
+use std::path::{Path, PathBuf};
+
+/// Name of the quarantine folder created inside the scan root.
+pub const QUARANTINE_DIR_NAME: &str = ".duplicates";
+
+/// One completed move, enough to undo it and to audit it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveRecord {
+    pub original: PathBuf,
+    pub moved: PathBuf,
+}
+
+/// Moves a duplicate file into `<root>/.duplicates/`, returning the new path.
+///
+/// The file must exist, live inside `root`, and not already be quarantined.
+/// Name collisions get a " (n)" suffix.
+pub fn move_to_quarantine(root: &Path, path: &Path) -> std::io::Result<PathBuf> {
+    let canonical_root = root.canonicalize()?;
+    let canonical_path = path.canonicalize()?; // fails when the file is missing
+
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} is outside the scan root {}",
+                canonical_path.display(),
+                canonical_root.display()
+            ),
+        ));
+    }
+    if !canonical_path.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a file", canonical_path.display()),
+        ));
+    }
+
+    let quarantine = canonical_root.join(QUARANTINE_DIR_NAME);
+    if canonical_path.starts_with(&quarantine) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is already quarantined", canonical_path.display()),
+        ));
+    }
+    std::fs::create_dir_all(&quarantine)?;
+
+    let file_name = canonical_path
+        .file_name()
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+        })?
+        .to_string_lossy()
+        .to_string();
+    let (stem, extension) = match file_name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem.to_string(), format!(".{extension}")),
+        _ => (file_name.clone(), String::new()),
+    };
+
+    let mut destination = quarantine.join(&file_name);
+    let mut counter = 1u32;
+    while destination.exists() {
+        destination = quarantine.join(format!("{stem} ({counter}){extension}"));
+        counter += 1;
+    }
+
+    std::fs::rename(&canonical_path, &destination)?;
+    Ok(destination)
+}
+
+/// Like [`move_to_quarantine`], but refuses when the file changed since it was
+/// scanned (size or modification time differ) - a stale cache row must never
+/// authorize moving a file whose content is no longer what was reviewed.
+pub fn move_to_quarantine_if_unchanged(
+    root: &Path,
+    path: &Path,
+    expected_size: u64,
+    expected_mtime: i64,
+) -> std::io::Result<PathBuf> {
+    let metadata = std::fs::metadata(path)?;
+    if metadata.len() != expected_size || crate::scan::mtime_millis(&metadata) != expected_mtime {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} changed since it was scanned; rescan before moving it",
+                path.display()
+            ),
+        ));
+    }
+    move_to_quarantine(root, path)
+}
+
+/// Moves a quarantined file back to its original location.
+pub fn undo_move(record: &MoveRecord) -> std::io::Result<()> {
+    if record.original.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "{} already exists; refusing to overwrite it",
+                record.original.display()
+            ),
+        ));
+    }
+    if let Some(parent) = record.original.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(&record.moved, &record.original)
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+/// Replaces `duplicate` with a hard link to `keeper`, reclaiming the
+/// duplicate's disk space while keeping its path usable.
+pub fn replace_with_hardlink(keeper: &Path, duplicate: &Path) -> std::io::Result<()> {
+    let keeper = keeper.canonicalize()?;
+    let duplicate = duplicate.canonicalize()?;
+    if keeper == duplicate {
+        return Ok(());
+    }
+
+    // Link under a temporary name first, so a failure never loses the duplicate.
+    let temp = duplicate.with_file_name(format!(
+        ".{}.vdf-link-tmp",
+        duplicate
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    ));
+    let _ = std::fs::remove_file(&temp);
+    std::fs::hard_link(&keeper, &temp)?;
+    if let Err(err) = std::fs::remove_file(&duplicate) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    std::fs::rename(&temp, &duplicate)?;
+    Ok(())
+}
+
+/// Appends audit rows (timestamp, original, moved) as CSV to `log_path`.
+pub fn append_move_log(log_path: &Path, records: &[MoveRecord]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    if records.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = log_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    for record in records {
+        writeln!(
+            file,
+            "{timestamp},{},{}",
+            csv_field(&record.original.display().to_string()),
+            csv_field(&record.moved.display().to_string())
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn setup() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        fs::create_dir(&root).unwrap();
+        (dir, root)
+    }
+
+    #[test]
+    fn moves_file_into_quarantine() {
+        let (_dir, root) = setup();
+        let file = root.join("a.mp4");
+        fs::write(&file, b"content").unwrap();
+
+        let moved = move_to_quarantine(&root, &file).unwrap();
+
+        assert!(!file.exists());
+        assert!(moved.exists());
+        assert_eq!(moved.file_name().unwrap(), "a.mp4");
+        assert_eq!(fs::read(&moved).unwrap(), b"content");
+        assert!(moved.starts_with(root.canonicalize().unwrap().join(QUARANTINE_DIR_NAME)));
+    }
+
+    #[test]
+    fn rejects_path_outside_root() {
+        let (_dir, root) = setup();
+        let outside = _dir.path().join("outside.mp4");
+        fs::write(&outside, b"x").unwrap();
+
+        let err = move_to_quarantine(&root, &outside).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(outside.exists(), "file must not be moved");
+    }
+
+    #[test]
+    fn rejects_missing_file() {
+        let (_dir, root) = setup();
+        assert!(move_to_quarantine(&root, &root.join("nope.mp4")).is_err());
+    }
+
+    #[test]
+    fn rejects_file_already_in_quarantine() {
+        let (_dir, root) = setup();
+        let file = root.join("a.mp4");
+        fs::write(&file, b"x").unwrap();
+        let moved = move_to_quarantine(&root, &file).unwrap();
+
+        let err = move_to_quarantine(&root, &moved).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn name_collisions_get_a_suffix() {
+        let (_dir, root) = setup();
+        let sub = root.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let first = root.join("a.mp4");
+        let second = sub.join("a.mp4");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+
+        let moved_first = move_to_quarantine(&root, &first).unwrap();
+        let moved_second = move_to_quarantine(&root, &second).unwrap();
+
+        assert_eq!(moved_first.file_name().unwrap(), "a.mp4");
+        assert_eq!(moved_second.file_name().unwrap(), "a (1).mp4");
+        assert_eq!(fs::read(&moved_first).unwrap(), b"first");
+        assert_eq!(fs::read(&moved_second).unwrap(), b"second");
+    }
+
+    #[test]
+    fn unchanged_file_moves() {
+        let (_dir, root) = setup();
+        let file = root.join("a.mp4");
+        fs::write(&file, b"content").unwrap();
+        let metadata = fs::metadata(&file).unwrap();
+        let mtime = crate::scan::mtime_millis(&metadata);
+
+        let moved =
+            move_to_quarantine_if_unchanged(&root, &file, metadata.len(), mtime).unwrap();
+
+        assert!(!file.exists());
+        assert!(moved.exists());
+    }
+
+    #[test]
+    fn changed_file_is_refused() {
+        let (_dir, root) = setup();
+        let file = root.join("a.mp4");
+        fs::write(&file, b"content").unwrap();
+        let metadata = fs::metadata(&file).unwrap();
+        let (size, mtime) = (metadata.len(), crate::scan::mtime_millis(&metadata));
+
+        fs::write(&file, b"content changed after the scan").unwrap();
+        let err = move_to_quarantine_if_unchanged(&root, &file, size, mtime).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(file.exists(), "changed file must stay in place");
+    }
+
+    #[test]
+    fn undo_move_restores_original() {
+        let (_dir, root) = setup();
+        let file = root.join("a.mp4");
+        fs::write(&file, b"content").unwrap();
+        let moved = move_to_quarantine(&root, &file).unwrap();
+        let record = MoveRecord {
+            original: file.clone(),
+            moved,
+        };
+
+        undo_move(&record).unwrap();
+
+        assert!(file.exists());
+        assert!(!record.moved.exists());
+        assert_eq!(fs::read(&file).unwrap(), b"content");
+    }
+
+    #[test]
+    fn undo_move_refuses_when_original_exists() {
+        let (_dir, root) = setup();
+        let file = root.join("a.mp4");
+        fs::write(&file, b"content").unwrap();
+        let moved = move_to_quarantine(&root, &file).unwrap();
+        fs::write(&file, b"new file at the original path").unwrap();
+        let record = MoveRecord {
+            original: file.clone(),
+            moved,
+        };
+
+        assert!(undo_move(&record).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"new file at the original path");
+    }
+
+    #[test]
+    fn move_log_appends_csv_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("moves.csv");
+        let records = [MoveRecord {
+            original: PathBuf::from("C:/videos/a.mp4"),
+            moved: PathBuf::from("C:/videos/.duplicates/a.mp4"),
+        }];
+
+        append_move_log(&log, &records).unwrap();
+        append_move_log(&log, &records).unwrap();
+
+        let lines: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 2, "second call must append, not overwrite");
+        assert!(lines[0].contains("C:/videos/a.mp4"));
+        assert!(lines[0].contains("C:/videos/.duplicates/a.mp4"));
+    }
+
+    #[test]
+    fn hardlink_replace_keeps_path_and_shares_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        let duplicate = dir.path().join("duplicate.mp4");
+        fs::write(&keeper, b"keeper").unwrap();
+        fs::write(&duplicate, b"duplicate").unwrap();
+
+        replace_with_hardlink(&keeper, &duplicate).unwrap();
+
+        assert_eq!(fs::read(&duplicate).unwrap(), b"keeper");
+        fs::write(&keeper, b"updated").unwrap();
+        assert_eq!(
+            fs::read(&duplicate).unwrap(),
+            b"updated",
+            "must be the same underlying file"
+        );
+    }
+
+    #[test]
+    fn hardlink_replace_missing_keeper_keeps_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        let duplicate = dir.path().join("duplicate.mp4");
+        fs::write(&duplicate, b"duplicate").unwrap();
+
+        assert!(replace_with_hardlink(&keeper, &duplicate).is_err());
+        assert!(duplicate.exists());
+        assert_eq!(fs::read(&duplicate).unwrap(), b"duplicate");
+    }
+
+    #[test]
+    fn move_log_quotes_commas() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("moves.csv");
+        let records = [MoveRecord {
+            original: PathBuf::from("C:/videos/a,b.mp4"),
+            moved: PathBuf::from("C:/videos/.duplicates/a,b.mp4"),
+        }];
+        append_move_log(&log, &records).unwrap();
+        let contents = fs::read_to_string(&log).unwrap();
+        assert!(contents.contains("\"C:/videos/a,b.mp4\""), "got: {contents}");
+    }
+}
