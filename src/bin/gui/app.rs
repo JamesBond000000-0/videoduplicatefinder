@@ -91,43 +91,20 @@ impl Profile {
     }
 
     fn apply(self, config: &mut Config) {
-        // A profile only describes comparison options: the folder filters,
-        // size limits, depth and threading settings are orthogonal and stay
-        // exactly as the user set them.
-        let reference_folders = std::mem::take(&mut config.reference_folders);
-        let excluded_dirs = std::mem::take(&mut config.excluded_dirs);
-        let min_file_size = config.min_file_size.take();
-        let max_file_size = config.max_file_size.take();
-        let max_depth = config.max_depth.take();
-        let include_hidden_dirs = config.include_hidden_dirs;
-        let scan_threads = config.scan_threads;
-        let treat_hardlinks_as_one = config.treat_hardlinks_as_one;
-        let force_hardlink = config.force_hardlink;
-
-        *config = Config {
-            use_phashing: matches!(self, Profile::PHash | Profile::Combined),
-            combine_grayscale_and_phash: self == Profile::Combined,
-            enable_partial_clip_detection: self == Profile::PartialClips,
-            // The profile owns the visual fingerprint too: PHash selects the
-            // pHash comparator (and its BK-tree reduction), the others the
-            // legacy grayscale path.
-            fingerprint: if self == Profile::PHash {
-                FingerprintKind::PHash
-            } else {
-                FingerprintKind::Gray
-            },
-            ..Config::default()
+        // A profile only describes comparison options: every other setting
+        // (folder filters, size limits, depth, threading, AI, tolerance
+        // display, ...) is orthogonal and stays exactly as the user set it.
+        config.use_phashing = matches!(self, Profile::PHash | Profile::Combined);
+        config.combine_grayscale_and_phash = self == Profile::Combined;
+        config.enable_partial_clip_detection = self == Profile::PartialClips;
+        // The profile owns the visual fingerprint too: PHash selects the
+        // pHash comparator (and its BK-tree reduction), the others the
+        // legacy grayscale path.
+        config.fingerprint = if self == Profile::PHash {
+            FingerprintKind::PHash
+        } else {
+            FingerprintKind::Gray
         };
-
-        config.reference_folders = reference_folders;
-        config.excluded_dirs = excluded_dirs;
-        config.min_file_size = min_file_size;
-        config.max_file_size = max_file_size;
-        config.max_depth = max_depth;
-        config.include_hidden_dirs = include_hidden_dirs;
-        config.scan_threads = scan_threads;
-        config.treat_hardlinks_as_one = treat_hardlinks_as_one;
-        config.force_hardlink = force_hardlink;
     }
 }
 
@@ -1876,6 +1853,7 @@ impl eframe::App for GuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use videoduplicate::config::TolerancePreset;
     use videoduplicate::pdq::PdqHash;
     use videoduplicate::pdq_scan::{compare_pdq_entries, PdqEntry};
     use videoduplicate::probe::EntryKind;
@@ -1960,6 +1938,25 @@ mod tests {
         assert_eq!(config.max_depth, Some(3));
         assert!(config.include_hidden_dirs);
         assert!(config.force_hardlink);
+    }
+
+    #[test]
+    fn profile_switch_keeps_non_comparison_settings() {
+        let mut config = Config {
+            verify_media_decode: true,
+            enable_ai_similarity: true,
+            comparison_side: 16,
+            hash_side: 16,
+            tolerance_preset: Some(TolerancePreset::Strict),
+            ..Config::default()
+        };
+        Profile::PartialClips.apply(&mut config);
+        assert!(config.enable_partial_clip_detection);
+        assert!(config.verify_media_decode);
+        assert!(config.enable_ai_similarity);
+        assert_eq!(config.comparison_side, 16);
+        assert_eq!(config.hash_side, 16);
+        assert_eq!(config.tolerance_preset, Some(TolerancePreset::Strict));
     }
 
     #[test]
