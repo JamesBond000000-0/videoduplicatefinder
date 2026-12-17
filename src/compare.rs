@@ -1,5 +1,7 @@
+use std::borrow::Cow;
+
 use crate::config::{Config, FingerprintKind};
-use crate::fingerprint::{percentage_difference, percentage_difference_masked};
+use crate::fingerprint::{bit_len, downscale_gray, percentage_difference, percentage_difference_masked};
 
 /// Per-entry sampled data used by the comparison functions.
 #[derive(Debug, Clone, Default)]
@@ -25,19 +27,25 @@ pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32
     if a.is_empty() {
         return None;
     }
+    let side = config.effective_comparison_side();
     let difference_limit = (1.0 - config.percent / 100.0) * a.len() as f32;
     let mut diff_sum = 0.0f32;
     for (frame_a, frame_b) in a.iter().zip(b) {
-        diff_sum += if config.ignore_black_pixels || config.ignore_white_pixels {
+        let (frame_a, scale) = downscale_to(frame_a, side);
+        let frame_b = downscale_to(frame_b, side).0;
+        let difference = if config.ignore_black_pixels || config.ignore_white_pixels {
             percentage_difference_masked(
-                frame_a,
-                frame_b,
+                &frame_a,
+                &frame_b,
                 config.ignore_black_pixels,
                 config.ignore_white_pixels,
             )
         } else {
-            percentage_difference(frame_a, frame_b)
+            percentage_difference(&frame_a, &frame_b)
         };
+        // Undo downscale_gray's squared-factor normalization so `percent`
+        // keeps its meaning at every side.
+        diff_sum += difference * scale;
         if diff_sum > difference_limit {
             return None; // already exceeding the tolerated difference
         }
@@ -46,10 +54,77 @@ pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32
     if difference.is_nan() { None } else { Some(difference) }
 }
 
+/// Downsamples a square gray frame to `side` when it is larger, returning the
+/// frame and the squared factor that [`downscale_gray`] normalized away.
+/// Frames of another size are compared as they are (factor 1).
+fn downscale_to(frame: &[u8], side: usize) -> (Cow<'_, [u8]>, f32) {
+    let from = (frame.len() as f64).sqrt() as usize;
+    if from * from == frame.len() && from > side && from % side == 0 {
+        let factor = (from / side) as f32;
+        (Cow::Owned(downscale_gray(frame, from, side)), factor * factor)
+    } else {
+        (Cow::Borrowed(frame), 1.0)
+    }
+}
+
 /// Maximum Hamming distance between two 64-bit hashes that still counts as a
 /// matching sample at the configured similarity threshold.
 pub fn max_hash_bits(config: &Config) -> u32 {
     ((1.0 - config.percent as f64 / 100.0) * 64.0).floor() as u32
+}
+
+/// Hamming distance between two word sequences, counting only the first
+/// `bit_len` bits.
+fn word_distance(a: &[u64], b: &[u64], bit_len: u32) -> u32 {
+    let mut distance = 0u32;
+    let mut remaining = bit_len;
+    for (x, y) in a.iter().zip(b) {
+        if remaining == 0 {
+            break;
+        }
+        let mut xor = x ^ y;
+        if remaining < 64 {
+            xor &= (1u64 << remaining) - 1;
+        }
+        distance += xor.count_ones();
+        remaining = remaining.saturating_sub(64);
+    }
+    distance
+}
+
+/// Variable-bit-length hash comparison with the quorum of [`compare_phash`]:
+/// a sample matches when its Hamming distance is at most
+/// `floor((1 - percent/100) * bit_len)`. Returns the mean dissimilarity.
+pub fn compare_words(
+    a: &[Vec<u64>],
+    b: &[Vec<u64>],
+    bit_len: u32,
+    config: &Config,
+) -> Option<f32> {
+    let sample_count = a.len().min(b.len());
+    if sample_count == 0 || bit_len == 0 {
+        return None;
+    }
+    let required_matches = config.required_phash_matches(sample_count);
+    let max_bits = ((1.0 - config.percent as f64 / 100.0) * bit_len as f64).floor() as u32;
+
+    let mut matches = 0usize;
+    let mut diff_sum = 0.0f32;
+    for j in 0..sample_count {
+        let distance = word_distance(&a[j], &b[j], bit_len);
+        let similarity = 1.0 - distance as f32 / bit_len as f32;
+        diff_sum += 1.0 - similarity;
+        if distance <= max_bits {
+            matches += 1;
+        } else if matches + (sample_count - j - 1) < required_matches {
+            return None; // quorum unreachable
+        }
+    }
+    if matches < required_matches {
+        return None;
+    }
+    let difference = diff_sum / sample_count as f32;
+    if difference.is_nan() { None } else { Some(difference) }
 }
 
 /// pHash comparison with quorum (VDF `TryComparePHashes`).
@@ -92,6 +167,19 @@ pub fn derived_hashes(set: &SampleSet, kind: FingerprintKind) -> Vec<u64> {
         .map(|(i, frame)| {
             crate::fingerprint::hash_for(kind, frame, set.phashes.get(i).copied().unwrap_or(0))
         })
+        .collect()
+}
+
+/// Per-position hash word sequences of a sample set under a bit-producing
+/// fingerprint kind (`AHash`/`DHash`/`WHash`).
+pub fn derived_hash_words(
+    set: &SampleSet,
+    kind: FingerprintKind,
+    side: usize,
+) -> Vec<Vec<u64>> {
+    set.gray
+        .iter()
+        .map(|frame| crate::fingerprint::hash_words(frame, kind, side))
         .collect()
 }
 
@@ -215,7 +303,15 @@ fn compare_direction(a: &SampleSet, b: &SampleSet, config: &Config) -> Option<f3
         return match config.fingerprint {
             FingerprintKind::PDQ => None,
             FingerprintKind::PHash => compare_phash(&a.phashes, &b.phashes, config),
-            kind => compare_phash(&derived_hashes(a, kind), &derived_hashes(b, kind), config),
+            kind => {
+                let side = config.effective_comparison_side();
+                compare_words(
+                    &derived_hash_words(a, kind, side),
+                    &derived_hash_words(b, kind, side),
+                    bit_len(side),
+                    config,
+                )
+            }
         };
     }
     if config.combine_grayscale_and_phash {
@@ -506,6 +602,43 @@ mod tests {
             ..Config::default()
         };
         assert!(compare_with_confirmation(&a, &b, &config).is_some());
+    }
+
+    // ---- variable bit length / tolerance presets ----
+
+    #[test]
+    fn compare_words_honors_the_bit_length() {
+        // One 128-bit hash: 8 bits differ -> similarity 120/128 = 0.9375.
+        let a = vec![vec![0u64, 0u64]];
+        let b = vec![vec![0xFFu64, 0u64]];
+        let config = Config { percent: 90.0, phash_required_matching_sample_ratio: 1.0, ..Config::default() };
+        let difference = compare_words(&a, &b, 128, &config).unwrap();
+        assert!((difference - 8.0 / 128.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compare_words_at_64_bits_matches_compare_phash() {
+        let config = Config { percent: 90.0, ..Config::default() };
+        let a = [0u64, 7, u64::MAX, 0x0F];
+        let b = [0u64, 0x3F ^ 7, u64::MAX, 0x0F ^ 0xFF];
+        let words = |hashes: &[u64]| hashes.iter().map(|&hash| vec![hash]).collect::<Vec<_>>();
+        assert_eq!(
+            compare_words(&words(&a), &words(&b), 64, &config),
+            compare_phash(&a, &b, &config)
+        );
+    }
+
+    #[test]
+    fn preset_values_apply_once() {
+        use crate::config::TolerancePreset;
+
+        let mut config = Config::default();
+        TolerancePreset::Strict.apply(&mut config);
+        assert_eq!(config.percent, 98.0);
+        assert!(config.use_ssim_confirmation);
+        TolerancePreset::Loose.apply(&mut config);
+        assert_eq!(config.percent, 90.0);
+        assert!(!config.use_ssim_confirmation);
     }
 
     #[test]

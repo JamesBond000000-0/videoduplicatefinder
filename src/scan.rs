@@ -8,7 +8,7 @@ use walkdir::WalkDir;
 
 use crate::audio::fingerprint_from_pcm;
 use crate::cache::{decide, Cache, CacheDecision, CachedFile, CachedSample};
-use crate::compare::{compare_with_confirmation, derived_hashes, duration_matches, SampleSet};
+use crate::compare::{compare_with_confirmation, derived_hash_words, duration_matches, SampleSet};
 use crate::config::{Config, FingerprintKind};
 use crate::fingerprint::{phash, sample_positions, sample_timestamp, verify_gray_scale};
 use crate::group::{connected_components, daisy_chain_split};
@@ -675,24 +675,39 @@ pub fn compare_entries_with(
     // 64-bit hash the pair comparator actually uses, and orientation-tolerant
     // matching (rotation or mirroring) is off. Grayscale/combined comparison can
     // accept pairs whose pHash disagrees, a rotated or mirrored match would be
-    // pruned by the tree, and PDQ is grouped elsewhere, so those get no tree.
+    // pruned by the tree, wider hashes are not indexed, and PDQ is grouped
+    // elsewhere, so those get no tree.
     let orientation_comparison_enabled =
         config.compare_rotated || config.compare_horizontally_flipped;
-    let reduction_kind = match config.fingerprint {
-        FingerprintKind::PHash
-        | FingerprintKind::AHash
-        | FingerprintKind::DHash
-        | FingerprintKind::WHash => Some(config.fingerprint),
-        FingerprintKind::Gray | FingerprintKind::PDQ => None,
+    let side = config.effective_comparison_side();
+    let reduction_bit_len = match config.fingerprint {
+        FingerprintKind::PHash => 64,
+        FingerprintKind::AHash | FingerprintKind::DHash | FingerprintKind::WHash => {
+            crate::fingerprint::bit_len(side)
+        }
+        FingerprintKind::Gray | FingerprintKind::PDQ => 0,
     };
-    let candidate_pairs: Option<std::collections::HashSet<(usize, usize)>> = reduction_kind
-        .filter(|_| !orientation_comparison_enabled)
-        .map(|kind| {
+    let candidate_pairs: Option<std::collections::HashSet<(usize, usize)>> =
+        if reduction_bit_len == 64 && !orientation_comparison_enabled {
+            let kind = config.fingerprint;
             let max_bits = crate::compare::max_hash_bits(config);
-            let hashes: Vec<Vec<u64>> =
-                prepared.iter().map(|set| derived_hashes(set, kind)).collect();
-            phash_candidate_pairs(&hashes, max_bits)
-        });
+            let hashes: Vec<Vec<u64>> = prepared
+                .iter()
+                .map(|set| {
+                    if kind == FingerprintKind::PHash {
+                        set.phashes.clone()
+                    } else {
+                        derived_hash_words(set, kind, side)
+                            .into_iter()
+                            .map(|words| words.first().copied().unwrap_or(0))
+                            .collect()
+                    }
+                })
+                .collect();
+            Some(phash_candidate_pairs(&hashes, max_bits))
+        } else {
+            None
+        };
 
     for i in 0..usable.len() {
         for j in i + 1..usable.len() {
