@@ -7,7 +7,8 @@ use crate::probe::{parse_ffprobe_json, MediaInfo};
 use crate::thumbnail::{THUMB_HEIGHT, THUMB_WIDTH};
 
 /// Where sampled frames and media info come from (FFmpeg CLI by default).
-pub trait FrameSource {
+/// Scans share one source between worker threads, so it must be `Send + Sync`.
+pub trait FrameSource: Send + Sync {
     fn probe(&self, path: &Path) -> anyhow::Result<MediaInfo>;
     /// One 32x32 gray frame at `timestamp_seconds`, or None when nothing decodes.
     fn gray_frame(&self, path: &Path, timestamp_seconds: f64) -> anyhow::Result<Option<Vec<u8>>>;
@@ -22,6 +23,16 @@ pub trait FrameSource {
         _max_frames: usize,
     ) -> anyhow::Result<Vec<Vec<u8>>> {
         anyhow::bail!("dense RGB sampling is not supported by this source")
+    }
+
+    /// One `size` x `size` RGB24 frame at `timestamp_seconds`, for AI matching.
+    fn ai_frame(
+        &self,
+        _path: &Path,
+        _timestamp_seconds: f64,
+        _size: usize,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        anyhow::bail!("AI frame sampling is not supported by this source")
     }
 
     /// One 512x512 gray frame at `timestamp_seconds`, for PDQ.
@@ -40,6 +51,22 @@ pub trait FrameSource {
         _timestamp_seconds: f64,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         anyhow::bail!("RGB thumbnail sampling is not supported by this source")
+    }
+
+    /// Full-decode verification: `true` when every frame decodes cleanly.
+    fn verify_decodes(&self, _path: &Path) -> anyhow::Result<bool> {
+        anyhow::bail!("full decode verification is not supported by this source")
+    }
+
+    /// Reason a full decode failed: `None` when the file decodes, `Some` when
+    /// it is broken. The default derives a generic reason from
+    /// [`FrameSource::verify_decodes`]; the ffmpeg source returns its stderr.
+    fn verify_decode_reason(&self, path: &Path) -> anyhow::Result<Option<String>> {
+        Ok(if self.verify_decodes(path)? {
+            None
+        } else {
+            Some("full decode failed".to_string())
+        })
     }
 }
 
@@ -211,6 +238,33 @@ impl CliFfmpeg {
         ]));
         args
     }
+
+    /// Arguments for a full decode into the null muxer (`--check-broken`).
+    pub fn verify_ffmpeg_args(path: &Path) -> Vec<OsString> {
+        let mut args = os_args(&["-v", "error", "-i"]);
+        args.push(path.into());
+        args.extend(os_args(&["-f", "null", "-"]));
+        args
+    }
+
+    /// Full decode into the null muxer: `None` when every frame decodes,
+    /// otherwise ffmpeg's stderr as the failure reason.
+    pub fn decode_failure(&self, path: &Path) -> anyhow::Result<Option<String>> {
+        let output = Command::new(&self.ffmpeg)
+            .args(Self::verify_ffmpeg_args(path))
+            .stdin(Stdio::null())
+            .output()?;
+        if output.status.success() {
+            return Ok(None);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        Ok(Some(if stderr.is_empty() {
+            format!("ffmpeg exited with {}", output.status)
+        } else {
+            stderr.to_string()
+        }))
+    }
 }
 
 fn run_capture(program: &OsStr, args: &[OsString]) -> anyhow::Result<Vec<u8>> {
@@ -298,6 +352,31 @@ impl FrameSource for CliFfmpeg {
             .chunks_exact(FRAME_BYTES)
             .map(|frame| frame.to_vec())
             .collect())
+    }
+
+    fn ai_frame(
+        &self,
+        path: &Path,
+        timestamp_seconds: f64,
+        size: usize,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let bytes = run_capture(
+            &self.ffmpeg,
+            &Self::rgb_frame_args(path, timestamp_seconds, size, size),
+        )?;
+        match bytes.len() {
+            0 => Ok(None),
+            len if len == size * size * 3 => Ok(Some(bytes)),
+            other => anyhow::bail!("unexpected AI frame size: {other} bytes"),
+        }
+    }
+
+    fn verify_decodes(&self, path: &Path) -> anyhow::Result<bool> {
+        Ok(self.decode_failure(path)?.is_none())
+    }
+
+    fn verify_decode_reason(&self, path: &Path) -> anyhow::Result<Option<String>> {
+        self.decode_failure(path)
     }
 }
 
@@ -387,6 +466,16 @@ mod tests {
     }
 
     #[test]
+    fn verify_args_decode_to_the_null_muxer() {
+        let args = CliFfmpeg::verify_ffmpeg_args(Path::new("in.mp4"));
+        let expected: Vec<OsString> = ["-v", "error", "-i", "in.mp4", "-f", "null", "-"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[test]
     fn dense_rgb_args_match_vdf() {
         let args = CliFfmpeg::dense_rgb_args(Path::new("in.mp4"), 5.0, 400);
         let expected: Vec<OsString> = [
@@ -415,6 +504,30 @@ mod tests {
         .map(OsString::from)
         .collect();
         assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn sources_without_ai_sampling_report_it() {
+        struct BareSource;
+        impl FrameSource for BareSource {
+            fn probe(&self, _path: &Path) -> anyhow::Result<MediaInfo> {
+                unimplemented!()
+            }
+            fn gray_frame(
+                &self,
+                _path: &Path,
+                _timestamp_seconds: f64,
+            ) -> anyhow::Result<Option<Vec<u8>>> {
+                unimplemented!()
+            }
+            fn audio_pcm(&self, _path: &Path) -> anyhow::Result<Vec<i16>> {
+                unimplemented!()
+            }
+        }
+        let err = BareSource
+            .ai_frame(Path::new("in.mp4"), 0.0, 224)
+            .unwrap_err();
+        assert!(err.to_string().contains("AI frame sampling"));
     }
 
     #[test]

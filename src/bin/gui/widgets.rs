@@ -34,8 +34,8 @@ pub fn middle_ellipsis(text: &str, max_chars: usize) -> String {
 
 /// Draws a path in the small monospace font, elided in the middle when the
 /// available width cannot show all of it, with the full path as the hover
-/// tooltip.
-pub fn path_label(ui: &mut egui::Ui, path: &Path) {
+/// tooltip. `extra_tooltip` is appended on a second line (hard-link aliases).
+pub fn path_label(ui: &mut egui::Ui, path: &Path, extra_tooltip: Option<&str>) {
     let full = path.display().to_string();
     let font = egui::FontId::new(
         egui::TextStyle::Small.resolve(ui.style()).size,
@@ -67,7 +67,10 @@ pub fn path_label(ui: &mut egui::Ui, path: &Path) {
         .truncate()
         .sense(egui::Sense::hover()),
     )
-    .on_hover_text(full);
+    .on_hover_text(match extra_tooltip {
+        Some(extra) => format!("{full}\n{extra}"),
+        None => full,
+    });
 }
 
 #[cfg(test)]
@@ -110,7 +113,12 @@ mod tests {
     fn path_label_draws_without_panicking() {
         egui::__run_test_ui(|ui| {
             ui.set_max_width(60.0);
-            path_label(ui, Path::new(r"C:\very\long\folder\name\video.mp4"));
+            path_label(ui, Path::new(r"C:\very\long\folder\name\video.mp4"), None);
+            path_label(
+                ui,
+                Path::new(r"C:\very\long\folder\name\video.mp4"),
+                Some("2 hardlink alias(es)"),
+            );
         });
     }
 }

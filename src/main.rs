@@ -1,40 +1,153 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use videoduplicate::actions::{execute, plan, FileAction};
 use videoduplicate::cache::Cache;
 use videoduplicate::config::Config;
-use videoduplicate::exact::find_duplicates;
+use videoduplicate::exact::find_duplicates_with;
+use videoduplicate::lint::{lint, LintConfig, LintKind};
 use videoduplicate::replication::replication_report;
+use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
-use videoduplicate::scan::{compare_entries, find_partial_clips, scan};
+use videoduplicate::scan::{
+    compare_entries_with_ai, find_partial_clips, mtime_millis, scan, AiEmbeddings,
+    NearDuplicateGroup, ScannedEntry,
+};
+use videoduplicate::selection::select_all_but_keeper;
 use videoduplicate::session::SessionData;
+
+/// Parses the `--action` value. `move-to` is not offered on the command line.
+fn parse_action(value: &str) -> Option<FileAction> {
+    match value {
+        "quarantine" => Some(FileAction::MoveToQuarantine),
+        "trash" => Some(FileAction::Trash),
+        "delete" => Some(FileAction::Delete),
+        _ => None,
+    }
+}
+
+fn action_label(action: &FileAction) -> &'static str {
+    match action {
+        FileAction::MoveToQuarantine => "quarantine",
+        FileAction::MoveTo(_) => "move-to",
+        FileAction::Trash => "trash",
+        FileAction::Delete => "delete",
+    }
+}
+
+/// Human-readable byte size, e.g. `1.5 MiB`.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Loads the ONNX embedder shared by both AI passes, honoring
+/// `Config.ai_model_spec`. A load failure is printed once and returns `None`.
+#[cfg(feature = "onnx")]
+fn load_ai_embedder(
+    ai_model: &std::path::Path,
+    config: &Config,
+) -> Option<videoduplicate::ai_onnx::OnnxEmbedder> {
+    match videoduplicate::ai_onnx::OnnxEmbedder::with_spec(ai_model, &config.ai_model_spec) {
+        Ok(embedder) => Some(embedder),
+        Err(err) => {
+            eprintln!("Cannot load AI model {}: {err:#}", ai_model.display());
+            None
+        }
+    }
+}
+
+/// Runs the whole-video AI embedding pass, reusing cached embeddings.
+/// Prints (but does not fail on) per-file errors; `None` means no AI pairs.
+#[cfg(feature = "onnx")]
+fn embed_ai_embeddings(
+    embedder: &mut videoduplicate::ai_onnx::OnnxEmbedder,
+    entries: &[ScannedEntry],
+    config: &Config,
+    cache: &mut Cache,
+    source: &CliFfmpeg,
+) -> Option<AiEmbeddings> {
+    match videoduplicate::scan::embed_ai_frames(entries, config, cache, source, embedder) {
+        Ok((embeddings, errors)) => {
+            for (path, error) in &errors {
+                eprintln!(
+                    "warning: AI embedding skipped {}: {error}",
+                    path.display()
+                );
+            }
+            Some(embeddings)
+        }
+        Err(err) => {
+            eprintln!("AI embedding pass failed: {err:#}");
+            None
+        }
+    }
+}
+
+/// Without the `onnx` feature `--ai-similarity` is warned about and ignored,
+/// so the pass is never requested.
+#[cfg(not(feature = "onnx"))]
+fn embed_ai_embeddings(
+    _ai_model: &std::path::Path,
+    _entries: &[ScannedEntry],
+    _config: &Config,
+    _cache: &mut Cache,
+    _source: &CliFfmpeg,
+) -> Option<AiEmbeddings> {
+    None
+}
 
 fn usage() -> ! {
     eprintln!(
-        "usage: videoduplicate <exact|scan|compare|find> <folder> [options]\n\
+        "usage: videoduplicate <exact|scan|compare|find|music|names|dirs|lint> <folder> [options]\n\
          \n\
          commands:\n\
            exact    byte-identical duplicates only\n\
            scan     probe + sample media and fill the cache\n\
            compare  group cached entries by similarity\n\
            find     scan, then compare\n\
+           music    duplicate detection for music files (tags, optional audio content)\n\
+           names    fuzzy file-name duplicates (name similarity + size tolerance)\n\
+           dirs     duplicate folder trees (bottom-up digest of every file)\n\
+           lint     filesystem hygiene: broken symlinks, empty files/dirs, non-stripped binaries, bad uid/gid\n\
          \n\
          options:\n\
+           --all-files        exact mode: compare every file, not only videos\n\
            --db <path>        cache database (default: videoduplicate.db)\n\
-           --percent <n>      similarity threshold (default: 96)\n\
+           --percent <n>      similarity threshold (default: 96; music: tag threshold, default 85)\n\
            --thumbnails <n>   samples per video (default: 1)\n\
            --phash            compare by perceptual hash instead of grayscale\n\
            --combined         accept grayscale OR perceptual hash matches\n\
            --no-images        skip image files\n\
            --partial          enable partial-clip detection (audio fingerprint)\n\
+           --check-broken     fully decode every file and report broken media\n\
            --no-visual-confirm  skip visual confirmation of partial clips\n\
            --ai-partial       enable AI dense partial detection (needs --features onnx)\n\
+           --ai-similarity    add whole-video AI similarity to grouping (needs --features onnx)\n\
            --ai-model <path>  ONNX model (default: models/dinov2-small-int8.onnx)\n\
+           --content          music mode: compare audio content as well as tags\n\
            --save-session <path>  write the results as a restorable JSON session\n\
            --keep <n>         report over/under-replicated groups at n copies\n\
+           --action <kind>    act on exact duplicates: quarantine, trash or delete\n\
+           --apply            run the planned actions (default: dry run)\n\
+           --report-json <path>  write the results as a JSON report\n\
+           --report-csv <path>   write the near-duplicate groups as a CSV report\n\
          \n\
          videoduplicate show-session <file.json>   print a saved session\n\
-         videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)"
+         videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
+         videoduplicate music <folder> [--content] [--percent N]   duplicates among music files\n\
+         videoduplicate cache <prune|clear|vacuum> [--db <path>]   maintain the cache database"
     );
     std::process::exit(2);
 }
@@ -48,15 +161,25 @@ fn main() -> ExitCode {
     let mut ai_model = PathBuf::from("models/dinov2-small-int8.onnx");
     let mut save_session: Option<PathBuf> = None;
     let mut keep: Option<usize> = None;
+    let mut action: Option<FileAction> = None;
+    let mut apply = false;
+    let mut report_json: Option<PathBuf> = None;
+    let mut report_csv: Option<PathBuf> = None;
     let mut config = Config::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--db" => db = args.next().unwrap_or_else(|| usage()).into(),
             "--percent" => {
-                config.percent = args
+                let value: f32 = args
                     .next()
                     .and_then(|value| value.parse().ok())
-                    .unwrap_or_else(|| usage())
+                    .unwrap_or_else(|| usage());
+                if command == "music" {
+                    // `--percent` in music mode overrides the tag threshold only.
+                    config.music_tag_threshold = value / 100.0;
+                } else {
+                    config.percent = value;
+                }
             }
             "--thumbnails" => {
                 config.thumbnail_count = args
@@ -68,8 +191,11 @@ fn main() -> ExitCode {
             "--combined" => config.combine_grayscale_and_phash = true,
             "--no-images" => config.include_images = false,
             "--partial" => config.enable_partial_clip_detection = true,
+            "--check-broken" => config.verify_media_decode = true,
             "--no-visual-confirm" => config.partial_clip_require_visual_match = false,
             "--ai-partial" => config.enable_ai_partial_detection = true,
+            "--ai-similarity" => config.enable_ai_similarity = true,
+            "--content" => config.music_compare_content = true,
             "--ai-model" => ai_model = args.next().unwrap_or_else(|| usage()).into(),
             "--save-session" => save_session = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--keep" => {
@@ -79,6 +205,17 @@ fn main() -> ExitCode {
                         .unwrap_or_else(|| usage()),
                 )
             }
+            "--action" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                action = Some(parse_action(&value).unwrap_or_else(|| {
+                    eprintln!("unknown action: {value}");
+                    usage()
+                }));
+            }
+            "--apply" => apply = true,
+            "--all-files" => config.exact_include_all_files = true,
+            "--report-json" => report_json = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "--report-csv" => report_csv = Some(args.next().unwrap_or_else(|| usage()).into()),
             other => {
                 eprintln!("unknown option: {other}");
                 usage();
@@ -86,23 +223,100 @@ fn main() -> ExitCode {
         }
     }
 
+    if apply && action.is_none() {
+        eprintln!("--apply needs --action");
+        usage();
+    }
+
+    // Without the ONNX runtime the flag can do nothing: warn and ignore it.
+    #[cfg(not(feature = "onnx"))]
+    if config.enable_ai_similarity {
+        eprintln!(
+            "warning: --ai-similarity needs a build with --features onnx; ignoring it"
+        );
+        config.enable_ai_similarity = false;
+    }
+
     match command.as_str() {
         "exact" => {
-            match find_duplicates(&root) {
-                Ok(groups) if groups.is_empty() => {
-                    println!("No exact duplicates found in {}", root.display());
-                }
-                Ok(groups) => {
-                    println!("{} exact duplicate group(s) in {}:", groups.len(), root.display());
-                    for group in groups {
-                        println!("\n[{}]", &group.hash[..12]);
-                        for file in &group.files {
-                            println!("  {}", file.display());
-                        }
-                    }
-                }
+            let groups = match find_duplicates_with(&root, &config) {
+                Ok(groups) => groups,
                 Err(err) => {
                     eprintln!("Error scanning {}: {err}", root.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            if groups.is_empty() {
+                println!("No exact duplicates found in {}", root.display());
+            } else if action.is_none() {
+                println!("{} exact duplicate group(s) in {}:", groups.len(), root.display());
+                for group in &groups {
+                    println!("\n[{}]", &group.hash[..12]);
+                    for file in &group.files {
+                        println!("  {}", file.display());
+                    }
+                }
+            }
+            if let Some(action) = action {
+                // Exact groups have no keeper: `plan` protects each group's
+                // first (sorted) path, so the selection is every other member.
+                let near_groups: Vec<NearDuplicateGroup> = groups
+                    .iter()
+                    .map(|group| {
+                        let mut paths = group.files.clone();
+                        paths.sort();
+                        NearDuplicateGroup { paths, difference: 0.0 }
+                    })
+                    .collect();
+                let selected = select_all_but_keeper(&near_groups);
+                // The facts used to re-verify a destructive action come from
+                // the files on disk right now.
+                let mut facts: HashMap<PathBuf, (u64, i64)> = HashMap::new();
+                for path in &selected {
+                    match std::fs::metadata(path) {
+                        Ok(meta) => {
+                            facts.insert(path.clone(), (meta.len(), mtime_millis(&meta)));
+                        }
+                        Err(err) => eprintln!("warning: cannot read {}: {err}", path.display()),
+                    }
+                }
+                let action_plan = plan(&near_groups, &[], &selected, action, &facts);
+                if action_plan.actions.is_empty() {
+                    println!("\nNothing to do.");
+                    return ExitCode::SUCCESS;
+                }
+                if apply {
+                    println!("\nRunning {} action(s):", action_plan.actions.len());
+                } else {
+                    println!("\nPlanned actions (dry run, use --apply to run):");
+                }
+                for planned in &action_plan.actions {
+                    println!(
+                        "  {:<10} {}  ({})",
+                        action_label(&planned.action),
+                        planned.path.display(),
+                        format_bytes(planned.size)
+                    );
+                }
+                let report = execute(&root, &action_plan, !apply);
+                for (path, error) in &report.failed {
+                    eprintln!("failed: {}: {error}", path.display());
+                }
+                if apply {
+                    println!(
+                        "\n{} action(s) done, {} failed, {} reclaimed",
+                        report.done.len(),
+                        report.failed.len(),
+                        format_bytes(report.reclaimed_bytes)
+                    );
+                } else {
+                    println!(
+                        "\nWould reclaim {} across {} file(s)",
+                        format_bytes(action_plan.reclaimed_bytes),
+                        action_plan.actions.len()
+                    );
+                }
+                if !report.failed.is_empty() {
                     return ExitCode::FAILURE;
                 }
             }
@@ -144,8 +358,12 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match videoduplicate::pdq_scan::scan_pdq(&root, &config, &mut cache, &source) {
-                Ok(entries) => {
+            match videoduplicate::pdq_scan::scan_pdq_collect(&root, &config, &mut cache, &source) {
+                Ok(outcome) => {
+                    for (path, message) in &outcome.errors {
+                        eprintln!("warning: PDQ scan skipped {}: {message}", path.display());
+                    }
+                    let entries = outcome.entries;
                     let groups = videoduplicate::pdq_scan::compare_pdq_entries(&entries, &config);
                     println!("{} media file(s) analyzed with PDQ", entries.len());
                     if groups.is_empty() {
@@ -175,6 +393,140 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "music" => {
+            let mut cache = match Cache::open(&db) {
+                Ok(cache) => cache,
+                Err(err) => {
+                    eprintln!("Cannot open cache {}: {err}", db.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let source = CliFfmpeg::default();
+            match videoduplicate::music::find_music_duplicates(&root, &config, &mut cache, &source)
+            {
+                Ok(groups) if groups.is_empty() => {
+                    println!("No music duplicates found in {}", root.display());
+                }
+                Ok(groups) => {
+                    println!(
+                        "{} music duplicate group(s) in {}:",
+                        groups.len(),
+                        root.display()
+                    );
+                    for (index, group) in groups.iter().enumerate() {
+                        println!("\n[group {}]", index + 1);
+                        for path in &group.paths {
+                            println!("  {}", path.display());
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Music scan error: {err:#}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "names" => {
+            let groups = videoduplicate::name::find_name_duplicates(&root, &config);
+            if groups.is_empty() {
+                println!("No name-similar duplicates found in {}", root.display());
+            } else {
+                println!(
+                    "{} name-similar group(s) in {}:",
+                    groups.len(),
+                    root.display()
+                );
+                for (index, group) in groups.iter().enumerate() {
+                    println!(
+                        "\n[group {}] best similarity {:.1}%",
+                        index + 1,
+                        group.similarity * 100.0
+                    );
+                    for path in &group.paths {
+                        println!("  {}", path.display());
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "dirs" => {
+            let groups = videoduplicate::dirs::folder_digest(&root, &config);
+            if groups.is_empty() {
+                println!("No duplicate folder trees found in {}", root.display());
+            } else {
+                println!(
+                    "{} duplicate folder group(s) in {}:",
+                    groups.len(),
+                    root.display()
+                );
+                for group in &groups {
+                    println!("\n[{}]", &group.digest[..12.min(group.digest.len())]);
+                    for path in &group.paths {
+                        println!("  {}", path.display());
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "lint" => {
+            let config = LintConfig::default();
+            let items = lint(&root, &config);
+            if items.is_empty() {
+                println!("No lint issues found in {}", root.display());
+            } else {
+                println!("{} lint issue(s) in {}:", items.len(), root.display());
+                for kind in [
+                    LintKind::BrokenSymlink,
+                    LintKind::EmptyFile,
+                    LintKind::EmptyDir,
+                    LintKind::NonStrippedBinary,
+                    LintKind::BadUidGid,
+                ] {
+                    let matching: Vec<_> = items.iter().filter(|item| item.kind == kind).collect();
+                    if matching.is_empty() {
+                        continue;
+                    }
+                    println!("\n{} ({}):", kind.label(), matching.len());
+                    for item in matching {
+                        println!("  {}", item.path.display());
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            if config.non_stripped_binaries || config.bad_uid_gid {
+                println!(
+                    "\nnote: non-stripped binary and uid/gid checks are unavailable on this platform"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        "cache" => {
+            let cache = match Cache::open(&db) {
+                Ok(cache) => cache,
+                Err(err) => {
+                    eprintln!("Cannot open cache {}: {err}", db.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let action = root.to_string_lossy();
+            let result = match action.as_ref() {
+                "prune" => cache.prune_missing().map(|removed| {
+                    println!("Removed {removed} stale entries");
+                }),
+                "clear" => cache.clear().map(|()| println!("Cleared the cache")),
+                "vacuum" => cache.vacuum().map(|()| println!("Vacuumed the cache")),
+                other => {
+                    eprintln!("unknown cache command: {other}");
+                    usage();
+                }
+            };
+            if let Err(err) = result {
+                eprintln!("Cache {action} failed for {}: {err}", db.display());
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
         "scan" | "compare" | "find" => {
             let mut cache = match Cache::open(&db) {
                 Ok(cache) => cache,
@@ -199,8 +551,61 @@ fn main() -> ExitCode {
                 outcome.entries.len(),
                 root.display()
             );
+            if config.verify_media_decode {
+                if outcome.broken.is_empty() {
+                    println!("No broken media found in {}", root.display());
+                } else {
+                    println!(
+                        "\n{} broken media file(s) in {}:",
+                        outcome.broken.len(),
+                        root.display()
+                    );
+                    for broken in &outcome.broken {
+                        println!("  {}: {}", broken.path.display(), broken.reason);
+                    }
+                }
+            }
             if command != "scan" {
-                let groups = compare_entries(&outcome.entries, &config);
+                // One session serves both AI passes; the spec comes from config.
+                #[cfg(feature = "onnx")]
+                let mut ai_embedder =
+                    if config.enable_ai_similarity || config.enable_ai_partial_detection {
+                        load_ai_embedder(&ai_model, &config)
+                    } else {
+                        None
+                    };
+                #[cfg(feature = "onnx")]
+                let ai_embeddings = if config.enable_ai_similarity {
+                    ai_embedder.as_mut().and_then(|embedder| {
+                        embed_ai_embeddings(
+                            embedder,
+                            &outcome.entries,
+                            &config,
+                            &mut cache,
+                            &source,
+                        )
+                    })
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "onnx"))]
+                let ai_embeddings = if config.enable_ai_similarity {
+                    embed_ai_embeddings(
+                        &ai_model,
+                        &outcome.entries,
+                        &config,
+                        &mut cache,
+                        &source,
+                    )
+                } else {
+                    None
+                };
+                let groups = compare_entries_with_ai(
+                    &outcome.entries,
+                    &config,
+                    |_, _| true,
+                    ai_embeddings.as_ref(),
+                );
                 let partial_groups = if config.enable_partial_clip_detection {
                     find_partial_clips(&outcome.entries, &config, &source)
                 } else {
@@ -242,38 +647,34 @@ fn main() -> ExitCode {
                 if config.enable_ai_partial_detection {
                     #[cfg(feature = "onnx")]
                     {
-                        match videoduplicate::ai_onnx::OnnxEmbedder::new(&ai_model) {
-                            Ok(mut embedder) => {
-                                match videoduplicate::ai_onnx::find_ai_partial_clips(
-                                    &outcome.entries,
-                                    &config,
-                                    &source,
-                                    &mut embedder,
-                                ) {
-                                    Ok(groups) if groups.is_empty() => {
-                                        println!("\nNo AI partial clips found in {}", root.display())
-                                    }
-                                    Ok(groups) => {
-                                        println!("\n{} AI partial clip group(s):", groups.len());
-                                        for group in &groups {
-                                            println!("\n[AI source] {}", group.source.display());
-                                            for clip in &group.clips {
-                                                println!(
-                                                    "  {}  offset {:.0}s  similarity {:.1}%",
-                                                    clip.path.display(),
-                                                    clip.offset_seconds,
-                                                    clip.similarity * 100.0
-                                                );
-                                            }
+                        // Reuses the session loaded for the similarity pass; a
+                        // load failure was already reported there.
+                        if let Some(embedder) = ai_embedder.as_mut() {
+                            match videoduplicate::ai_onnx::find_ai_partial_clips(
+                                &outcome.entries,
+                                &config,
+                                &source,
+                                embedder,
+                            ) {
+                                Ok(groups) if groups.is_empty() => {
+                                    println!("\nNo AI partial clips found in {}", root.display())
+                                }
+                                Ok(groups) => {
+                                    println!("\n{} AI partial clip group(s):", groups.len());
+                                    for group in &groups {
+                                        println!("\n[AI source] {}", group.source.display());
+                                        for clip in &group.clips {
+                                            println!(
+                                                "  {}  offset {:.0}s  similarity {:.1}%",
+                                                clip.path.display(),
+                                                clip.offset_seconds,
+                                                clip.similarity * 100.0
+                                            );
                                         }
                                     }
-                                    Err(err) => eprintln!("AI partial detection failed: {err:#}"),
                                 }
+                                Err(err) => eprintln!("AI partial detection failed: {err:#}"),
                             }
-                            Err(err) => eprintln!(
-                                "Cannot load AI model {}: {err:#}",
-                                ai_model.display()
-                            ),
                         }
                     }
                     #[cfg(not(feature = "onnx"))]
@@ -304,6 +705,38 @@ fn main() -> ExitCode {
                         println!("  extra: {}", path.display());
                     }
                 }
+                if report_json.is_some() || report_csv.is_some() {
+                    let report = ReportData::capture_with_broken(
+                        &root,
+                        &config,
+                        &outcome.entries,
+                        &groups,
+                        &partial_groups,
+                        &outcome.broken,
+                    );
+                    if let Some(path) = &report_json {
+                        match report.write_json(path) {
+                            Ok(()) => println!("\nJSON report saved to {}", path.display()),
+                            Err(err) => {
+                                eprintln!("Cannot write JSON report {}: {err}", path.display());
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    if let Some(path) = &report_csv {
+                        match report.write_csv(path) {
+                            Ok(()) => println!("CSV report saved to {}", path.display()),
+                            Err(err) => {
+                                eprintln!("Cannot write CSV report {}: {err}", path.display());
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                }
+            } else if report_json.is_some() || report_csv.is_some() {
+                eprintln!(
+                    "warning: reports need the compare or find command; nothing written for scan"
+                );
             }
             ExitCode::SUCCESS
         }

@@ -122,6 +122,40 @@ pub fn flip_gray(gray: &[u8], side: usize) -> Vec<u8> {
     flipped
 }
 
+/// Rotates a square gray image by `quarter_turns` × 90° clockwise (mod 4).
+///
+/// # Panics
+/// When `gray` is not exactly `side * side` bytes.
+pub fn rotate_gray(gray: &[u8], side: usize, quarter_turns: u8) -> Vec<u8> {
+    assert_eq!(gray.len(), side * side, "gray image must be side x side");
+    let mut rotated = vec![0u8; gray.len()];
+    match quarter_turns % 4 {
+        0 => rotated.copy_from_slice(gray),
+        1 => {
+            for y in 0..side {
+                for x in 0..side {
+                    rotated[y * side + x] = gray[(side - 1 - x) * side + y];
+                }
+            }
+        }
+        2 => {
+            for y in 0..side {
+                for x in 0..side {
+                    rotated[y * side + x] = gray[(side - 1 - y) * side + (side - 1 - x)];
+                }
+            }
+        }
+        _ => {
+            for y in 0..side {
+                for x in 0..side {
+                    rotated[y * side + x] = gray[x * side + (side - 1 - y)];
+                }
+            }
+        }
+    }
+    rotated
+}
+
 /// Structural similarity (SSIM) of two equal-sized 8-bit gray images.
 pub fn ssim(a: &[u8], b: &[u8], width: usize, height: usize) -> f32 {
     assert_eq!(a.len(), b.len(), "images must have the same length");
@@ -212,6 +246,293 @@ pub fn phash(gray: &[u8]) -> u64 {
         }
     }
     hash
+}
+
+/// 64-bit average hash (aHash) of a 32x32 gray frame: the frame is reduced to
+/// an 8x8 grid of 4x4 block means and a bit is set for every block mean above
+/// the mean of the 64 block values (row-major, bit i = i-th block).
+///
+/// # Panics
+/// When `gray` is not exactly 1024 bytes.
+pub fn ahash(gray: &[u8]) -> u64 {
+    const N: usize = GRAY_SIDE;
+    const BLOCK: usize = N / 8;
+
+    assert_eq!(gray.len(), GRAY_LEN, "expected 32x32=1024 bytes");
+
+    let mut means = [0f32; 64];
+    let mut total = 0f32;
+    for by in 0..8 {
+        for bx in 0..8 {
+            let mut sum = 0u32;
+            for y in 0..BLOCK {
+                for x in 0..BLOCK {
+                    sum += gray[(by * BLOCK + y) * N + bx * BLOCK + x] as u32;
+                }
+            }
+            let mean = sum as f32 / (BLOCK * BLOCK) as f32;
+            means[by * 8 + bx] = mean;
+            total += mean;
+        }
+    }
+    let average = total / 64.0;
+
+    let mut hash = 0u64;
+    for (i, &mean) in means.iter().enumerate() {
+        if mean > average {
+            hash |= 1u64 << i;
+        }
+    }
+    hash
+}
+
+/// 64-bit difference hash (dHash) of a 32x32 gray frame: on an 8x8 grid of
+/// samples, a bit is set when the left sample is brighter than its right
+/// neighbour (row-major, bit i = (y, x) with i = y * 8 + x).
+///
+/// # Panics
+/// When `gray` is not exactly 1024 bytes.
+pub fn dhash(gray: &[u8]) -> u64 {
+    const N: usize = GRAY_SIDE;
+
+    assert_eq!(gray.len(), GRAY_LEN, "expected 32x32=1024 bytes");
+
+    let sample = |x: usize, y: usize| -> u8 {
+        let sx = (x as f32 * 31.0 / 8.0).round() as usize;
+        let sy = (y as f32 * 31.0 / 7.0).round() as usize;
+        gray[sy * N + sx]
+    };
+
+    let mut hash = 0u64;
+    for y in 0..8 {
+        for x in 0..8 {
+            if sample(x, y) > sample(x + 1, y) {
+                hash |= 1u64 << (y * 8 + x);
+            }
+        }
+    }
+    hash
+}
+
+/// 64-bit wavelet hash (wHash) of a 32x32 gray frame: two levels of 2D Haar
+/// low-pass filtering leave an 8x8 block of coefficients, and a bit is set for
+/// every coefficient above their median (row-major, bit i = i-th coefficient).
+///
+/// # Panics
+/// When `gray` is not exactly 1024 bytes.
+pub fn whash(gray: &[u8]) -> u64 {
+    const N: usize = GRAY_SIDE;
+
+    assert_eq!(gray.len(), GRAY_LEN, "expected 32x32=1024 bytes");
+
+    let mut current: Vec<f32> = gray.iter().map(|&v| v as f32).collect();
+    let mut side = N;
+    for _ in 0..2 {
+        let half = side / 2;
+        let mut next = vec![0f32; half * half];
+        for y in 0..half {
+            for x in 0..half {
+                let top_left = current[(2 * y) * side + 2 * x];
+                let top_right = current[(2 * y) * side + 2 * x + 1];
+                let bottom_left = current[(2 * y + 1) * side + 2 * x];
+                let bottom_right = current[(2 * y + 1) * side + 2 * x + 1];
+                next[y * half + x] = (top_left + top_right + bottom_left + bottom_right) * 0.25;
+            }
+        }
+        current = next;
+        side = half;
+    }
+
+    let mut sorted = current.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = (sorted[31] + sorted[32]) * 0.5;
+
+    let mut hash = 0u64;
+    for (i, &value) in current.iter().enumerate() {
+        if value > median {
+            hash |= 1u64 << i;
+        }
+    }
+    hash
+}
+
+/// 64-bit hash of one sampled frame under the selected fingerprint kind.
+///
+/// `Gray` and `PHash` reuse the already computed pHash. `PDQ` hashes come from
+/// its own pipeline, so the pair comparator never asks for one.
+pub fn hash_for(kind: crate::config::FingerprintKind, gray: &[u8], phash: u64) -> u64 {
+    use crate::config::FingerprintKind;
+    match kind {
+        FingerprintKind::Gray | FingerprintKind::PHash => phash,
+        FingerprintKind::AHash => ahash(gray),
+        FingerprintKind::DHash => dhash(gray),
+        FingerprintKind::WHash => whash(gray),
+        FingerprintKind::PDQ => 0,
+    }
+}
+
+/// Number of bits in a `side` × `side` hash.
+pub fn bit_len(side: usize) -> u32 {
+    (side * side) as u32
+}
+
+/// Box-averaged downscale of a square 8-bit gray image.
+///
+/// Each output pixel is the mean of its `from_side / to_side` square block.
+///
+/// # Panics
+/// When `gray` is not `from_side × from_side` bytes, or `to_side` is zero or
+/// does not divide `from_side`.
+pub fn downscale_gray(gray: &[u8], from_side: usize, to_side: usize) -> Vec<u8> {
+    assert_eq!(
+        gray.len(),
+        from_side * from_side,
+        "gray image must be from_side x from_side"
+    );
+    assert!(
+        to_side > 0 && from_side % to_side == 0,
+        "from_side must be a multiple of to_side"
+    );
+    let factor = from_side / to_side;
+    if factor == 1 {
+        return gray.to_vec();
+    }
+    let block_area = (factor * factor) as u32;
+    let mut out = vec![0u8; to_side * to_side];
+    for y in 0..to_side {
+        for x in 0..to_side {
+            let mut sum = 0u32;
+            for dy in 0..factor {
+                for dx in 0..factor {
+                    sum += gray[(y * factor + dy) * from_side + x * factor + dx] as u32;
+                }
+            }
+            out[y * to_side + x] = (sum / block_area) as u8;
+        }
+    }
+    out
+}
+
+/// `side` × `side` hash of a 32×32 gray frame as a word sequence: bit `i`
+/// lives in word `i / 64` at bit `i % 64`.
+///
+/// `Gray`/`PHash` keep their native 64-bit pHash (the side does not change
+/// them); `PDQ` has no pair-level hash and yields no words. At side 8 the
+/// aHash/dHash/wHash words equal the legacy 64-bit [`ahash`]/[`dhash`]/[`whash`].
+pub fn hash_words(gray: &[u8], kind: crate::config::FingerprintKind, side: usize) -> Vec<u64> {
+    use crate::config::FingerprintKind;
+    match kind {
+        FingerprintKind::Gray | FingerprintKind::PHash => vec![phash(gray)],
+        FingerprintKind::PDQ => Vec::new(),
+        FingerprintKind::AHash => pack_bits(ahash_bits(gray, side)),
+        FingerprintKind::DHash => pack_bits(dhash_bits(gray, side)),
+        FingerprintKind::WHash => pack_bits(whash_bits(gray, side)),
+    }
+}
+
+/// Packs one bit per position into 64-bit words (bit i = word i/64, bit i%64).
+fn pack_bits(bits: Vec<bool>) -> Vec<u64> {
+    let mut words = vec![0u64; bits.len().div_ceil(64)];
+    for (i, bit) in bits.into_iter().enumerate() {
+        if bit {
+            words[i / 64] |= 1u64 << (i % 64);
+        }
+    }
+    words
+}
+
+/// `side` × `side` aHash bits: block means compared with their overall mean.
+fn ahash_bits(gray: &[u8], side: usize) -> Vec<bool> {
+    const N: usize = GRAY_SIDE;
+
+    assert_eq!(gray.len(), GRAY_LEN, "expected 32x32=1024 bytes");
+    assert!(side > 0 && N % side == 0, "side must divide 32");
+
+    let block = N / side;
+    let mut means = vec![0f32; side * side];
+    let mut total = 0f32;
+    for by in 0..side {
+        for bx in 0..side {
+            let mut sum = 0u32;
+            for y in 0..block {
+                for x in 0..block {
+                    sum += gray[(by * block + y) * N + bx * block + x] as u32;
+                }
+            }
+            let mean = sum as f32 / (block * block) as f32;
+            means[by * side + bx] = mean;
+            total += mean;
+        }
+    }
+    let average = total / (side * side) as f32;
+    means.into_iter().map(|mean| mean > average).collect()
+}
+
+/// `side` × `side` dHash bits: sampled left neighbour brighter than right.
+fn dhash_bits(gray: &[u8], side: usize) -> Vec<bool> {
+    const N: usize = GRAY_SIDE;
+
+    assert_eq!(gray.len(), GRAY_LEN, "expected 32x32=1024 bytes");
+    assert!(side > 0, "side must be positive");
+
+    let sample = |x: usize, y: usize| -> u8 {
+        let sx = (x as f32 * (N - 1) as f32 / side as f32).round() as usize;
+        let sy = if side > 1 {
+            (y as f32 * (N - 1) as f32 / (side - 1) as f32).round() as usize
+        } else {
+            0
+        };
+        gray[sy * N + sx]
+    };
+
+    let mut bits = Vec::with_capacity(side * side);
+    for y in 0..side {
+        for x in 0..side {
+            bits.push(sample(x, y) > sample(x + 1, y));
+        }
+    }
+    bits
+}
+
+/// `side` × `side` wHash bits: Haar low-pass repeated until `side`, then
+/// every coefficient above the median.
+fn whash_bits(gray: &[u8], side: usize) -> Vec<bool> {
+    const N: usize = GRAY_SIDE;
+
+    assert_eq!(gray.len(), GRAY_LEN, "expected 32x32=1024 bytes");
+    assert!(
+        side > 0 && N % side == 0 && (N / side).is_power_of_two(),
+        "side must be 32 / 2^k"
+    );
+
+    let mut current: Vec<f32> = gray.iter().map(|&v| v as f32).collect();
+    let mut current_side = N;
+    while current_side > side {
+        let half = current_side / 2;
+        let mut next = vec![0f32; half * half];
+        for y in 0..half {
+            for x in 0..half {
+                let top_left = current[(2 * y) * current_side + 2 * x];
+                let top_right = current[(2 * y) * current_side + 2 * x + 1];
+                let bottom_left = current[(2 * y + 1) * current_side + 2 * x];
+                let bottom_right = current[(2 * y + 1) * current_side + 2 * x + 1];
+                next[y * half + x] =
+                    (top_left + top_right + bottom_left + bottom_right) * 0.25;
+            }
+        }
+        current = next;
+        current_side = half;
+    }
+
+    let mut sorted = current.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mid = current.len() / 2;
+    let median = if mid == 0 {
+        sorted[0]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) * 0.5
+    };
+    current.into_iter().map(|value| value > median).collect()
 }
 
 #[cfg(test)]
@@ -375,6 +696,25 @@ mod tests {
         let flipped = flip_gray(&img, 16);
         assert_eq!(flip_gray(&flipped, 16), img);
         assert_eq!(flipped[0], img[15]);
+    }
+
+    #[test]
+    fn four_quarter_turns_are_the_identity() {
+        let img: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        assert_eq!(rotate_gray(&img, 32, 4), img);
+        assert_eq!(rotate_gray(&img, 32, 0), img);
+    }
+
+    #[test]
+    fn one_quarter_turn_moves_the_top_row_to_the_right_column() {
+        let mut img = vec![0u8; 32 * 32];
+        for x in 0..32 {
+            img[x] = 7;
+        } // top row
+        let rotated = rotate_gray(&img, 32, 1);
+        for y in 0..32 {
+            assert_eq!(rotated[y * 32 + 31], 7, "right column at row {y}");
+        }
     }
 
     #[test]
@@ -565,5 +905,113 @@ mod tests {
             let distance = (actual ^ expected).count_ones();
             assert!(distance <= 2, "frame {i}: hamming {distance} exceeds 2-bit tolerance");
         }
+    }
+
+    // ---- 64-bit hash variants: aHash / dHash / wHash ----
+
+    #[test]
+    fn new_hashes_are_stable_and_length_checked() {
+        let frame: Vec<u8> = (0..GRAY_LEN).map(|i| (i % 251) as u8).collect();
+        for hash in [ahash, dhash, whash] {
+            assert_eq!(hash(&frame), hash(&frame));
+        }
+    }
+
+    #[test]
+    fn flat_frame_has_zero_ahash() {
+        // No block is above the mean when every pixel is equal.
+        assert_eq!(ahash(&[128u8; GRAY_LEN]), 0);
+    }
+
+    #[test]
+    fn horizontal_gradient_is_all_zero_for_dhash() {
+        // dhash bit = left sample > right sample: a rising gradient never sets it.
+        let mut frame = vec![0u8; GRAY_LEN];
+        for y in 0..32 {
+            for x in 0..32 {
+                frame[y * 32 + x] = x as u8;
+            }
+        }
+        assert_eq!(dhash(&frame), 0);
+    }
+
+    #[test]
+    fn ahash_of_a_gradient_has_half_the_bits_set() {
+        let mut frame = vec![0u8; GRAY_LEN];
+        for y in 0..32 {
+            for x in 0..32 {
+                frame[y * 32 + x] = x as u8;
+            }
+        }
+        // 8 columns of block means span 4..28: half are above the mean.
+        assert_eq!(ahash(&frame).count_ones(), 32);
+    }
+
+    #[test]
+    fn inverted_frame_differs_for_every_hash() {
+        let frame: Vec<u8> = (0..GRAY_LEN).map(|i| ((i * 7) % 251) as u8).collect();
+        let inverted: Vec<u8> = frame.iter().map(|v| 255 - v).collect();
+        for hash in [ahash, dhash, whash] {
+            assert!( (hash(&frame) ^ hash(&inverted)).count_ones() > 20 );
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn ahash_rejects_wrong_length() {
+        ahash(&[0u8; 512]);
+    }
+
+    // ---- variable hash side / bit length ----
+
+    #[test]
+    fn hash_words_at_side_8_matches_the_u64_versions() {
+        use crate::config::FingerprintKind;
+
+        let frame: Vec<u8> = (0..GRAY_LEN).map(|i| ((i * 13) % 251) as u8).collect();
+        assert_eq!(hash_words(&frame, FingerprintKind::AHash, 8), vec![ahash(&frame)]);
+        assert_eq!(hash_words(&frame, FingerprintKind::DHash, 8), vec![dhash(&frame)]);
+        assert_eq!(hash_words(&frame, FingerprintKind::WHash, 8), vec![whash(&frame)]);
+    }
+
+    #[test]
+    fn bit_length_follows_the_side() {
+        use crate::config::FingerprintKind;
+
+        assert_eq!(bit_len(8), 64);
+        assert_eq!(bit_len(16), 256);
+        assert_eq!(bit_len(32), 1024);
+        assert_eq!(hash_words(&[128u8; GRAY_LEN], FingerprintKind::AHash, 16).len(), 4);
+    }
+
+    #[test]
+    fn downscale_averages_blocks() {
+        let mut gray = vec![0u8; GRAY_LEN];
+        for y in 0..4 {
+            for x in 0..4 {
+                gray[y * 32 + x] = 200; // one 4x4 block
+            }
+        }
+        let small = downscale_gray(&gray, 32, 16);
+        assert_eq!(small.len(), 256);
+        // The 4x4 block covers a 2x2 area of output pixels: those average to
+        // 200, the rest of the row is uncovered and averages to 0.
+        assert_eq!(small[0], 200);
+        assert_eq!(small[1], 200);
+        assert_eq!(small[2], 0);
+        assert_eq!(small[16], 200);
+        assert_eq!(small[18], 0);
+    }
+
+    #[test]
+    fn default_hash_side_reproduces_the_64_bit_hashes() {
+        use crate::config::{Config, FingerprintKind};
+
+        let frame: Vec<u8> = (0..GRAY_LEN).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let side = Config::default().effective_hash_side();
+        assert_eq!(side, 8);
+        assert_eq!(hash_words(&frame, FingerprintKind::AHash, side), vec![ahash(&frame)]);
+        assert_eq!(hash_words(&frame, FingerprintKind::DHash, side), vec![dhash(&frame)]);
+        assert_eq!(hash_words(&frame, FingerprintKind::WHash, side), vec![whash(&frame)]);
     }
 }

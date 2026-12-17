@@ -58,6 +58,8 @@ pub struct MediaFacts {
     pub fps: Option<f64>,
     pub duration: f64,
     pub modified_millis: Option<i64>,
+    /// Capture time from EXIF or the container's creation time, when known.
+    pub captured_millis: Option<i64>,
 }
 
 /// Order-aware quality model: the first enabled criterion that differs
@@ -108,7 +110,10 @@ impl QualityCriteria {
                     .cmp(&b.codec.as_deref().map(codec_rank)),
                 QualityCriterion::Fps => cmp_optional_f64(a.fps, b.fps),
                 QualityCriterion::Duration => cmp_optional_f64(Some(a.duration), Some(b.duration)),
-                QualityCriterion::DateModified => a.modified_millis.cmp(&b.modified_millis),
+                QualityCriterion::DateModified => a
+                    .captured_millis
+                    .or(a.modified_millis)
+                    .cmp(&b.captured_millis.or(b.modified_millis)),
             };
             if ordering != Ordering::Equal {
                 return ordering;
@@ -227,6 +232,22 @@ mod tests {
         assert!(codec_rank("hevc") > codec_rank("av1"));
         assert!(codec_rank("av1") > codec_rank("vp9"));
         assert!(codec_rank("vp9") > codec_rank("h264"));
+    }
+
+    #[test]
+    fn captured_date_beats_file_mtime() {
+        let criteria = QualityCriteria { order: vec![QualityCriterion::DateModified], ..QualityCriteria::default() };
+        let older_mtime_but_newer_capture = MediaFacts { modified_millis: Some(1), captured_millis: Some(2), ..MediaFacts::default() };
+        let newer_mtime = MediaFacts { modified_millis: Some(3), captured_millis: None, ..MediaFacts::default() };
+        assert_eq!(criteria.rank(&older_mtime_but_newer_capture, &newer_mtime), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn capture_date_wins_over_mtime_when_both_are_known() {
+        let criteria = QualityCriteria { order: vec![QualityCriterion::DateModified], ..QualityCriteria::default() };
+        let newer_capture_but_older_mtime = MediaFacts { modified_millis: Some(1), captured_millis: Some(5), ..MediaFacts::default() };
+        let newer_mtime_but_older_capture = MediaFacts { modified_millis: Some(3), captured_millis: Some(2), ..MediaFacts::default() };
+        assert_eq!(criteria.rank(&newer_capture_but_older_mtime, &newer_mtime_but_older_capture), std::cmp::Ordering::Greater);
     }
 
     #[test]

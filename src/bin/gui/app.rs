@@ -1,6 +1,6 @@
 //! The eframe application: state, scan pipeline and the whole UI.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -11,17 +11,25 @@ use eframe::egui;
 use crate::compare_view::{ThumbFrame, ThumbMessage, ThumbRequest};
 use crate::results_view::{next_group_index, SortColumn};
 use crate::state::SelectionUndoStack;
+use videoduplicate::actions::{self, ActionPlan, FileAction};
 use videoduplicate::cache::Cache;
-use videoduplicate::config::Config;
+use videoduplicate::config::{Config, FingerprintKind};
+use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect};
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
 use videoduplicate::quarantine::{
-    append_move_log, move_to_quarantine_if_unchanged, replace_with_hardlink, undo_move, MoveRecord,
+    append_move_log, replace_with_hardlink, replace_with_hardlink_force, undo_move, MoveRecord,
+    QUARANTINE_DIR_NAME,
 };
+use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    compare_entries_with, find_partial_clips, media_facts, scan, NearDuplicateGroup,
+    find_partial_clips, media_facts, mtime_millis, scan, BrokenMedia, NearDuplicateGroup,
     PartialClipGroup, ScannedEntry,
 };
+#[cfg(feature = "onnx")]
+use videoduplicate::scan::compare_entries_with_ai;
+#[cfg(not(feature = "onnx"))]
+use videoduplicate::scan::compare_entries_with;
 use videoduplicate::selection::{
     effective_keeper, movable_paths_for, pair_allowed_by_reference, select_all_but,
 };
@@ -30,7 +38,18 @@ use videoduplicate::settings::{GuiSettings, LoadedSettings, SETTINGS_FILE_NAME};
 use videoduplicate::text::{count_noun, files};
 use videoduplicate::thumbnail::{thumbnail_time, ThumbKey};
 
-type ScanPayload = (Vec<ScannedEntry>, Vec<NearDuplicateGroup>, Vec<PartialClipGroup>);
+/// Everything one scan sends back to the UI thread.
+struct ScanPayload {
+    entries: Vec<ScannedEntry>,
+    groups: Vec<NearDuplicateGroup>,
+    partial_groups: Vec<PartialClipGroup>,
+    /// Files that sampled fine but failed full-decode verification.
+    broken: Vec<BrokenMedia>,
+    /// Hard-link aliases folded away by the scan, keyed by representative.
+    aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// PDQ skips, collapsed into one status-line suffix.
+    note: Option<String>,
+}
 
 /// Intent-based scan presets, mirroring VDF's profile cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,16 +91,43 @@ impl Profile {
     }
 
     fn apply(self, config: &mut Config) {
-        // Reference folders are an orthogonal filter, not a scan preset:
-        // keep them when the profile resets the rest of the config.
+        // A profile only describes comparison options: the folder filters,
+        // size limits, depth and threading settings are orthogonal and stay
+        // exactly as the user set them.
         let reference_folders = std::mem::take(&mut config.reference_folders);
+        let excluded_dirs = std::mem::take(&mut config.excluded_dirs);
+        let min_file_size = config.min_file_size.take();
+        let max_file_size = config.max_file_size.take();
+        let max_depth = config.max_depth.take();
+        let include_hidden_dirs = config.include_hidden_dirs;
+        let scan_threads = config.scan_threads;
+        let treat_hardlinks_as_one = config.treat_hardlinks_as_one;
+        let force_hardlink = config.force_hardlink;
+
         *config = Config {
             use_phashing: matches!(self, Profile::PHash | Profile::Combined),
             combine_grayscale_and_phash: self == Profile::Combined,
             enable_partial_clip_detection: self == Profile::PartialClips,
+            // The profile owns the visual fingerprint too: PHash selects the
+            // pHash comparator (and its BK-tree reduction), the others the
+            // legacy grayscale path.
+            fingerprint: if self == Profile::PHash {
+                FingerprintKind::PHash
+            } else {
+                FingerprintKind::Gray
+            },
             ..Config::default()
         };
+
         config.reference_folders = reference_folders;
+        config.excluded_dirs = excluded_dirs;
+        config.min_file_size = min_file_size;
+        config.max_file_size = max_file_size;
+        config.max_depth = max_depth;
+        config.include_hidden_dirs = include_hidden_dirs;
+        config.scan_threads = scan_threads;
+        config.treat_hardlinks_as_one = treat_hardlinks_as_one;
+        config.force_hardlink = force_hardlink;
     }
 }
 
@@ -98,6 +144,206 @@ pub(crate) fn human_size(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+/// One status-line note for the files the PDQ pass had to skip: the count
+/// plus the first message, so a long error list cannot flood the toolbar.
+fn pdq_note(errors: &[(PathBuf, String)]) -> Option<String> {
+    let (path, message) = errors.first()?;
+    Some(format!(
+        "PDQ skipped {} (first: {}: {message})",
+        count_noun(errors.len(), "file", "files"),
+        path.display()
+    ))
+}
+
+/// Note for the AI similarity setting: why the pass cannot run (PDQ groups on
+/// its own hashes, or a load/embedding failure), or `None` when it is off or
+/// ran cleanly.
+fn ai_status_note(config: &Config, failure: Option<&str>) -> Option<String> {
+    if !config.enable_ai_similarity {
+        return None;
+    }
+    if config.fingerprint == FingerprintKind::PDQ {
+        return Some("AI similarity is not used with the PDQ fingerprint".to_string());
+    }
+    failure.map(|reason| format!("AI similarity skipped: {reason}"))
+}
+
+/// The ONNX model the AI similarity pass loads, relative to the working
+/// directory (the CLI's default).
+#[cfg(feature = "onnx")]
+pub(crate) const AI_MODEL_PATH: &str = "models/dinov2-small-int8.onnx";
+
+/// Whole-video AI embeddings for a scan, or why they are unavailable. A
+/// model-load or embedding failure never aborts the scan: it only becomes a
+/// status note and the grouping falls back to the visual comparison. Per-file
+/// embedding errors are not fatal either; those files just contribute no AI
+/// pairs.
+#[cfg(feature = "onnx")]
+fn ai_embeddings_for(
+    config: &Config,
+    entries: &[ScannedEntry],
+    cache: &mut Cache,
+    source: &CliFfmpeg,
+) -> (Option<videoduplicate::scan::AiEmbeddings>, Option<String>) {
+    let model_path = Path::new(AI_MODEL_PATH);
+    let mut embedder = match videoduplicate::ai_onnx::OnnxEmbedder::with_spec(
+        model_path,
+        &config.ai_model_spec,
+    ) {
+        Ok(embedder) => embedder,
+        Err(err) => {
+            return (
+                None,
+                Some(format!("cannot load {}: {err:#}", model_path.display())),
+            )
+        }
+    };
+    match videoduplicate::scan::embed_ai_frames(entries, config, cache, source, &mut embedder) {
+        Ok((embeddings, _errors)) => (Some(embeddings), None),
+        Err(err) => (None, Some(format!("{err:#}"))),
+    }
+}
+
+/// Groups entries with the pair comparator, adding whole-video AI pairs when
+/// this ONNX build has the pass enabled. Returns the groups plus an optional
+/// status note about the AI pass.
+#[cfg_attr(not(feature = "onnx"), allow(unused_variables))]
+fn compare_entries_for_gui(
+    entries: &[ScannedEntry],
+    config: &Config,
+    pair_allowed: impl Fn(&Path, &Path) -> bool,
+    cache: &mut Cache,
+    source: &CliFfmpeg,
+) -> (Vec<NearDuplicateGroup>, Option<String>) {
+    #[cfg(feature = "onnx")]
+    {
+        let (ai, failure) = if config.enable_ai_similarity {
+            ai_embeddings_for(config, entries, cache, source)
+        } else {
+            (None, None)
+        };
+        (
+            compare_entries_with_ai(entries, config, pair_allowed, ai.as_ref()),
+            ai_status_note(config, failure.as_deref()),
+        )
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        (compare_entries_with(entries, config, pair_allowed), None)
+    }
+}
+
+/// Files currently in `dir`, or nothing when it does not exist yet.
+fn quarantine_files(dir: &Path) -> BTreeSet<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+/// Pairs each successfully moved original with the quarantine file it became,
+/// so a batch move stays undoable. Candidates are matched by file name first
+/// (a collision gets a " (n)" suffix, so the second same-named file falls
+/// through), then by the scanned size and modification time a rename keeps.
+fn pair_moved_files(
+    done: &[PathBuf],
+    fresh: &mut Vec<PathBuf>,
+    facts: &HashMap<PathBuf, (u64, i64)>,
+) -> Vec<MoveRecord> {
+    let mut records = Vec::new();
+    for path in done {
+        let expected = facts.get(path).copied().unwrap_or((0, 0));
+        let position = fresh
+            .iter()
+            .position(|moved| moved.file_name() == path.file_name())
+            .or_else(|| {
+                fresh.iter().position(|moved| {
+                    std::fs::metadata(moved)
+                        .map(|meta| (meta.len(), mtime_millis(&meta)) == expected)
+                        .unwrap_or(false)
+                })
+            })
+            .or_else(|| (!fresh.is_empty()).then_some(0));
+        if let Some(index) = position {
+            records.push(MoveRecord {
+                original: path.clone(),
+                moved: fresh.remove(index),
+            });
+        }
+    }
+    records
+}
+
+/// Report paths for the export field: JSON is the typed path (default
+/// `report.json`) and CSV shares its stem.
+fn report_paths(input: &str) -> (PathBuf, PathBuf) {
+    let base = match input.trim() {
+        "" => PathBuf::from("report.json"),
+        typed => PathBuf::from(typed),
+    };
+    let csv = base.with_extension("csv");
+    (base, csv)
+}
+
+/// Toolbar label of a cleanup action.
+fn cleanup_label(action: &FileAction) -> &'static str {
+    match action {
+        FileAction::MoveToQuarantine => "Move to .duplicates",
+        FileAction::Trash => "Recycle bin",
+        FileAction::Delete => "Delete permanently",
+        FileAction::MoveTo(_) => "Move to folder",
+    }
+}
+
+/// Order-independent key of a pair, the way the ignore list stores it.
+fn pair_key(a: &Path, b: &Path) -> (String, String) {
+    let a_key = a.to_string_lossy().to_string();
+    let b_key = b.to_string_lossy().to_string();
+    if a_key <= b_key {
+        (a_key, b_key)
+    } else {
+        (b_key, a_key)
+    }
+}
+
+/// Pair filter of a scan: a pair may group only when it is not on the ignore
+/// list and not a pair of two reference (master) files.
+fn pair_filter<'a>(
+    ignored: &'a HashSet<(String, String)>,
+    reference_folders: &'a [PathBuf],
+) -> impl Fn(&Path, &Path) -> bool + 'a {
+    move |a, b| {
+        !ignored.contains(&pair_key(a, b)) && pair_allowed_by_reference(a, b, reference_folders)
+    }
+}
+
+/// Defense in depth for the cleanup planner: reference-folder members are
+/// masters and never cleanup targets, even when a group slipped through.
+fn without_reference_actions(plan: ActionPlan, reference_folders: &[PathBuf]) -> ActionPlan {
+    if reference_folders.is_empty() {
+        return plan;
+    }
+    let mut actions = plan.actions;
+    actions.retain(|planned| {
+        !reference_folders
+            .iter()
+            .any(|folder| planned.path.starts_with(folder))
+    });
+    ActionPlan {
+        reclaimed_bytes: actions.iter().map(|planned| planned.size).sum(),
+        actions,
+    }
+}
+
+/// Whether a stored cleanup preview still matches the plan derived from the
+/// current keepers, selection and criteria.
+fn preview_is_current(preview: &ActionPlan, fresh: &ActionPlan) -> bool {
+    preview == fresh
 }
 
 /// Civil date from days since the Unix epoch (Howard Hinnant's algorithm).
@@ -280,11 +526,16 @@ pub struct GuiApp {
     reference_input: String,
     db: PathBuf,
     settings_path: PathBuf,
-    config: Config,
+    pub(crate) config: Config,
     profile: Profile,
     pub(crate) entries: Vec<ScannedEntry>,
     pub(crate) groups: Vec<NearDuplicateGroup>,
     partial_groups: Vec<PartialClipGroup>,
+    /// Files that sampled fine but failed full-decode verification, from the
+    /// last scan (`Check broken media`).
+    pub(crate) broken_media: Vec<BrokenMedia>,
+    /// Hard-link aliases per representative path, from the last scan.
+    pub(crate) aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
     pub(crate) selected: HashSet<PathBuf>,
     /// Selection as it was before each bulk change; Ctrl+Z pops it.
     selection_undo: SelectionUndoStack,
@@ -308,6 +559,16 @@ pub struct GuiApp {
     confirm_move: bool,
     pub(crate) last_moves: Vec<MoveRecord>,
     pub(crate) pending_hardlink: Option<(PathBuf, PathBuf)>,
+    /// Action the cleanup dropdown applies to the selection.
+    cleanup_action: FileAction,
+    /// Plan shown in the cleanup preview window, if any.
+    action_preview: Option<ActionPlan>,
+    /// The preview's Execute turned into a confirmation step.
+    action_confirm: bool,
+    /// Permanent deletion additionally needs this explicit check.
+    delete_confirmed: bool,
+    /// Where the report export writes; CSV shares its stem.
+    export_path: String,
     session_path: String,
     pub(crate) dark_mode: bool,
     pub(crate) dark_mode_preference: Option<bool>,
@@ -382,6 +643,8 @@ impl GuiApp {
             entries: Vec::new(),
             groups: Vec::new(),
             partial_groups: Vec::new(),
+            broken_media: Vec::new(),
+            aliases: BTreeMap::new(),
             selected: HashSet::new(),
             selection_undo: SelectionUndoStack::new(50),
             keepers: HashMap::new(),
@@ -397,6 +660,11 @@ impl GuiApp {
             confirm_move: false,
             last_moves: Vec::new(),
             pending_hardlink: None,
+            cleanup_action: FileAction::MoveToQuarantine,
+            action_preview: None,
+            action_confirm: false,
+            delete_confirmed: false,
+            export_path: settings.export_path.clone(),
             session_path: settings.session_path.clone(),
             dark_mode: dark_mode_preference.unwrap_or_else(|| ctx.theme() == egui::Theme::Dark),
             dark_mode_preference,
@@ -431,6 +699,7 @@ impl GuiApp {
         self.settings.root_input = self.root_input.clone();
         self.settings.reference_input = self.reference_input.clone();
         self.settings.session_path = self.session_path.clone();
+        self.settings.export_path = self.export_path.clone();
         // A file from a newer build or one that failed to parse is backed up
         // before the first save overwrites it, so its fields are not lost.
         let preserve = std::mem::take(&mut self.preserve_settings_file);
@@ -471,6 +740,12 @@ impl GuiApp {
             return;
         }
         self.root = root.clone();
+        self.aliases.clear();
+        // A plan drawn for the previous results must not survive a rescan:
+        // its paths could act on files that are no longer duplicates.
+        self.action_preview = None;
+        self.action_confirm = false;
+        self.delete_confirmed = false;
         let config = self.config.clone();
         let db = self.db.clone();
         let (tx, rx) = mpsc::channel();
@@ -497,25 +772,38 @@ impl GuiApp {
                     .map(|pairs| pairs.into_iter().collect())
                     .unwrap_or_default();
                 let reference_folders = config.reference_folders.clone();
-                let groups = compare_entries_with(&outcome.entries, &config, |a, b| {
-                    let a_key = a.to_string_lossy().to_string();
-                    let b_key = b.to_string_lossy().to_string();
-                    let key = if a_key <= b_key {
-                        (a_key, b_key)
-                    } else {
-                        (b_key, a_key)
-                    };
-                    // Compose both pair filters: keep the pair only when it is
-                    // not ignored and not a pair of two reference (master) files.
-                    !ignored.contains(&key)
-                        && pair_allowed_by_reference(a, b, &reference_folders)
-                });
+                let pair_allowed = pair_filter(&ignored, &reference_folders);
+                // PDQ has its own grouping pipeline: its groups replace the
+                // pair-comparison ones. The normal entries stay, so metadata and
+                // keeper lookups still work. Both pipelines share the pair
+                // filter, so ignored pairs and two-master pairs never group.
+                let (groups, note) = if config.fingerprint == FingerprintKind::PDQ {
+                    let pdq = scan_pdq_collect(&root, &config, &mut cache, &source)
+                        .map_err(|err| format!("PDQ scan failed: {err:#}"))?;
+                    let groups = compare_pdq_entries_with(&pdq.entries, &config, pair_allowed);
+                    (groups, pdq_note(&pdq.errors))
+                } else {
+                    compare_entries_for_gui(
+                        &outcome.entries,
+                        &config,
+                        pair_allowed,
+                        &mut cache,
+                        &source,
+                    )
+                };
                 let partial_groups = if config.enable_partial_clip_detection {
                     find_partial_clips(&outcome.entries, &config, &source)
                 } else {
                     Vec::new()
                 };
-                Ok((outcome.entries, groups, partial_groups))
+                Ok(ScanPayload {
+                    entries: outcome.entries,
+                    groups,
+                    partial_groups,
+                    broken: outcome.broken,
+                    aliases: outcome.aliases,
+                    note,
+                })
             })();
             let _ = tx.send(result);
         });
@@ -526,8 +814,16 @@ impl GuiApp {
             return;
         };
         match rx.try_recv() {
-            Ok(Ok((entries, groups, partial_groups))) => {
-                self.status = format!(
+            Ok(Ok(payload)) => {
+                let ScanPayload {
+                    entries,
+                    groups,
+                    partial_groups,
+                    broken,
+                    aliases,
+                    note,
+                } = payload;
+                let mut status = format!(
                     "{}, {}, {}",
                     files(entries.len()),
                     count_noun(groups.len(), "duplicate group", "duplicate groups"),
@@ -537,9 +833,16 @@ impl GuiApp {
                         "partial clip groups"
                     )
                 );
+                if let Some(note) = note {
+                    status.push_str("; ");
+                    status.push_str(&note);
+                }
+                self.status = status;
                 self.entries = entries;
                 self.groups = groups;
                 self.partial_groups = partial_groups;
+                self.broken_media = broken;
+                self.aliases = aliases;
                 self.forget_thumbnails();
                 self.selected
                     .retain(|path| self.entries.iter().any(|entry| &entry.path == path));
@@ -749,41 +1052,59 @@ impl GuiApp {
         self.entries.iter().find(|entry| entry.path == path)
     }
 
+    /// Scanned `(size, mtime)` per path, the facts an action re-verifies
+    /// before touching a file.
+    fn entry_facts(&self) -> HashMap<PathBuf, (u64, i64)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.path.clone(), (entry.size, entry.mtime)))
+            .collect()
+    }
+
     /// Moves the selected files after re-checking that each one is unchanged
     /// since it was scanned, keeps at least one file per group, writes an audit
     /// log and remembers the moves for undo.
     fn execute_move(&mut self) {
         self.confirm_move = false;
         self.refresh_keeper_memo();
-        let movable =
-            movable_paths_for(&self.groups, &self.selected, self.keeper_memo.effective());
-        if movable.is_empty() {
+        let facts = self.entry_facts();
+        let plan = actions::plan(
+            &self.groups,
+            self.keeper_memo.effective(),
+            &self.selected,
+            FileAction::MoveToQuarantine,
+            &facts,
+        );
+        if plan.actions.is_empty() {
             self.status = "Nothing to move: every group keeps at least one file.".to_string();
             return;
         }
 
-        let mut records: Vec<MoveRecord> = Vec::new();
-        let mut errors: Vec<String> = Vec::new();
-        for path in movable {
-            let Some(entry) = self.entries.iter().find(|entry| entry.path == path) else {
-                errors.push(format!("{}: not in the scan results", path.display()));
-                continue;
-            };
-            match move_to_quarantine_if_unchanged(&self.root, &path, entry.size, entry.mtime) {
-                Ok(moved) => {
-                    self.selected.remove(&path);
-                    records.push(MoveRecord {
-                        original: path,
-                        moved,
-                    });
-                }
-                Err(err) => errors.push(format!(
-                    "{}: {err}. Close any app using it and retry.",
-                    path.display()
-                )),
-            }
+        // The plan knows the originals; the quarantine folder diff tells where
+        // each one landed, so the batch stays undoable and auditable.
+        let quarantine = self.root.join(QUARANTINE_DIR_NAME);
+        let before = quarantine_files(&quarantine);
+        let report = actions::execute(&self.root, &plan, false);
+        let mut fresh: Vec<PathBuf> = quarantine_files(&quarantine)
+            .difference(&before)
+            .cloned()
+            .collect();
+        for path in &report.done {
+            self.selected.remove(path);
         }
+        let records = pair_moved_files(&report.done, &mut fresh, &facts);
 
+        let mut errors: Vec<String> = report
+            .failed
+            .iter()
+            .map(|(path, err)| format!("{}: {err}", path.display()))
+            .collect();
+        if records.len() < report.done.len() {
+            errors.push(format!(
+                "{} moved file(s) could not be recorded for undo",
+                report.done.len() - records.len()
+            ));
+        }
         if !records.is_empty() {
             let log = self
                 .db
@@ -805,8 +1126,176 @@ impl GuiApp {
             )
         };
         self.last_moves = records;
-        if !self.last_moves.is_empty() {
+        if !report.done.is_empty() {
             self.start_scan();
+        }
+    }
+
+    /// Current cleanup plan for the selection: the same keeper protection as
+    /// the move flow, with the action picked in the toolbar. Reference-folder
+    /// members are never planned, even if a group slipped through.
+    fn plan_cleanup(&mut self) -> ActionPlan {
+        self.refresh_keeper_memo();
+        let plan = actions::plan(
+            &self.groups,
+            self.keeper_memo.effective(),
+            &self.selected,
+            self.cleanup_action.clone(),
+            &self.entry_facts(),
+        );
+        without_reference_actions(plan, &self.config.reference_folders)
+    }
+
+    /// Draws the cleanup preview window: the planned actions, their reclaimed
+    /// bytes, and the confirmation step before anything runs.
+    fn show_cleanup_window(&mut self, ctx: &egui::Context) {
+        let Some(plan) = self.action_preview.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut execute = false;
+        let mut back = false;
+        egui::Window::new("Cleanup plan")
+            .collapsible(false)
+            .resizable(true)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if plan.actions.is_empty() {
+                    ui.label("Nothing to do: every group keeps at least one file.");
+                    return;
+                }
+                ui.label(format!(
+                    "{} file(s), {} reclaimable",
+                    plan.actions.len(),
+                    human_size(plan.reclaimed_bytes)
+                ));
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for planned in &plan.actions {
+                            ui.horizontal(|ui| {
+                                ui.small(cleanup_label(&planned.action));
+                                ui.monospace(planned.path.display().to_string());
+                                ui.weak(human_size(planned.size));
+                            });
+                        }
+                    });
+                ui.separator();
+                let deleting = plan
+                    .actions
+                    .iter()
+                    .any(|planned| planned.action == FileAction::Delete);
+                if self.action_confirm {
+                    ui.label(format!("Run these {} action(s)?", plan.actions.len()));
+                    if deleting {
+                        ui.checkbox(
+                            &mut self.delete_confirmed,
+                            "Permanently delete these files (cannot be undone)",
+                        );
+                    }
+                    let can_run = !deleting || self.delete_confirmed;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(can_run, egui::Button::new("Confirm"))
+                            .clicked()
+                        {
+                            execute = true;
+                        }
+                        if ui.button("Back").clicked() {
+                            back = true;
+                        }
+                    });
+                } else if ui.button("Execute").clicked() {
+                    self.action_confirm = true;
+                }
+            });
+        if execute {
+            self.execute_cleanup_action();
+        }
+        if back {
+            self.action_confirm = false;
+        }
+        if !open {
+            self.action_preview = None;
+            self.action_confirm = false;
+            self.delete_confirmed = false;
+        }
+    }
+
+    /// Runs the previewed plan. Permanent deletion must have been checked
+    /// explicitly in the confirmation step.
+    fn execute_cleanup_action(&mut self) {
+        let Some(preview) = self.action_preview.take() else {
+            return;
+        };
+        self.action_confirm = false;
+        // Re-derive the plan from the current state: changing the keeper,
+        // selection or criteria after the preview must never delete the newly
+        // chosen keeper. Only the fresh plan is executed.
+        let plan = self.plan_cleanup();
+        if !preview_is_current(&preview, &plan) {
+            self.delete_confirmed = false;
+            self.status = "The cleanup plan changed since the preview; preview again.".to_string();
+            return;
+        }
+        let deleting = plan
+            .actions
+            .iter()
+            .any(|planned| planned.action == FileAction::Delete);
+        if deleting && !std::mem::take(&mut self.delete_confirmed) {
+            self.action_preview = Some(plan);
+            return;
+        }
+        let report = actions::execute(&self.root, &plan, false);
+        let mut status = format!(
+            "{} action(s) done, {} reclaimed",
+            report.done.len(),
+            human_size(report.reclaimed_bytes)
+        );
+        if !report.failed.is_empty() {
+            let failures: Vec<String> = report
+                .failed
+                .iter()
+                .map(|(path, err)| format!("{}: {err}", path.display()))
+                .collect();
+            status.push_str(&format!("; problems: {}", failures.join("; ")));
+        }
+        self.status = status;
+        if !report.done.is_empty() {
+            self.start_scan();
+        }
+    }
+
+    /// Writes the current results as a JSON or CSV report to the export path.
+    fn export_report(&mut self, csv: bool) {
+        self.refresh_keeper_memo();
+        let mut report = ReportData::capture_with_broken(
+            &self.root,
+            &self.config,
+            &self.entries,
+            &self.groups,
+            &self.partial_groups,
+            &self.broken_media,
+        );
+        // The CSV marks a keeper per group: write the same one the table shows.
+        for (index, keeper) in self.keeper_memo.effective().iter().enumerate() {
+            if let (Some(group), Some(keeper)) = (report.groups.get_mut(index), keeper) {
+                group.keeper = Some(keeper.to_string_lossy().into_owned());
+            }
+        }
+        let (json_path, csv_path) = report_paths(&self.export_path);
+        let path = if csv { csv_path } else { json_path };
+        let result = if csv {
+            report.write_csv(&path)
+        } else {
+            report.write_json(&path)
+        };
+        match result {
+            Ok(()) => {
+                self.status = format!("Report written to {}", path.display());
+                self.persist_settings();
+            }
+            Err(err) => self.status = format!("Cannot write {}: {err}", path.display()),
         }
     }
 
@@ -861,6 +1350,9 @@ impl GuiApp {
                 self.entries.clear();
                 self.selected.clear();
                 self.selection_undo.clear();
+                self.aliases.clear();
+                self.broken_media.clear();
+                self.action_preview = None;
                 self.keeper_memo.invalidate();
                 self.clamp_focused_group();
                 self.status = format!(
@@ -879,7 +1371,12 @@ impl GuiApp {
 
     fn execute_hardlink(&mut self, keeper: &Path, member: &Path) {
         self.pending_hardlink = None;
-        match replace_with_hardlink(keeper, member) {
+        let result = if self.config.force_hardlink {
+            replace_with_hardlink_force(keeper, member)
+        } else {
+            replace_with_hardlink(keeper, member)
+        };
+        match result {
             Ok(()) => {
                 self.start_scan();
                 let suffix = if self.scanning { "; rescanning..." } else { "" };
@@ -1102,6 +1599,29 @@ impl GuiApp {
                 }
             });
     }
+
+    /// Files the last scan found broken, shown below the results. Hidden while
+    /// verification is off and nothing was found, so the default screen stays
+    /// quiet; the header always carries the count.
+    fn broken_media_section(&self, ui: &mut egui::Ui) {
+        if !self.config.verify_media_decode && self.broken_media.is_empty() {
+            return;
+        }
+        egui::CollapsingHeader::new(format!("Broken media ({})", self.broken_media.len())).show(
+            ui,
+            |ui| {
+                if self.broken_media.is_empty() {
+                    ui.label("No broken media found in this folder.");
+                }
+                for broken in &self.broken_media {
+                    ui.group(|ui| {
+                        ui.monospace(broken.path.display().to_string());
+                        ui.weak(&broken.reason);
+                    });
+                }
+            },
+        );
+    }
 }
 
 impl eframe::App for GuiApp {
@@ -1161,6 +1681,30 @@ impl eframe::App for GuiApp {
         let mut dismiss_warning = false;
         ui.horizontal(|ui| {
             let can_move = !self.selected.is_empty() && !self.scanning;
+            ui.label("Cleanup:");
+            egui::ComboBox::from_id_salt("cleanup_action")
+                .selected_text(cleanup_label(&self.cleanup_action))
+                .show_ui(ui, |ui| {
+                    for action in [
+                        FileAction::MoveToQuarantine,
+                        FileAction::Trash,
+                        FileAction::Delete,
+                    ] {
+                        let label = cleanup_label(&action);
+                        ui.selectable_value(&mut self.cleanup_action, action, label);
+                    }
+                });
+            if ui
+                .add_enabled(can_move, egui::Button::new("Preview plan"))
+                .on_disabled_hover_text("Select at least one file, and wait for the scan to finish")
+                .on_hover_text("Show what the cleanup would do to the selected files")
+                .clicked()
+            {
+                let plan = self.plan_cleanup();
+                self.action_preview = Some(plan);
+                self.action_confirm = false;
+                self.delete_confirmed = false;
+            }
             if ui
                 .add_enabled(can_move, egui::Button::new("Move selected to .duplicates"))
                 .on_disabled_hover_text("Select at least one file, and wait for the scan to finish")
@@ -1194,6 +1738,10 @@ impl eframe::App for GuiApp {
             // the current status when navigating to it. No request_repaint is
             // needed: a changed label is painted on the next frame anyway.
             ui.label(&self.status);
+            if let Some(note) = ai_status_note(&self.config, None) {
+                ui.separator();
+                ui.weak(note);
+            }
             if let Some(warning) = &self.settings_warning {
                 ui.separator();
                 ui.colored_label(egui::Color32::from_rgb(230, 170, 60), warning);
@@ -1213,6 +1761,32 @@ impl eframe::App for GuiApp {
             }
             if ui.button("Load session").clicked() {
                 self.load_session();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Export:");
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.export_path)
+                    .desired_width(240.0)
+                    .hint_text("report.json"),
+            );
+            if response.lost_focus() {
+                self.persist_settings();
+            }
+            let can_export = !self.groups.is_empty() || !self.partial_groups.is_empty();
+            if ui
+                .add_enabled(can_export, egui::Button::new("Export JSON"))
+                .on_disabled_hover_text("Run a scan with results first")
+                .clicked()
+            {
+                self.export_report(false);
+            }
+            if ui
+                .add_enabled(can_export, egui::Button::new("Export CSV"))
+                .on_disabled_hover_text("Run a scan with results first")
+                .clicked()
+            {
+                self.export_report(true);
             }
         });
         ui.separator();
@@ -1276,12 +1850,14 @@ impl eframe::App for GuiApp {
         }
 
         self.show_settings_window();
+        self.show_cleanup_window(ui.ctx());
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             crate::results_view::results_section(self, ui);
             if self.config.enable_partial_clip_detection {
                 self.partial_section(ui);
             }
+            self.broken_media_section(ui);
         });
 
         if let Some(index) = self.compare_group {
@@ -1300,6 +1876,8 @@ impl eframe::App for GuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use videoduplicate::pdq::PdqHash;
+    use videoduplicate::pdq_scan::{compare_pdq_entries, PdqEntry};
     use videoduplicate::probe::EntryKind;
     use videoduplicate::quality::QualityCriterion;
 
@@ -1318,7 +1896,268 @@ mod tests {
             bitrate: None,
             codec: None,
             fps: None,
+            captured_millis: None,
         }
+    }
+
+    #[test]
+    fn profile_switch_preserves_orthogonal_settings() {
+        let mut config = Config {
+            reference_folders: vec!["D:/masters".into()],
+            excluded_dirs: vec!["exports".into()],
+            min_file_size: Some(10),
+            scan_threads: 1,
+            treat_hardlinks_as_one: false,
+            force_hardlink: true,
+            ..Config::default()
+        };
+        Profile::PHash.apply(&mut config);
+        assert!(config.use_phashing);
+        assert_eq!(config.fingerprint, FingerprintKind::PHash);
+        for profile in [Profile::Default, Profile::Combined, Profile::PartialClips] {
+            let mut other = Config::default();
+            profile.apply(&mut other);
+            assert_eq!(other.fingerprint, FingerprintKind::Gray, "{profile:?}");
+        }
+        assert_eq!(config.excluded_dirs, vec!["exports".to_string()]);
+        assert_eq!(config.min_file_size, Some(10));
+        assert_eq!(config.scan_threads, 1);
+        assert!(!config.treat_hardlinks_as_one);
+        assert!(config.force_hardlink);
+        assert_eq!(config.reference_folders, vec![PathBuf::from("D:/masters")]);
+    }
+
+    #[test]
+    fn applying_a_preset_keeps_orthogonal_settings() {
+        let mut config = Config {
+            excluded_dirs: vec!["exports".into()],
+            scan_threads: 1,
+            ..Config::default()
+        };
+        videoduplicate::config::TolerancePreset::Strict.apply(&mut config);
+        assert_eq!(config.percent, 98.0);
+        assert_eq!(config.excluded_dirs, vec!["exports".to_string()]);
+        assert_eq!(config.scan_threads, 1);
+    }
+
+    #[test]
+    fn profile_switch_keeps_every_orthogonal_setting() {
+        let mut config = Config {
+            reference_folders: vec!["D:/masters".into()],
+            excluded_dirs: vec!["exports".into()],
+            min_file_size: Some(10),
+            max_file_size: Some(20),
+            max_depth: Some(3),
+            include_hidden_dirs: true,
+            scan_threads: 1,
+            treat_hardlinks_as_one: false,
+            force_hardlink: true,
+            ..Config::default()
+        };
+        Profile::PartialClips.apply(&mut config);
+        assert!(config.enable_partial_clip_detection);
+        assert_eq!(config.max_file_size, Some(20));
+        assert_eq!(config.max_depth, Some(3));
+        assert!(config.include_hidden_dirs);
+        assert!(config.force_hardlink);
+    }
+
+    #[test]
+    fn ai_status_note_covers_pdq_and_failure_cases() {
+        let config = Config {
+            enable_ai_similarity: true,
+            ..Config::default()
+        };
+        assert_eq!(ai_status_note(&config, None), None, "the gray pipeline uses AI");
+        assert_eq!(
+            ai_status_note(&config, Some("boom")).as_deref(),
+            Some("AI similarity skipped: boom")
+        );
+        let config = Config {
+            fingerprint: FingerprintKind::PDQ,
+            ..config
+        };
+        assert_eq!(
+            ai_status_note(&config, None).as_deref(),
+            Some("AI similarity is not used with the PDQ fingerprint")
+        );
+        let config = Config {
+            enable_ai_similarity: false,
+            ..config
+        };
+        assert_eq!(ai_status_note(&config, Some("boom")), None, "off wins");
+    }
+
+    #[test]
+    fn pdq_errors_collapse_into_one_status_note() {
+        assert_eq!(pdq_note(&[]), None);
+        let errors = vec![
+            (PathBuf::from("a.mp4"), "boom".to_string()),
+            (PathBuf::from("b.mp4"), "bang".to_string()),
+        ];
+        let note = pdq_note(&errors).unwrap();
+        assert!(note.contains("2"), "count: {note}");
+        assert!(note.contains("a.mp4"), "first path: {note}");
+        assert!(note.contains("boom"), "first message: {note}");
+        assert!(!note.contains("b.mp4"), "later errors are collapsed: {note}");
+    }
+
+    #[test]
+    fn report_paths_share_the_stem() {
+        assert_eq!(
+            report_paths("report.json"),
+            (PathBuf::from("report.json"), PathBuf::from("report.csv"))
+        );
+        assert_eq!(
+            report_paths(""),
+            (PathBuf::from("report.json"), PathBuf::from("report.csv"))
+        );
+        assert_eq!(
+            report_paths("out/scan"),
+            (PathBuf::from("out/scan"), PathBuf::from("out/scan.csv"))
+        );
+    }
+
+    #[test]
+    fn moved_files_are_paired_for_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.mp4");
+        let second = dir.path().join("a (1).mp4");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        let mut fresh = vec![first.clone(), second.clone()];
+        let done = vec![PathBuf::from("x/a.mp4"), PathBuf::from("y/a.mp4")];
+
+        let records = pair_moved_files(&done, &mut fresh, &HashMap::new());
+
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].moved, first);
+        assert_eq!(records[1].moved, second);
+        assert!(fresh.is_empty(), "each quarantine file is paired once");
+    }
+
+    #[test]
+    fn moved_files_pair_by_size_and_mtime_when_names_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let moved = dir.path().join("renamed.mp4");
+        std::fs::write(&moved, b"data").unwrap();
+        let meta = std::fs::metadata(&moved).unwrap();
+        let original = PathBuf::from("other/name.mp4");
+        let facts = HashMap::from([(
+            original.clone(),
+            (meta.len(), mtime_millis(&meta)),
+        )]);
+        let mut fresh = vec![moved.clone()];
+
+        let records = pair_moved_files(&[original], &mut fresh, &facts);
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].moved, moved);
+    }
+
+    fn pdq_entry(path: &str, hash: u64) -> PdqEntry {
+        PdqEntry {
+            path: PathBuf::from(path),
+            duration: 10.0,
+            hashes: vec![PdqHash([hash; 4])],
+            rotations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ignored_pdq_pairs_are_not_grouped() {
+        let entries = vec![pdq_entry("a.mp4", 7), pdq_entry("b.mp4", 7)];
+        let ignored: HashSet<(String, String)> =
+            HashSet::from([("a.mp4".to_string(), "b.mp4".to_string())]);
+        let pair_allowed = pair_filter(&ignored, &[]);
+
+        assert!(
+            compare_pdq_entries_with(&entries, &Config::default(), pair_allowed).is_empty(),
+            "an ignored pair must not group in PDQ mode"
+        );
+        // The unfiltered wrapper keeps the old behavior.
+        assert_eq!(compare_pdq_entries(&entries, &Config::default()).len(), 1);
+    }
+
+    #[test]
+    fn reference_folders_filter_pdq_pairs() {
+        let masters = [PathBuf::from("C:/library")];
+        let ignored = HashSet::new();
+        let pair_allowed = pair_filter(&ignored, &masters);
+
+        assert!(!pair_allowed(
+            Path::new("C:/library/a.mp4"),
+            Path::new("C:/library/b.mp4")
+        ));
+        assert!(pair_allowed(
+            Path::new("C:/library/a.mp4"),
+            Path::new("C:/downloads/c.mp4")
+        ));
+    }
+
+    #[test]
+    fn reference_folder_members_are_never_planned_for_cleanup() {
+        let groups = vec![NearDuplicateGroup {
+            paths: vec![
+                PathBuf::from("C:/library/a.mp4"),
+                PathBuf::from("C:/library/b.mp4"),
+                PathBuf::from("C:/downloads/c.mp4"),
+            ],
+            difference: 0.1,
+        }];
+        let keepers = vec![Some(PathBuf::from("C:/library/a.mp4"))];
+        let selected: HashSet<PathBuf> = groups[0].paths.iter().cloned().collect();
+        let facts = HashMap::from([
+            (PathBuf::from("C:/library/b.mp4"), (10, 1)),
+            (PathBuf::from("C:/downloads/c.mp4"), (20, 1)),
+        ]);
+        let plan = actions::plan(&groups, &keepers, &selected, FileAction::Delete, &facts);
+        assert!(
+            plan.actions
+                .iter()
+                .any(|planned| planned.path == PathBuf::from("C:/library/b.mp4")),
+            "without the guard the master is a cleanup target"
+        );
+
+        let plan = without_reference_actions(plan, &[PathBuf::from("C:/library")]);
+
+        assert_eq!(
+            plan.actions
+                .iter()
+                .map(|planned| planned.path.clone())
+                .collect::<Vec<_>>(),
+            vec![PathBuf::from("C:/downloads/c.mp4")]
+        );
+        assert_eq!(plan.reclaimed_bytes, 20, "reclaimed bytes follow the kept actions");
+    }
+
+    #[test]
+    fn preview_is_stale_after_a_keeper_change() {
+        let groups = vec![NearDuplicateGroup {
+            paths: vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")],
+            difference: 0.0,
+        }];
+        let selected: HashSet<PathBuf> = groups[0].paths.iter().cloned().collect();
+        let facts = HashMap::new();
+        let preview = actions::plan(
+            &groups,
+            &[Some(PathBuf::from("a.mp4"))],
+            &selected,
+            FileAction::MoveToQuarantine,
+            &facts,
+        );
+        let fresh = actions::plan(
+            &groups,
+            &[Some(PathBuf::from("b.mp4"))],
+            &selected,
+            FileAction::MoveToQuarantine,
+            &facts,
+        );
+        // The keeper move swapped which file is the cleanup target.
+        assert_eq!(preview.actions[0].path, PathBuf::from("b.mp4"));
+        assert_eq!(fresh.actions[0].path, PathBuf::from("a.mp4"));
+        assert!(!preview_is_current(&preview, &fresh));
+        assert!(preview_is_current(&preview, &preview.clone()));
     }
 
     #[test]

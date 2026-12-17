@@ -1,14 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Mutex};
 
 use walkdir::WalkDir;
 
 use crate::audio::fingerprint_from_pcm;
 use crate::cache::{decide, Cache, CacheDecision, CachedFile, CachedSample};
-use crate::compare::{compare, duration_matches, mean_ssim, SampleSet};
-use crate::config::Config;
+use crate::compare::{compare_with_confirmation, derived_hash_words, duration_matches, SampleSet};
+use crate::config::{Config, FingerprintKind};
 use crate::fingerprint::{phash, sample_positions, sample_timestamp, verify_gray_scale};
 use crate::group::{connected_components, daisy_chain_split};
 use crate::partial::{
@@ -48,12 +49,27 @@ pub struct ScannedEntry {
     pub codec: Option<String>,
     /// Frames per second of the first real video stream.
     pub fps: Option<f64>,
+    /// Capture time from EXIF (images) or the container's creation_time
+    /// (videos), in milliseconds since the Unix epoch.
+    pub captured_millis: Option<i64>,
 }
 
 #[derive(Debug, Default)]
 pub struct ScanOutcome {
     pub entries: Vec<ScannedEntry>,
     pub errors: Vec<(PathBuf, String)>,
+    /// Files that sampled fine but failed full-decode verification.
+    pub broken: Vec<BrokenMedia>,
+    /// Extra paths that are hard links of a scanned entry, keyed by representative.
+    pub aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
+}
+
+/// One media file that samples fine but does not decode end to end.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BrokenMedia {
+    pub path: PathBuf,
+    /// ffmpeg's stderr, or a generic message when the source cannot explain it.
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +92,10 @@ pub struct PartialClipMatch {
     pub offset_seconds: f64,
 }
 
+/// Per-file AI frame embeddings aligned with the sampled positions: `None`
+/// slots are dark or undecodable frames.
+pub type AiEmbeddings = HashMap<PathBuf, Vec<Option<Vec<i8>>>>;
+
 /// Video or image classification by extension.
 pub fn file_kind(path: &Path, include_images: bool) -> Option<EntryKind> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -86,6 +106,125 @@ pub fn file_kind(path: &Path, include_images: bool) -> Option<EntryKind> {
     } else {
         None
     }
+}
+
+/// Enumerates the files kept by the scan filters under `root`, sorted.
+///
+/// Directories are pruned when hidden (unless `include_hidden_dirs`), when
+/// they are the `.duplicates` quarantine folder, deeper than `max_depth`,
+/// or matching an `excluded_dirs` pattern. Files outside the size range are
+/// dropped.
+pub fn walk_files(root: &Path, config: &Config) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let walker = WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 || !entry.file_type().is_dir() {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            // The quarantine folder is never scanned, hidden or not.
+            if name == ".duplicates" {
+                return false;
+            }
+            if name.starts_with('.') && !config.include_hidden_dirs {
+                return false;
+            }
+            if config.max_depth.is_some_and(|max| entry.depth() >= max) {
+                return false;
+            }
+            let path = entry.path().to_string_lossy();
+            !config
+                .excluded_dirs
+                .iter()
+                .any(|pattern| dir_matches_pattern(&path, pattern))
+        });
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let size = metadata.len();
+        if config.min_file_size.is_some_and(|min| size < min) {
+            continue;
+        }
+        if config.max_file_size.is_some_and(|max| size > max) {
+            continue;
+        }
+        files.push(entry.into_path());
+    }
+    files.sort();
+    files
+}
+
+/// Simple wildcard match of a directory path against an exclude pattern:
+/// `*` matches any string and the pattern is tried against every path
+/// component. Case-insensitive on Windows.
+pub fn dir_matches_pattern(path: &str, pattern: &str) -> bool {
+    #[cfg(windows)]
+    let (path, pattern) = (path.to_lowercase(), pattern.to_lowercase());
+    #[cfg(not(windows))]
+    let (path, pattern) = (path.to_string(), pattern.to_string());
+    path.split(['/', '\\'])
+        .any(|component| wildcard_match(component, &pattern))
+}
+
+/// Anchored glob match where `*` matches any (possibly empty) string.
+fn wildcard_match(text: &str, pattern: &str) -> bool {
+    let (text, pattern) = (text.as_bytes(), pattern.as_bytes());
+    let (mut t, mut p) = (0, 0);
+    // Pattern position after the last star and the text position it was
+    // first tried at, for backtracking.
+    let mut backtrack: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            backtrack = Some((p + 1, t));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            t += 1;
+            p += 1;
+        } else if let Some((star_p, star_t)) = backtrack {
+            p = star_p;
+            t = star_t + 1;
+            backtrack = Some((star_p, star_t + 1));
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Collapses hard links (different paths, one file on disk) to a single
+/// representative. Returns the representatives and, per representative, the
+/// alias paths that were folded into it.
+pub fn fold_hardlinks(paths: Vec<PathBuf>) -> (Vec<PathBuf>, BTreeMap<PathBuf, Vec<PathBuf>>) {
+    let mut by_identity: HashMap<same_file::Handle, Vec<PathBuf>> = HashMap::new();
+    let mut representatives = Vec::new();
+    for path in paths {
+        match same_file::Handle::from_path(&path) {
+            Ok(handle) => by_identity.entry(handle).or_default().push(path),
+            // No identity (e.g. a broken link): keep the path on its own.
+            Err(_) => representatives.push(path),
+        }
+    }
+    let mut aliases = BTreeMap::new();
+    for (_, mut group) in by_identity {
+        group.sort();
+        group.dedup();
+        let representative = group.remove(0);
+        if !group.is_empty() {
+            aliases.insert(representative.clone(), group);
+        }
+        representatives.push(representative);
+    }
+    representatives.sort();
+    (representatives, aliases)
 }
 
 /// Modification time in milliseconds since the Unix epoch.
@@ -181,7 +320,10 @@ impl MediaAttributes {
     }
 }
 
-fn scan_one(
+/// Samples one path: probe video metadata, reuse or refresh the cache entry,
+/// and decode the configured sample positions. Returns `None` when the cache
+/// says the file can be skipped.
+fn sample_one(
     path: &Path,
     kind: EntryKind,
     positions: &[f32],
@@ -233,11 +375,14 @@ fn scan_one(
             }
             let cached = cached.expect("checked above");
             let mut attributes = MediaAttributes::from_cached(&cached);
+            let mut captured_millis = cached.captured_millis;
             // Rows migrated from an older database keep the attributes unset:
             // probe once, store the result and reuse it from then on.
             if kind == EntryKind::Video && attributes.is_empty() {
                 let info = source.probe(path)?;
                 attributes = MediaAttributes::from_media_info(&info);
+                captured_millis =
+                    captured_millis.or_else(|| crate::probe::creation_time_millis(&info));
                 cache.upsert_file(&CachedFile {
                     mtime,
                     width: attributes.width,
@@ -245,6 +390,7 @@ fn scan_one(
                     bitrate: attributes.bitrate,
                     codec: attributes.codec.clone(),
                     fps: attributes.fps,
+                    captured_millis,
                     ..cached.clone()
                 })?;
             }
@@ -276,6 +422,7 @@ fn scan_one(
                 bitrate: attributes.bitrate,
                 codec: attributes.codec,
                 fps: attributes.fps,
+                captured_millis,
             }))
         }
         _ => {
@@ -291,6 +438,12 @@ fn scan_one(
                 .as_ref()
                 .map(MediaAttributes::from_media_info)
                 .unwrap_or_default();
+            let captured_millis = match kind {
+                EntryKind::Video => media
+                    .as_ref()
+                    .and_then(crate::probe::creation_time_millis),
+                EntryKind::Image => crate::exif::exif_timestamp_millis(path),
+            };
             let mut samples = Vec::new();
             for &position in &expected {
                 let timestamp = match kind {
@@ -334,6 +487,7 @@ fn scan_one(
                 bitrate: attributes.bitrate,
                 codec: attributes.codec.clone(),
                 fps: attributes.fps,
+                captured_millis,
             })?;
             cache.put_samples(&path_key, &samples)?;
             let audio_fingerprint =
@@ -358,12 +512,62 @@ fn scan_one(
                 bitrate: attributes.bitrate,
                 codec: attributes.codec,
                 fps: attributes.fps,
+                captured_millis,
             }))
         }
     }
 }
 
+/// One path's scan result: the sampled entry (when one was produced) and,
+/// when full-decode verification ran and failed, the broken-media record.
+type ScannedPath = (Option<ScannedEntry>, Option<BrokenMedia>);
+
+/// Samples one path and, when `verify_media_decode` is set, fully decodes it.
+/// A file can be sampled successfully and still be broken; the two lists stay
+/// separate. A verification that cannot run is a normal scan error.
+fn scan_one(
+    path: &Path,
+    kind: EntryKind,
+    positions: &[f32],
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+) -> anyhow::Result<ScannedPath> {
+    let entry = sample_one(path, kind, positions, config, cache, source)?;
+    let mut broken = None;
+    if let (true, Some(entry)) = (config.verify_media_decode, &entry) {
+        broken = source
+            .verify_decode_reason(&entry.path)?
+            .map(|reason| BrokenMedia {
+                path: entry.path.clone(),
+                reason,
+            });
+    }
+    Ok((entry, broken))
+}
+
+/// Merges one path's result into the outcome: entries, broken media and errors
+/// each land in their own list.
+fn push_scan_result(outcome: &mut ScanOutcome, path: PathBuf, result: Result<ScannedPath, String>) {
+    match result {
+        Ok((entry, broken)) => {
+            if let Some(entry) = entry {
+                outcome.entries.push(entry);
+            }
+            if let Some(broken) = broken {
+                outcome.broken.push(broken);
+            }
+        }
+        Err(message) => outcome.errors.push((path, message)),
+    }
+}
+
 /// Walks `root`, reuses or refreshes cache entries, samples missing ones.
+///
+/// The walk and hard-link folding run on the calling thread. When the device
+/// and `scan_threads` allow it, the per-file work runs on worker threads, each
+/// with its own cache connection; results are merged in path order, so any
+/// thread count produces the same outcome.
 pub fn scan(
     root: &Path,
     config: &Config,
@@ -373,35 +577,91 @@ pub fn scan(
     let mut outcome = ScanOutcome::default();
     let positions = sample_positions(config.thumbnail_count);
 
-    // Hidden dot-directories (the quarantine folder among them) are never scanned.
-    let walker = WalkDir::new(root).follow_links(false).into_iter().filter_entry(
-        |entry| {
-            entry.depth() == 0
-                || !(entry.file_type().is_dir()
-                    && entry.file_name().to_string_lossy().starts_with('.'))
-        },
-    );
+    let mut paths = walk_files(root, config);
+    paths.retain(|path| file_kind(path, config.include_images).is_some());
+    if config.treat_hardlinks_as_one {
+        let (folded, aliases) = fold_hardlinks(paths);
+        paths = folded;
+        outcome.aliases = aliases;
+    }
 
-    for entry in walker {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        if !entry.file_type().is_file() {
-            continue;
+    let threads = crate::device::effective_parallelism(root, config.scan_threads).min(paths.len());
+    if threads <= 1 {
+        for path in paths {
+            let Some(kind) = file_kind(&path, config.include_images) else {
+                continue;
+            };
+            let result = scan_one(&path, kind, &positions, config, cache, source)
+                .map_err(|err| format!("{err:#}"));
+            push_scan_result(&mut outcome, path, result);
         }
-        let path = entry.into_path();
-        let Some(kind) = file_kind(&path, config.include_images) else {
-            continue;
-        };
-        match scan_one(&path, kind, &positions, config, cache, source) {
-            Ok(Some(scanned)) => outcome.entries.push(scanned),
-            Ok(None) => {}
-            Err(err) => outcome.errors.push((path, format!("{err:#}"))),
+    } else {
+        for (path, result) in
+            scan_paths_parallel(&paths, &positions, config, cache.path(), source, threads)
+        {
+            push_scan_result(&mut outcome, path, result);
         }
     }
     outcome.entries.sort_by(|a, b| a.path.cmp(&b.path));
+    outcome.broken.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(outcome)
+}
+
+/// One path's scan result, tagged with its path so the merge is order-independent.
+type PathScanResult = (PathBuf, Result<ScannedPath, String>);
+
+/// Scans `paths` with `threads` workers that share the job queue but each own
+/// a cache connection. Returns the results sorted by path.
+fn scan_paths_parallel(
+    paths: &[PathBuf],
+    positions: &[f32],
+    config: &Config,
+    cache_path: &Path,
+    source: &dyn FrameSource,
+    threads: usize,
+) -> Vec<PathScanResult> {
+    let (job_tx, job_rx) = mpsc::channel::<PathBuf>();
+    let job_rx = Mutex::new(job_rx);
+    let (result_tx, result_rx) = mpsc::channel::<PathScanResult>();
+    // Fill the queue before starting: the sender is gone when workers run, so
+    // receiving a job never blocks while holding the queue lock.
+    for path in paths {
+        job_tx.send(path.clone()).expect("the job receiver lives here");
+    }
+    drop(job_tx);
+
+    std::thread::scope(|scope| {
+        let job_rx = &job_rx;
+        for _ in 0..threads {
+            let result_tx = result_tx.clone();
+            scope.spawn(move || {
+                let next_job = || job_rx.lock().unwrap().recv().ok();
+                let mut cache = match Cache::open(cache_path) {
+                    Ok(cache) => cache,
+                    Err(err) => {
+                        while let Some(path) = next_job() {
+                            let _ = result_tx
+                                .send((path, Err(format!("could not open the cache: {err}"))));
+                        }
+                        return;
+                    }
+                };
+                while let Some(path) = next_job() {
+                    let Some(kind) = file_kind(&path, config.include_images) else {
+                        continue;
+                    };
+                    let result = scan_one(&path, kind, positions, config, &mut cache, source)
+                        .map_err(|err| format!("{err:#}"));
+                    let _ = result_tx.send((path, result));
+                }
+            });
+        }
+    });
+    drop(result_tx);
+
+    let mut results: Vec<PathScanResult> = result_rx.iter().collect();
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    results
 }
 
 /// Quality-relevant facts of one scanned entry, for the quality criteria.
@@ -414,6 +674,7 @@ pub fn media_facts(entry: &ScannedEntry) -> crate::quality::MediaFacts {
         fps: entry.fps,
         duration: entry.duration,
         modified_millis: Some(entry.mtime),
+        captured_millis: entry.captured_millis,
     }
 }
 
@@ -462,6 +723,18 @@ pub fn compare_entries_with(
     config: &Config,
     pair_allowed: impl Fn(&Path, &Path) -> bool,
 ) -> Vec<NearDuplicateGroup> {
+    compare_entries_with_ai(entries, config, pair_allowed, None)
+}
+
+/// Like [`compare_entries_with`], but AI whole-video similarity can add pairs
+/// on top of the visual comparison when `enable_ai_similarity` is set and both
+/// entries have embeddings in `ai`.
+pub fn compare_entries_with_ai(
+    entries: &[ScannedEntry],
+    config: &Config,
+    pair_allowed: impl Fn(&Path, &Path) -> bool,
+    ai: Option<&AiEmbeddings>,
+) -> Vec<NearDuplicateGroup> {
     let expected = sample_positions(config.thumbnail_count).len();
     let usable: Vec<&ScannedEntry> = entries
         .iter()
@@ -483,15 +756,43 @@ pub fn compare_entries_with(
 
     let mut pairs: HashMap<(usize, usize), f32> = HashMap::new();
 
-    // Recall-safe candidate reduction for pHash mode: a pair that passes the
-    // sample quorum must have at least one sample within the bit threshold, so
-    // the union of BK-tree neighborhoods over all positions is a superset.
-    let use_phash_only = config.use_phashing && !config.combine_grayscale_and_phash;
-    let candidate_pairs: Option<std::collections::HashSet<(usize, usize)>> = use_phash_only.then(|| {
-        let max_bits = ((1.0 - config.percent / 100.0) * 64.0).floor() as u32;
-        let phashes: Vec<Vec<u64>> = prepared.iter().map(|set| set.phashes.clone()).collect();
-        phash_candidate_pairs(&phashes, max_bits)
-    });
+    // Recall-safe candidate reduction: only while the active fingerprint is a
+    // 64-bit hash the pair comparator actually uses, and orientation-tolerant
+    // matching (rotation or mirroring) is off. Grayscale/combined comparison can
+    // accept pairs whose pHash disagrees, a rotated or mirrored match would be
+    // pruned by the tree, wider hashes are not indexed, and PDQ is grouped
+    // elsewhere, so those get no tree.
+    let orientation_comparison_enabled =
+        config.compare_rotated || config.compare_horizontally_flipped;
+    let hash_side = config.effective_hash_side();
+    let reduction_bit_len = match config.fingerprint {
+        FingerprintKind::PHash => 64,
+        FingerprintKind::AHash | FingerprintKind::DHash | FingerprintKind::WHash => {
+            crate::fingerprint::bit_len(hash_side)
+        }
+        FingerprintKind::Gray | FingerprintKind::PDQ => 0,
+    };
+    let candidate_pairs: Option<std::collections::HashSet<(usize, usize)>> =
+        if reduction_bit_len == 64 && !orientation_comparison_enabled {
+            let kind = config.fingerprint;
+            let max_bits = crate::compare::max_hash_bits(config);
+            let hashes: Vec<Vec<u64>> = prepared
+                .iter()
+                .map(|set| {
+                    if kind == FingerprintKind::PHash {
+                        set.phashes.clone()
+                    } else {
+                        derived_hash_words(set, kind, hash_side)
+                            .into_iter()
+                            .map(|words| words.first().copied().unwrap_or(0))
+                            .collect()
+                    }
+                })
+                .collect();
+            Some(phash_candidate_pairs(&hashes, max_bits))
+        } else {
+            None
+        };
 
     for i in 0..usable.len() {
         for j in i + 1..usable.len() {
@@ -510,13 +811,45 @@ pub fn compare_entries_with(
             if a.kind == EntryKind::Video && !duration_matches(a.duration, b.duration, config) {
                 continue;
             }
-            if let Some(difference) = compare(&prepared[i], &prepared[j], config) {
-                if config.use_ssim_confirmation
-                    && mean_ssim(&prepared[i].gray, &prepared[j].gray) < config.ssim_threshold
-                {
-                    continue;
-                }
+            if let Some(difference) =
+                compare_with_confirmation(&prepared[i], &prepared[j], config)
+            {
                 pairs.insert((i, j), difference);
+            }
+        }
+    }
+
+    // Whole-video AI similarity: an extra pair source on top of the visual
+    // comparison. Dark frames are `None` embeddings, so they drop out of the
+    // mean naturally; every position counts as valid.
+    if config.enable_ai_similarity {
+        if let Some(ai) = ai {
+            for i in 0..usable.len() {
+                for j in i + 1..usable.len() {
+                    let (a, b) = (usable[i], usable[j]);
+                    if a.kind != b.kind || !pair_allowed(&a.path, &b.path) {
+                        continue;
+                    }
+                    let (Some(embeddings_a), Some(embeddings_b)) =
+                        (ai.get(&a.path), ai.get(&b.path))
+                    else {
+                        continue;
+                    };
+                    let valid = vec![true; embeddings_a.len().min(embeddings_b.len())];
+                    let Some(similarity) =
+                        crate::ai::compute_ai_similarity(embeddings_a, embeddings_b, &valid)
+                    else {
+                        continue;
+                    };
+                    if similarity < config.ai_similarity_threshold {
+                        continue;
+                    }
+                    let difference = 1.0 - similarity;
+                    pairs
+                        .entry((i, j))
+                        .and_modify(|existing| *existing = existing.min(difference))
+                        .or_insert(difference);
+                }
             }
         }
     }
@@ -659,20 +992,115 @@ pub fn find_partial_clips(
     groups
 }
 
+/// Embeds one RGB frame per sampled position of every video, reusing cached
+/// embeddings for the same model. Returns the per-path embeddings (aligned with
+/// the sampled positions) and the per-path failures; a failed frame stays
+/// `None` and its file is retried on the next run.
+#[cfg(feature = "onnx")]
+pub fn embed_ai_frames(
+    entries: &[ScannedEntry],
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+    embedder: &mut crate::ai_onnx::OnnxEmbedder,
+) -> anyhow::Result<(AiEmbeddings, Vec<(PathBuf, String)>)> {
+    let positions = sample_positions(config.thumbnail_count);
+    let size = embedder.input_side();
+    let model_id = embedder.model_id().to_string();
+    let mut embeddings = AiEmbeddings::new();
+    let mut errors: Vec<(PathBuf, String)> = Vec::new();
+
+    for entry in entries {
+        if entry.kind != EntryKind::Video || entry.too_dark {
+            continue;
+        }
+        let expected = expected_positions(entry.kind, &positions);
+        if expected.is_empty() {
+            continue;
+        }
+        let path_key = entry.path.to_string_lossy().to_string();
+        let cached = cache.get_ai_embeddings(&path_key, &model_id, entry.size, entry.mtime)?;
+        let cache_is_current = cached.len() == expected.len()
+            && cached
+                .iter()
+                .all(|(position, _)| expected.iter().any(|expected| expected == position));
+
+        let mut values: Vec<Option<Vec<i8>>> = Vec::with_capacity(expected.len());
+        if cache_is_current {
+            for position in &expected {
+                let embedding = cached
+                    .iter()
+                    .find(|(cached_position, _)| cached_position == position)
+                    .map(|(_, embedding)| embedding.clone())
+                    .unwrap_or_default();
+                values.push(if embedding.is_empty() { None } else { Some(embedding) });
+            }
+            embeddings.insert(entry.path.clone(), values);
+            continue;
+        }
+
+        // An empty embedding marks a position that stays `None` (dark or
+        // missing frame), so a later run can tell a cached `None` from a
+        // position that was never cached.
+        let mut fresh: Vec<(f64, Vec<i8>)> = Vec::with_capacity(expected.len());
+        let mut failed = false;
+        for &position in &expected {
+            let timestamp = sample_timestamp(
+                entry.duration,
+                position as f32,
+                config.max_sampling_duration_seconds,
+            );
+            let rgb = match source.ai_frame(&entry.path, timestamp, size) {
+                Ok(rgb) => rgb,
+                Err(err) => {
+                    errors.push((entry.path.clone(), format!("{err:#}")));
+                    failed = true;
+                    break;
+                }
+            };
+            let embedding = match rgb {
+                Some(rgb) if crate::fingerprint::verify_rgb_frame_values(&rgb, 80.0) => {
+                    match embedder.embed_rgb(&rgb, size) {
+                        Ok(embedding) => Some(embedding),
+                        Err(err) => {
+                            errors.push((entry.path.clone(), format!("{err:#}")));
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                _ => None,
+            };
+            fresh.push((position, embedding.clone().unwrap_or_default()));
+            values.push(embedding);
+        }
+        if failed {
+            values.resize(expected.len(), None);
+        } else {
+            cache.put_ai_embeddings(&path_key, &model_id, entry.size, entry.mtime, &fresh)?;
+        }
+        embeddings.insert(entry.path.clone(), values);
+    }
+
+    Ok((embeddings, errors))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fingerprint::GRAY_LEN;
     use crate::probe::MediaInfo;
-    use std::cell::Cell;
     use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FakeSource {
         duration: f64,
         frame: Vec<u8>,
         fail_path: Option<PathBuf>,
-        probe_calls: Cell<usize>,
-        frame_calls: Cell<usize>,
+        broken_path: Option<PathBuf>,
+        creation_time: Option<String>,
+        probe_calls: AtomicUsize,
+        frame_calls: AtomicUsize,
     }
 
     impl FakeSource {
@@ -681,21 +1109,28 @@ mod tests {
                 duration: 10.0,
                 frame: vec![frame_byte; GRAY_LEN],
                 fail_path: None,
-                probe_calls: Cell::new(0),
-                frame_calls: Cell::new(0),
+                broken_path: None,
+                creation_time: None,
+                probe_calls: AtomicUsize::new(0),
+                frame_calls: AtomicUsize::new(0),
             }
         }
     }
 
     impl FrameSource for FakeSource {
         fn probe(&self, path: &Path) -> anyhow::Result<MediaInfo> {
-            self.probe_calls.set(self.probe_calls.get() + 1);
+            self.probe_calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_path.as_deref() == Some(path) {
                 anyhow::bail!("probe failed");
+            }
+            let mut tags = std::collections::BTreeMap::new();
+            if let Some(creation_time) = &self.creation_time {
+                tags.insert("creation_time".to_string(), creation_time.clone());
             }
             Ok(MediaInfo {
                 duration_seconds: self.duration,
                 bitrate_bps: Some(1_500_000),
+                tags,
                 streams: vec![crate::probe::StreamInfo {
                     index: 0,
                     codec_type: "video".to_string(),
@@ -709,7 +1144,7 @@ mod tests {
         }
 
         fn gray_frame(&self, path: &Path, _timestamp: f64) -> anyhow::Result<Option<Vec<u8>>> {
-            self.frame_calls.set(self.frame_calls.get() + 1);
+            self.frame_calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_path.as_deref() == Some(path) {
                 anyhow::bail!("decode failed");
             }
@@ -718,6 +1153,10 @@ mod tests {
 
         fn audio_pcm(&self, _path: &Path) -> anyhow::Result<Vec<i16>> {
             Ok(vec![0i16; 11025])
+        }
+
+        fn verify_decodes(&self, path: &Path) -> anyhow::Result<bool> {
+            Ok(self.broken_path.as_deref() != Some(path))
         }
     }
 
@@ -760,8 +1199,8 @@ mod tests {
 
         assert_eq!(outcome.entries.len(), 2);
         assert!(outcome.errors.is_empty());
-        assert_eq!(source.probe_calls.get(), 2);
-        assert_eq!(source.frame_calls.get(), 2);
+        assert_eq!(source.probe_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), 2);
         for entry in &outcome.entries {
             assert_eq!(entry.samples.len(), 1);
             assert_eq!(entry.samples[0].gray.len(), GRAY_LEN);
@@ -783,17 +1222,41 @@ mod tests {
 
         let source = FakeSource::new(128);
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        let (probes, frames) = (source.probe_calls.get(), source.frame_calls.get());
+        let (probes, frames) = (source.probe_calls.load(Ordering::SeqCst), source.frame_calls.load(Ordering::SeqCst));
 
         let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
         assert_eq!(outcome.entries.len(), 1);
-        assert_eq!(source.probe_calls.get(), probes, "probe must not rerun");
-        assert_eq!(source.frame_calls.get(), frames, "sampling must not rerun");
+        assert_eq!(source.probe_calls.load(Ordering::SeqCst), probes, "probe must not rerun");
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), frames, "sampling must not rerun");
         assert_eq!(outcome.entries[0].width, Some(320), "cached width");
         assert_eq!(outcome.entries[0].height, Some(240), "cached height");
         assert_eq!(outcome.entries[0].bitrate, Some(1_500_000), "cached bitrate");
         assert_eq!(outcome.entries[0].codec.as_deref(), Some("h264"), "cached codec");
         assert_eq!(outcome.entries[0].fps, Some(30.0), "cached fps");
+    }
+
+    #[test]
+    fn creation_time_fills_captured_millis_and_is_cached() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        write_file(&media.join("a.mp4"), b"video-a");
+        let path_key = media.join("a.mp4").to_string_lossy().to_string();
+
+        let mut source = FakeSource::new(128);
+        source.creation_time = Some("2020-05-06T07:08:09Z".to_string());
+        let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
+        assert_eq!(outcome.entries[0].captured_millis, Some(1_588_748_889_000));
+        assert_eq!(
+            cache.get_file(&path_key).unwrap().unwrap().captured_millis,
+            Some(1_588_748_889_000)
+        );
+
+        // A second scan takes the capture time from the cache, without probing.
+        source.probe_calls.store(0, Ordering::SeqCst);
+        let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
+        assert_eq!(outcome.entries[0].captured_millis, Some(1_588_748_889_000));
+        assert_eq!(source.probe_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -815,11 +1278,11 @@ mod tests {
         migrated.codec = None;
         migrated.fps = None;
         cache.upsert_file(&migrated).unwrap();
-        source.probe_calls.set(0);
+        source.probe_calls.store(0, Ordering::SeqCst);
 
         let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
         assert_eq!(
-            source.probe_calls.get(),
+            source.probe_calls.load(Ordering::SeqCst),
             1,
             "a cache hit without attributes must probe once"
         );
@@ -834,7 +1297,7 @@ mod tests {
         // The attributes are stored now: the next scan reuses them.
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
         assert_eq!(
-            source.probe_calls.get(),
+            source.probe_calls.load(Ordering::SeqCst),
             1,
             "a filled cache row must not be probed again"
         );
@@ -849,7 +1312,7 @@ mod tests {
 
         let source = FakeSource::new(128);
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        let frames = source.frame_calls.get();
+        let frames = source.frame_calls.load(Ordering::SeqCst);
 
         let config = Config {
             thumbnail_count: 3,
@@ -858,7 +1321,7 @@ mod tests {
         let outcome = scan(&media, &config, &mut cache, &source).unwrap();
         assert_eq!(outcome.entries[0].samples.len(), 3);
         assert!(
-            source.frame_calls.get() > frames,
+            source.frame_calls.load(Ordering::SeqCst) > frames,
             "changed thumbnail count must resample"
         );
     }
@@ -873,11 +1336,11 @@ mod tests {
 
         let source = FakeSource::new(128);
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        let frames = source.frame_calls.get();
+        let frames = source.frame_calls.load(Ordering::SeqCst);
 
         set_mtime(&file, 1_600_000_000);
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        assert_eq!(source.frame_calls.get(), frames, "same content must keep analysis");
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), frames, "same content must keep analysis");
     }
 
     #[test]
@@ -890,11 +1353,11 @@ mod tests {
 
         let source = FakeSource::new(128);
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        let frames = source.frame_calls.get();
+        let frames = source.frame_calls.load(Ordering::SeqCst);
 
         write_file(&file, b"video-CHANGED");
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        assert!(source.frame_calls.get() > frames, "changed content must resample");
+        assert!(source.frame_calls.load(Ordering::SeqCst) > frames, "changed content must resample");
     }
 
     #[test]
@@ -907,7 +1370,7 @@ mod tests {
 
         let source = FakeSource::new(128);
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
-        let frames = source.frame_calls.get();
+        let frames = source.frame_calls.load(Ordering::SeqCst);
 
         let moved = media.join("moved.mp4");
         fs::rename(&file, &moved).unwrap();
@@ -915,7 +1378,7 @@ mod tests {
 
         assert_eq!(outcome.entries.len(), 1);
         assert_eq!(outcome.entries[0].path, moved);
-        assert_eq!(source.frame_calls.get(), frames, "relinked entry must keep analysis");
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), frames, "relinked entry must keep analysis");
         assert!(cache.get_file(&moved.to_string_lossy()).unwrap().is_some());
         assert!(cache.get_file(&file.to_string_lossy()).unwrap().is_none());
     }
@@ -933,8 +1396,8 @@ mod tests {
         assert_eq!(outcome.entries.len(), 1);
         assert_eq!(outcome.entries[0].kind, EntryKind::Image);
         assert_eq!(outcome.entries[0].samples[0].position, 0.0);
-        assert_eq!(source.probe_calls.get(), 0);
-        assert_eq!(source.frame_calls.get(), 1);
+        assert_eq!(source.probe_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -975,6 +1438,22 @@ mod tests {
         assert_eq!(outcome.errors[0].0, bad);
     }
 
+    #[test]
+    fn undecodable_files_are_reported_as_broken() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        write_file(&media.join("bad.mp4"), b"bad");
+        write_file(&media.join("good.mp4"), b"good");
+        let mut source = FakeSource::new(128);
+        source.broken_path = Some(media.join("bad.mp4"));
+
+        let config = Config { verify_media_decode: true, ..Config::default() };
+        let outcome = scan(&media, &config, &mut cache, &source).unwrap();
+        assert_eq!(outcome.broken.len(), 1);
+        assert_eq!(outcome.broken[0].path, media.join("bad.mp4"));
+    }
+
     fn entry(path: &str, duration: f64, frame_value: u8) -> ScannedEntry {
         let gray = vec![frame_value; GRAY_LEN];
         ScannedEntry {
@@ -995,6 +1474,7 @@ mod tests {
             bitrate: None,
             codec: None,
             fps: None,
+            captured_millis: None,
         }
     }
 
@@ -1007,6 +1487,7 @@ mod tests {
         video.codec = Some("h264".to_string());
         video.fps = Some(29.97);
         video.mtime = 42;
+        video.captured_millis = Some(7);
 
         let facts = media_facts(&video);
         assert_eq!(facts.width, Some(1920));
@@ -1016,6 +1497,7 @@ mod tests {
         assert_eq!(facts.fps, Some(29.97));
         assert_eq!(facts.duration, 10.0);
         assert_eq!(facts.modified_millis, Some(42));
+        assert_eq!(facts.captured_millis, Some(7));
     }
 
     #[test]
@@ -1094,6 +1576,22 @@ mod tests {
     }
 
     #[test]
+    fn bk_candidate_reduction_follows_the_active_fingerprint() {
+        // Identical gray frames but opposite pHashes: in AHash mode the pair
+        // must survive the candidate reduction, whose tree is built from the
+        // active fingerprint's hashes, not from the stored pHashes.
+        let mut a = entry("a.mp4", 10.0, 128);
+        let mut b = entry("b.mp4", 10.0, 128);
+        a.samples[0].phash = 0;
+        b.samples[0].phash = u64::MAX;
+        let config = Config {
+            fingerprint: crate::config::FingerprintKind::AHash,
+            ..Config::default()
+        };
+        assert_eq!(compare_entries(&[a, b], &config).len(), 1);
+    }
+
+    #[test]
     fn ssim_confirmation_keeps_identical_entries() {
         let entries = vec![entry("a.mp4", 10.0, 128), entry("b.mp4", 10.0, 128)];
         let config = Config {
@@ -1114,6 +1612,20 @@ mod tests {
             compare_entries_with(&entries, &Config::default(), |_, _| true).len(),
             1
         );
+    }
+
+    #[test]
+    fn ai_pairs_extend_the_visual_groups() {
+        let mut a = entry("a.mp4", 10.0, 0);
+        let mut b = entry("b.mp4", 10.0, 255); // visually different
+        let config = Config { enable_ai_similarity: true, ..Config::default() };
+        assert!(compare_entries_with_ai(&[a.clone(), b.clone()], &config, |_, _| true, None).is_empty());
+
+        let mut ai = AiEmbeddings::new();
+        ai.insert(a.path.clone(), vec![Some(vec![127, 0])]);
+        ai.insert(b.path.clone(), vec![Some(vec![127, 0])]);
+        let groups = compare_entries_with_ai(&[a, b], &config, |_, _| true, Some(&ai));
+        assert_eq!(groups.len(), 1);
     }
 
     #[test]
@@ -1186,5 +1698,87 @@ mod tests {
             find_partial_clips(&[source_entry, clip_entry], &config, &FakeSource::new(128))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn walk_applies_size_depth_hidden_and_exclude_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(root.join(".cache")).unwrap();
+        std::fs::create_dir_all(root.join("exports")).unwrap();
+        std::fs::create_dir_all(root.join(".duplicates")).unwrap();
+        std::fs::write(root.join("small.mp4"), b"x").unwrap();
+        std::fs::write(root.join("big.mp4"), vec![0u8; 2048]).unwrap();
+        std::fs::write(root.join("sub/mid.mp4"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join("sub/deep/deep.mp4"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join(".cache/hidden.mp4"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join("exports/exported.mp4"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join(".duplicates/moved.mp4"), vec![0u8; 1024]).unwrap();
+
+        let config = Config {
+            min_file_size: Some(512),
+            max_file_size: Some(4096),
+            excluded_dirs: vec!["exports".into()],
+            max_depth: Some(2),
+            ..Config::default()
+        };
+        let found = walk_files(&root, &config);
+        let sep = std::path::MAIN_SEPARATOR;
+        let expected: Vec<PathBuf> =
+            vec![root.join("big.mp4"), root.join(format!("sub{sep}mid.mp4"))];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn quarantine_dir_stays_excluded_even_when_hidden_dirs_are_included() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        std::fs::create_dir_all(root.join(".duplicates")).unwrap();
+        std::fs::create_dir_all(root.join(".cache")).unwrap();
+        std::fs::write(root.join(".duplicates/a.mp4"), b"a").unwrap();
+        std::fs::write(root.join(".cache/b.mp4"), b"b").unwrap();
+
+        let config = Config { include_hidden_dirs: true, ..Config::default() };
+        let found = walk_files(&root, &config);
+        assert_eq!(found, vec![root.join(".cache/b.mp4")]);
+    }
+
+    #[test]
+    fn wildcard_patterns_match_full_paths_case_insensitively() {
+        assert!(dir_matches_pattern("C:/media/Exports/clip", "exports*"));
+        assert!(dir_matches_pattern("C:/media/sub/temp_x", "*temp*"));
+        assert!(!dir_matches_pattern("C:/media/sub/clip", "exports"));
+    }
+
+    #[test]
+    fn parallel_scan_matches_the_sequential_result() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        for i in 0..6 {
+            write_file(&media.join(format!("v{i}.mp4")), format!("video-{i}").as_bytes());
+        }
+
+        let source = FakeSource::new(128);
+        let sequential = scan(&media, &Config { scan_threads: 1, ..Config::default() }, &mut cache, &source).unwrap();
+        let parallel = scan(&media, &Config { scan_threads: 4, ..Config::default() }, &mut cache, &source).unwrap();
+
+        let paths = |o: &ScanOutcome| o.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&sequential), paths(&parallel));
+        assert_eq!(parallel.entries.len(), 6);
+    }
+
+    #[test]
+    fn hardlinks_fold_to_one_representative_with_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("a.mp4");
+        let link = dir.path().join("b.mp4");
+        std::fs::write(&original, b"same").unwrap();
+        std::fs::hard_link(&original, &link).unwrap();
+
+        let (representatives, aliases) = fold_hardlinks(vec![link.clone(), original.clone()]);
+        assert_eq!(representatives, vec![original.clone()]);
+        assert_eq!(aliases.get(&original).unwrap(), &vec![link]);
     }
 }

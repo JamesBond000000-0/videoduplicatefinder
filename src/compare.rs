@@ -1,5 +1,7 @@
-use crate::config::Config;
-use crate::fingerprint::{percentage_difference, percentage_difference_masked};
+use std::borrow::Cow;
+
+use crate::config::{Config, FingerprintKind};
+use crate::fingerprint::{bit_len, downscale_gray, percentage_difference, percentage_difference_masked};
 
 /// Per-entry sampled data used by the comparison functions.
 #[derive(Debug, Clone, Default)]
@@ -25,24 +27,98 @@ pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32
     if a.is_empty() {
         return None;
     }
+    let side = config.effective_comparison_side();
     let difference_limit = (1.0 - config.percent / 100.0) * a.len() as f32;
     let mut diff_sum = 0.0f32;
     for (frame_a, frame_b) in a.iter().zip(b) {
+        let frame_a = downscale_to(frame_a, side);
+        let frame_b = downscale_to(frame_b, side);
         diff_sum += if config.ignore_black_pixels || config.ignore_white_pixels {
             percentage_difference_masked(
-                frame_a,
-                frame_b,
+                &frame_a,
+                &frame_b,
                 config.ignore_black_pixels,
                 config.ignore_white_pixels,
             )
         } else {
-            percentage_difference(frame_a, frame_b)
+            percentage_difference(&frame_a, &frame_b)
         };
         if diff_sum > difference_limit {
             return None; // already exceeding the tolerated difference
         }
     }
     let difference = diff_sum / a.len() as f32;
+    if difference.is_nan() { None } else { Some(difference) }
+}
+
+/// Downsamples a square gray frame to `side` when it is larger; frames of
+/// another size are compared as they are.
+fn downscale_to(frame: &[u8], side: usize) -> Cow<'_, [u8]> {
+    let from = (frame.len() as f64).sqrt() as usize;
+    if from * from == frame.len() && from > side && from % side == 0 {
+        Cow::Owned(downscale_gray(frame, from, side))
+    } else {
+        Cow::Borrowed(frame)
+    }
+}
+
+/// Maximum Hamming distance between two 64-bit hashes that still counts as a
+/// matching sample at the configured similarity threshold.
+pub fn max_hash_bits(config: &Config) -> u32 {
+    ((1.0 - config.percent as f64 / 100.0) * 64.0).floor() as u32
+}
+
+/// Hamming distance between two word sequences, counting only the first
+/// `bit_len` bits.
+fn word_distance(a: &[u64], b: &[u64], bit_len: u32) -> u32 {
+    let mut distance = 0u32;
+    let mut remaining = bit_len;
+    for (x, y) in a.iter().zip(b) {
+        if remaining == 0 {
+            break;
+        }
+        let mut xor = x ^ y;
+        if remaining < 64 {
+            xor &= (1u64 << remaining) - 1;
+        }
+        distance += xor.count_ones();
+        remaining = remaining.saturating_sub(64);
+    }
+    distance
+}
+
+/// Variable-bit-length hash comparison with the quorum of [`compare_phash`]:
+/// a sample matches when its Hamming distance is at most
+/// `floor((1 - percent/100) * bit_len)`. Returns the mean dissimilarity.
+pub fn compare_words(
+    a: &[Vec<u64>],
+    b: &[Vec<u64>],
+    bit_len: u32,
+    config: &Config,
+) -> Option<f32> {
+    let sample_count = a.len().min(b.len());
+    if sample_count == 0 || bit_len == 0 {
+        return None;
+    }
+    let required_matches = config.required_phash_matches(sample_count);
+    let max_bits = ((1.0 - config.percent as f64 / 100.0) * bit_len as f64).floor() as u32;
+
+    let mut matches = 0usize;
+    let mut diff_sum = 0.0f32;
+    for j in 0..sample_count {
+        let distance = word_distance(&a[j], &b[j], bit_len);
+        let similarity = 1.0 - distance as f32 / bit_len as f32;
+        diff_sum += 1.0 - similarity;
+        if distance <= max_bits {
+            matches += 1;
+        } else if matches + (sample_count - j - 1) < required_matches {
+            return None; // quorum unreachable
+        }
+    }
+    if matches < required_matches {
+        return None;
+    }
+    let difference = diff_sum / sample_count as f32;
     if difference.is_nan() { None } else { Some(difference) }
 }
 
@@ -54,8 +130,7 @@ pub fn compare_phash(a: &[u64], b: &[u64], config: &Config) -> Option<f32> {
         return None;
     }
     let required_matches = config.required_phash_matches(sample_count);
-    let difference_limit = config.percent / 100.0;
-    let max_bits = ((1.0 - difference_limit as f64) * 64.0).floor() as u32;
+    let max_bits = max_hash_bits(config);
 
     let mut matches = 0usize;
     let mut diff_sum = 0.0f32;
@@ -76,20 +151,128 @@ pub fn compare_phash(a: &[u64], b: &[u64], config: &Config) -> Option<f32> {
     if difference.is_nan() { None } else { Some(difference) }
 }
 
+/// Per-position hashes of a sample set under the selected fingerprint kind.
+pub fn derived_hashes(set: &SampleSet, kind: FingerprintKind) -> Vec<u64> {
+    if kind == FingerprintKind::PHash {
+        return set.phashes.clone();
+    }
+    set.gray
+        .iter()
+        .enumerate()
+        .map(|(i, frame)| {
+            crate::fingerprint::hash_for(kind, frame, set.phashes.get(i).copied().unwrap_or(0))
+        })
+        .collect()
+}
+
+/// Per-position hash word sequences of a sample set under a bit-producing
+/// fingerprint kind (`AHash`/`DHash`/`WHash`).
+pub fn derived_hash_words(
+    set: &SampleSet,
+    kind: FingerprintKind,
+    side: usize,
+) -> Vec<Vec<u64>> {
+    set.gray
+        .iter()
+        .map(|frame| crate::fingerprint::hash_words(frame, kind, side))
+        .collect()
+}
+
 /// Pair verdict: dispatches to grayscale, pHash or combined mode.
 pub fn compare(a: &SampleSet, b: &SampleSet, config: &Config) -> Option<f32> {
-    let normal = compare_direction(a, b, config);
-    if !config.compare_horizontally_flipped {
-        return normal;
+    if !orientation_search_enabled(config) {
+        return compare_direction(a, b, config);
     }
-    let flipped_a = flip_sample_set(a);
-    let flipped = compare_direction(&flipped_a, b, config);
-    match (normal, flipped) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
+    let orientations = orientations(a, config);
+    best_direction(&orientations, b, config).map(|(difference, _)| difference)
+}
+
+/// Like [`compare`], but when SSIM confirmation is enabled the SSIM is
+/// evaluated on the frame pair of the winning orientation.
+pub fn compare_with_confirmation(a: &SampleSet, b: &SampleSet, config: &Config) -> Option<f32> {
+    if !orientation_search_enabled(config) {
+        let difference = compare_direction(a, b, config)?;
+        return confirm_ssim(a, b, difference, config);
     }
+    let orientations = orientations(a, config);
+    let (difference, winning) = best_direction(&orientations, b, config)?;
+    confirm_ssim(&orientations[winning], b, difference, config)
+}
+
+fn confirm_ssim(a: &SampleSet, b: &SampleSet, difference: f32, config: &Config) -> Option<f32> {
+    if config.use_ssim_confirmation && mean_ssim(&a.gray, &b.gray) < config.ssim_threshold {
+        None
+    } else {
+        Some(difference)
+    }
+}
+
+fn orientation_search_enabled(config: &Config) -> bool {
+    config.compare_rotated || config.compare_horizontally_flipped
+}
+
+/// Every orientation of `a` the comparator tries: the identity, the configured
+/// quarter turns and, when enabled, their horizontal mirrors. Rotated frames
+/// get a pHash recomputed from the rotated gray (hash bits are never rotated).
+fn orientations(set: &SampleSet, config: &Config) -> Vec<SampleSet> {
+    use crate::fingerprint::{flip_gray, phash, rotate_gray, GRAY_SIDE};
+
+    let turn_count: u8 = if config.compare_rotated { 4 } else { 1 };
+    let mirror_count: usize = if config.compare_horizontally_flipped { 2 } else { 1 };
+    // Only the grayscale and pHash modes read `phashes` from a SampleSet.
+    let needs_phashes = matches!(
+        config.fingerprint,
+        FingerprintKind::Gray | FingerprintKind::PHash
+    );
+    let mut result: Vec<SampleSet> = Vec::with_capacity(turn_count as usize * mirror_count);
+    for turn in 0..turn_count {
+        for mirror in 0..mirror_count {
+            let gray: Vec<Vec<u8>> = set
+                .gray
+                .iter()
+                .map(|frame| {
+                    let rotated = rotate_gray(frame, GRAY_SIDE, turn);
+                    if mirror == 0 {
+                        rotated
+                    } else {
+                        flip_gray(&rotated, GRAY_SIDE)
+                    }
+                })
+                .collect();
+            let phashes = if needs_phashes {
+                gray.iter().map(|frame| phash(frame)).collect()
+            } else {
+                Vec::new()
+            };
+            let candidate = SampleSet { gray, phashes };
+            // Symmetric frames repeat the same orientation: compare it once.
+            let duplicate = result.iter().any(|existing| {
+                existing.gray == candidate.gray && existing.phashes == candidate.phashes
+            });
+            if !duplicate {
+                result.push(candidate);
+            }
+        }
+    }
+    result
+}
+
+/// Minimum difference over all orientations, with the index that produced it.
+fn best_direction(
+    orientations: &[SampleSet],
+    b: &SampleSet,
+    config: &Config,
+) -> Option<(f32, usize)> {
+    let mut best: Option<(f32, usize)> = None;
+    for (index, oriented) in orientations.iter().enumerate() {
+        let Some(difference) = compare_direction(oriented, b, config) else {
+            continue;
+        };
+        if best.is_none_or(|(current, _)| difference < current) {
+            best = Some((difference, index));
+        }
+    }
+    best
 }
 
 /// Mean SSIM over paired frames (0..1).
@@ -108,19 +291,24 @@ pub fn mean_ssim(a: &[Vec<u8>], b: &[Vec<u8>]) -> f32 {
     total / a.len() as f32
 }
 
-fn flip_sample_set(set: &SampleSet) -> SampleSet {
-    use crate::fingerprint::{flip_gray, phash, GRAY_SIDE};
-
-    let gray: Vec<Vec<u8>> = set
-        .gray
-        .iter()
-        .map(|frame| flip_gray(frame, GRAY_SIDE))
-        .collect();
-    let phashes = gray.iter().map(|frame| phash(frame)).collect();
-    SampleSet { gray, phashes }
-}
-
 fn compare_direction(a: &SampleSet, b: &SampleSet, config: &Config) -> Option<f32> {
+    // A non-Gray fingerprint wins over the legacy pHash flags. PDQ pairs are
+    // grouped by the PDQ pipeline, so the pair comparator never handles them.
+    if config.fingerprint != FingerprintKind::Gray {
+        return match config.fingerprint {
+            FingerprintKind::PDQ => None,
+            FingerprintKind::PHash => compare_phash(&a.phashes, &b.phashes, config),
+            kind => {
+                let side = config.effective_hash_side();
+                compare_words(
+                    &derived_hash_words(a, kind, side),
+                    &derived_hash_words(b, kind, side),
+                    bit_len(side),
+                    config,
+                )
+            }
+        };
+    }
     if config.combine_grayscale_and_phash {
         let gray = compare_gray(&a.gray, &b.gray, config);
         let phash = compare_phash(&a.phashes, &b.phashes, config);
@@ -303,6 +491,31 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_kind_selects_the_comparison() {
+        let a = SampleSet { gray: vec![frame(128)], phashes: vec![0] };
+        let b = SampleSet { gray: vec![frame(128)], phashes: vec![u64::MAX] };
+        // pHash disagrees, gray agrees: the selected kind decides.
+        assert_eq!(compare(&a, &b, &Config { fingerprint: FingerprintKind::PHash, ..Config::default() }), None);
+        assert!(compare(&a, &b, &Config { fingerprint: FingerprintKind::Gray, ..Config::default() }).is_some());
+    }
+
+    #[test]
+    fn pdq_kind_is_not_handled_by_the_pair_comparator() {
+        let a = SampleSet { gray: vec![frame(1)], phashes: vec![1] };
+        let config = Config { fingerprint: FingerprintKind::PDQ, ..Config::default() };
+        assert_eq!(compare(&a, &a, &config), None);
+    }
+
+    #[test]
+    fn ahash_mode_compares_ahash_not_phash() {
+        let img = vec![128u8; crate::fingerprint::GRAY_LEN];
+        let a = SampleSet { gray: vec![img.clone()], phashes: vec![0] };
+        let b = SampleSet { gray: vec![img], phashes: vec![u64::MAX] };
+        let config = Config { fingerprint: FingerprintKind::AHash, ..Config::default() };
+        assert_eq!(compare(&a, &b, &config), Some(0.0));
+    }
+
+    #[test]
     fn default_mode_uses_grayscale_only() {
         let config = Config::default();
         let a = SampleSet {
@@ -361,5 +574,92 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(compare(&a, &b, &flipped_config), Some(0.0));
+    }
+
+    #[test]
+    fn rotated_frames_match_only_when_the_option_is_on() {
+        use crate::fingerprint::{phash, rotate_gray};
+
+        let img: Vec<u8> = (0..1024).map(|i| ((i * 13) % 251) as u8).collect();
+        let rotated = rotate_gray(&img, 32, 1);
+        let a = SampleSet {
+            phashes: vec![phash(&img)],
+            gray: vec![img],
+        };
+        let b = SampleSet {
+            phashes: vec![phash(&rotated)],
+            gray: vec![rotated],
+        };
+
+        assert_eq!(compare_with_confirmation(&a, &b, &Config::default()), None);
+        let config = Config {
+            compare_rotated: true,
+            ..Config::default()
+        };
+        assert!(compare_with_confirmation(&a, &b, &config).is_some());
+    }
+
+    // ---- variable bit length / tolerance presets ----
+
+    #[test]
+    fn compare_words_honors_the_bit_length() {
+        // One 128-bit hash: 8 bits differ -> similarity 120/128 = 0.9375.
+        let a = vec![vec![0u64, 0u64]];
+        let b = vec![vec![0xFFu64, 0u64]];
+        let config = Config { percent: 90.0, phash_required_matching_sample_ratio: 1.0, ..Config::default() };
+        let difference = compare_words(&a, &b, 128, &config).unwrap();
+        assert!((difference - 8.0 / 128.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compare_words_at_64_bits_matches_compare_phash() {
+        let config = Config { percent: 90.0, ..Config::default() };
+        let a = [0u64, 7, u64::MAX, 0x0F];
+        let b = [0u64, 0x3F ^ 7, u64::MAX, 0x0F ^ 0xFF];
+        let words = |hashes: &[u64]| hashes.iter().map(|&hash| vec![hash]).collect::<Vec<_>>();
+        assert_eq!(
+            compare_words(&words(&a), &words(&b), 64, &config),
+            compare_phash(&a, &b, &config)
+        );
+    }
+
+    #[test]
+    fn preset_values_apply_once() {
+        use crate::config::TolerancePreset;
+
+        let mut config = Config::default();
+        TolerancePreset::Strict.apply(&mut config);
+        assert_eq!(config.percent, 98.0);
+        assert!(config.use_ssim_confirmation);
+        TolerancePreset::Loose.apply(&mut config);
+        assert_eq!(config.percent, 90.0);
+        assert!(!config.use_ssim_confirmation);
+    }
+
+    #[test]
+    fn ssim_is_confirmed_on_the_matching_orientation() {
+        use crate::fingerprint::{phash, rotate_gray};
+
+        // A rotated copy passes the hash compare but has low unrotated SSIM.
+        let img: Vec<u8> = (0..1024).map(|i| ((i * 29) % 251) as u8).collect();
+        let rotated = rotate_gray(&img, 32, 1);
+        let a = SampleSet {
+            phashes: vec![phash(&img)],
+            gray: vec![img],
+        };
+        let b = SampleSet {
+            phashes: vec![phash(&rotated)],
+            gray: vec![rotated],
+        };
+        let config = Config {
+            compare_rotated: true,
+            use_ssim_confirmation: true,
+            ssim_threshold: 0.9,
+            ..Config::default()
+        };
+        assert!(
+            compare_with_confirmation(&a, &b, &config).is_some(),
+            "SSIM must be evaluated on the winning orientation"
+        );
     }
 }

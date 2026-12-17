@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
@@ -34,6 +34,9 @@ pub struct CachedFile {
     pub codec: Option<String>,
     /// Frames per second of the first real video stream.
     pub fps: Option<f64>,
+    /// Capture time from EXIF or the container, in milliseconds since the
+    /// Unix epoch.
+    pub captured_millis: Option<i64>,
 }
 
 impl CachedFile {
@@ -48,6 +51,36 @@ impl CachedFile {
             && self.fp_version == version
             && self.thumbnail_count == thumbnail_count as u32
     }
+}
+
+/// Cached PDQ identity of one file, kept apart from the gray `files` row so
+/// the two fingerprint pipelines never clobber each other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdqFileState {
+    pub path: String,
+    pub size: u64,
+    /// Modification time in milliseconds since the Unix epoch.
+    pub mtime: i64,
+    pub content_hash: Option<String>,
+    pub duration: f64,
+    pub algorithm: u32,
+    pub version: u32,
+    pub thumbnail_count: u32,
+}
+
+/// Cached music metadata and audio fingerprint of one file, keyed by path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MusicFileState {
+    pub path: String,
+    pub size: u64,
+    /// Modification time in milliseconds since the Unix epoch.
+    pub mtime: i64,
+    pub content_hash: Option<String>,
+    pub duration: f64,
+    /// Raw lowercase ffprobe tags.
+    pub tags: std::collections::BTreeMap<String, String>,
+    /// Chromaprint-style audio fingerprint, when content comparison ran.
+    pub audio_fingerprint: Option<Vec<u32>>,
 }
 
 /// One cached sampled frame.
@@ -88,16 +121,32 @@ pub fn decide(
     mtime: i64,
     current_hash: impl FnOnce() -> Option<String>,
 ) -> CacheDecision {
-    let Some(cached) = cached else {
+    decide_identity(
+        cached.map(|entry| (entry.size, entry.mtime, entry.content_hash.as_deref())),
+        size,
+        mtime,
+        current_hash,
+    )
+}
+
+/// [`decide`] over raw identity fields, for cache rows with their own type
+/// (PDQ, music) that still follow the same size/mtime/hash validation order.
+pub(crate) fn decide_identity(
+    cached: Option<(u64, i64, Option<&str>)>,
+    size: u64,
+    mtime: i64,
+    current_hash: impl FnOnce() -> Option<String>,
+) -> CacheDecision {
+    let Some((cached_size, cached_mtime, cached_hash)) = cached else {
         return CacheDecision::Resample;
     };
-    if cached.size != size {
+    if cached_size != size {
         return CacheDecision::Resample;
     }
-    if cached.mtime == mtime {
+    if cached_mtime == mtime {
         return CacheDecision::Reuse;
     }
-    match cached.content_hash.as_deref() {
+    match cached_hash {
         Some(stored) if current_hash().as_deref() == Some(stored) => CacheDecision::KeepAnalysis,
         _ => CacheDecision::Resample,
     }
@@ -124,7 +173,8 @@ CREATE TABLE IF NOT EXISTS files(
     height INTEGER,
     bitrate INTEGER,
     codec TEXT,
-    fps REAL
+    fps REAL,
+    captured_millis INTEGER
 );
 CREATE INDEX IF NOT EXISTS files_by_size ON files(size);
 CREATE INDEX IF NOT EXISTS files_by_hash ON files(content_hash);
@@ -143,8 +193,28 @@ CREATE TABLE IF NOT EXISTS ignored_pairs(
 CREATE TABLE IF NOT EXISTS pdq_samples(
     path TEXT NOT NULL,
     position REAL NOT NULL,
+    rotation INTEGER NOT NULL DEFAULT 0,
     hash BLOB NOT NULL,
-    PRIMARY KEY(path, position)
+    PRIMARY KEY(path, position, rotation)
+);
+CREATE TABLE IF NOT EXISTS pdq_files(
+    path TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    content_hash TEXT,
+    duration REAL NOT NULL DEFAULT 0,
+    algorithm INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 0,
+    thumbnail_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS music_files(
+    path TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    content_hash TEXT,
+    duration REAL NOT NULL DEFAULT 0,
+    tags TEXT,
+    audio_fp BLOB
 );
 CREATE TABLE IF NOT EXISTS thumbnails(
     path TEXT NOT NULL,
@@ -156,9 +226,18 @@ CREATE TABLE IF NOT EXISTS thumbnails(
     rgba BLOB NOT NULL,
     PRIMARY KEY(path, mtime, size, at_seconds)
 );
+CREATE TABLE IF NOT EXISTS ai_embeddings(
+    path TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    position REAL NOT NULL,
+    embedding BLOB NOT NULL,
+    PRIMARY KEY(path, model_id, position)
+);
 "#;
 
-const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps";
+const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps, captured_millis";
 
 fn encode_words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
@@ -169,6 +248,26 @@ fn decode_words(bytes: &[u8]) -> Vec<u32> {
         .chunks_exact(4)
         .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
+}
+
+fn encode_pdq_hash(hash: &[u64; 4]) -> Vec<u8> {
+    hash.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+fn decode_pdq_hash(bytes: &[u8]) -> [u64; 4] {
+    let mut hash = [0u64; 4];
+    for (i, chunk) in bytes.chunks_exact(8).take(4).enumerate() {
+        hash[i] = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+    }
+    hash
+}
+
+fn encode_embedding(embedding: &[i8]) -> Vec<u8> {
+    embedding.iter().map(|&value| value as u8).collect()
+}
+
+fn decode_embedding(bytes: &[u8]) -> Vec<i8> {
+    bytes.iter().map(|&value| value as i8).collect()
 }
 
 /// Thumbnail keys carry milliseconds, the schema stores seconds.
@@ -196,6 +295,44 @@ fn row_to_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFile> {
         bitrate: row.get::<_, Option<i64>>(13)?.map(|value| value as u64),
         codec: row.get(14)?,
         fps: row.get(15)?,
+        captured_millis: row.get(16)?,
+    })
+}
+
+fn row_to_pdq_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<PdqFileState> {
+    Ok(PdqFileState {
+        path: row.get(0)?,
+        size: row.get::<_, i64>(1)? as u64,
+        mtime: row.get(2)?,
+        content_hash: row.get(3)?,
+        duration: row.get(4)?,
+        algorithm: row.get::<_, i64>(5)? as u32,
+        version: row.get::<_, i64>(6)? as u32,
+        thumbnail_count: row.get::<_, i64>(7)? as u32,
+    })
+}
+
+/// Tags are stored as one JSON object so unknown keys survive untouched.
+fn encode_tags(tags: &std::collections::BTreeMap<String, String>) -> String {
+    serde_json::to_string(tags).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn decode_tags(text: Option<String>) -> std::collections::BTreeMap<String, String> {
+    text.and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn row_to_music_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<MusicFileState> {
+    Ok(MusicFileState {
+        path: row.get(0)?,
+        size: row.get::<_, i64>(1)? as u64,
+        mtime: row.get(2)?,
+        content_hash: row.get(3)?,
+        duration: row.get(4)?,
+        tags: decode_tags(row.get(5)?),
+        audio_fingerprint: row
+            .get::<_, Option<Vec<u8>>>(6)?
+            .map(|bytes| decode_words(&bytes)),
     })
 }
 
@@ -214,11 +351,15 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<
 /// SQLite-backed fingerprint cache (files + samples).
 pub struct Cache {
     conn: Connection,
+    path: PathBuf,
 }
 
 impl Cache {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
+        // Several scan workers write through their own connections: wait for
+        // the write lock instead of failing with SQLITE_BUSY.
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         conn.execute_batch(SCHEMA)?;
         // Migrations for databases created by older versions.
@@ -232,6 +373,7 @@ impl Cache {
             ("bitrate", "INTEGER"),
             ("codec", "TEXT"),
             ("fps", "REAL"),
+            ("captured_millis", "INTEGER"),
         ] {
             if !has_column(&conn, "files", column)? {
                 conn.execute(
@@ -240,7 +382,35 @@ impl Cache {
                 )?;
             }
         }
-        Ok(Self { conn })
+        // `pdq_samples` gained a rotation column: rebuild the table once,
+        // keeping every old hash at rotation 0.
+        if !has_column(&conn, "pdq_samples", "rotation")? {
+            conn.execute_batch(
+                "BEGIN;
+                 DROP TABLE IF EXISTS pdq_samples_new;
+                 CREATE TABLE pdq_samples_new(
+                     path TEXT NOT NULL,
+                     position REAL NOT NULL,
+                     rotation INTEGER NOT NULL DEFAULT 0,
+                     hash BLOB NOT NULL,
+                     PRIMARY KEY(path, position, rotation)
+                 );
+                 INSERT INTO pdq_samples_new(path, position, rotation, hash)
+                     SELECT path, position, 0, hash FROM pdq_samples;
+                 DROP TABLE pdq_samples;
+                 ALTER TABLE pdq_samples_new RENAME TO pdq_samples;
+                 COMMIT;",
+            )?;
+        }
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Database file this cache is connected to, for opening worker connections.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn get_file(&self, path: &str) -> rusqlite::Result<Option<CachedFile>> {
@@ -259,8 +429,8 @@ impl Cache {
 
     pub fn upsert_file(&self, entry: &CachedFile) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT INTO files(path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            "INSERT INTO files(path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps, captured_millis)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(path) DO UPDATE SET
                size = excluded.size,
                mtime = excluded.mtime,
@@ -276,7 +446,8 @@ impl Cache {
                height = excluded.height,
                bitrate = excluded.bitrate,
                codec = excluded.codec,
-               fps = excluded.fps",
+               fps = excluded.fps,
+               captured_millis = excluded.captured_millis",
             rusqlite::params![
                 entry.path,
                 entry.size as i64,
@@ -294,6 +465,7 @@ impl Cache {
                 entry.bitrate.map(|value| value as i64),
                 entry.codec,
                 entry.fps,
+                entry.captured_millis,
             ],
         )?;
         Ok(())
@@ -321,7 +493,10 @@ impl Cache {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM samples WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM pdq_samples WHERE path = ?1", [path])?;
+        tx.execute("DELETE FROM pdq_files WHERE path = ?1", [path])?;
+        tx.execute("DELETE FROM music_files WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM thumbnails WHERE path = ?1", [path])?;
+        tx.execute("DELETE FROM ai_embeddings WHERE path = ?1", [path])?;
         tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
         tx.commit()
     }
@@ -360,6 +535,63 @@ impl Cache {
         tx.commit()
     }
 
+    /// Replaces the AI embeddings of `path` for `model_id` in one transaction.
+    /// `size`/`mtime` identify the file state the embeddings were computed from.
+    pub fn put_ai_embeddings(
+        &mut self,
+        path: &str,
+        model_id: &str,
+        size: u64,
+        mtime: i64,
+        samples: &[(f64, Vec<i8>)],
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM ai_embeddings WHERE path = ?1 AND model_id = ?2",
+            rusqlite::params![path, model_id],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO ai_embeddings(path, model_id, size, mtime, position, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (position, embedding) in samples {
+                stmt.execute(rusqlite::params![
+                    path,
+                    model_id,
+                    size as i64,
+                    mtime,
+                    position,
+                    encode_embedding(embedding)
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// AI embeddings of `path` for `model_id` at this file state, ordered by
+    /// sample position. Rows cached for another size or mtime are not returned.
+    pub fn get_ai_embeddings(
+        &self,
+        path: &str,
+        model_id: &str,
+        size: u64,
+        mtime: i64,
+    ) -> rusqlite::Result<Vec<(f64, Vec<i8>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT position, embedding FROM ai_embeddings
+             WHERE path = ?1 AND model_id = ?2 AND size = ?3 AND mtime = ?4 ORDER BY position",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![path, model_id, size as i64, mtime],
+            |row| {
+                let position: f64 = row.get(0)?;
+                let bytes: Vec<u8> = row.get(1)?;
+                Ok((position, decode_embedding(&bytes)))
+            },
+        )?;
+        rows.collect()
+    }
+
     /// Entries with the same size and content hash (candidates for moved-file relink).
     pub fn find_by_hash(&self, size: u64, content_hash: &str) -> rusqlite::Result<Vec<CachedFile>> {
         let mut stmt = self.conn.prepare(&format!(
@@ -378,6 +610,10 @@ impl Cache {
         )?;
         tx.execute(
             "UPDATE samples SET path = ?2 WHERE path = ?1",
+            rusqlite::params![from, to],
+        )?;
+        tx.execute(
+            "UPDATE ai_embeddings SET path = ?2 WHERE path = ?1",
             rusqlite::params![from, to],
         )?;
         tx.commit()
@@ -430,6 +666,7 @@ impl Cache {
         for path in paths {
             if !Path::new(&path).exists() {
                 tx.execute("DELETE FROM samples WHERE path = ?1", [&path])?;
+                tx.execute("DELETE FROM ai_embeddings WHERE path = ?1", [&path])?;
                 tx.execute("DELETE FROM files WHERE path = ?1", [&path])?;
                 removed += 1;
             }
@@ -443,7 +680,10 @@ impl Cache {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM samples", [])?;
         tx.execute("DELETE FROM pdq_samples", [])?;
+        tx.execute("DELETE FROM pdq_files", [])?;
+        tx.execute("DELETE FROM music_files", [])?;
         tx.execute("DELETE FROM thumbnails", [])?;
+        tx.execute("DELETE FROM ai_embeddings", [])?;
         tx.execute("DELETE FROM files", [])?;
         tx.commit()
     }
@@ -453,7 +693,7 @@ impl Cache {
         Ok(())
     }
 
-    /// Replaces all PDQ hashes of `path`.
+    /// Replaces all PDQ hashes of `path` with rotation-0 hashes.
     pub fn put_pdq_samples(
         &mut self,
         path: &str,
@@ -462,30 +702,144 @@ impl Cache {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM pdq_samples WHERE path = ?1", [path])?;
         {
-            let mut stmt = tx
-                .prepare("INSERT INTO pdq_samples(path, position, hash) VALUES (?1, ?2, ?3)")?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO pdq_samples(path, position, rotation, hash) VALUES (?1, ?2, 0, ?3)",
+            )?;
             for (position, hash) in samples {
-                let bytes: Vec<u8> = hash.iter().flat_map(|word| word.to_le_bytes()).collect();
-                stmt.execute(rusqlite::params![path, position, bytes])?;
+                stmt.execute(rusqlite::params![path, position, encode_pdq_hash(hash)])?;
             }
         }
         tx.commit()
     }
 
+    /// Rotation-0 hashes of `path`, ordered by position.
     pub fn get_pdq_samples(&self, path: &str) -> rusqlite::Result<Vec<(f64, [u64; 4])>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT position, hash FROM pdq_samples WHERE path = ?1 ORDER BY position")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT position, hash FROM pdq_samples WHERE path = ?1 AND rotation = 0 ORDER BY position",
+        )?;
         let rows = stmt.query_map([path], |row| {
             let position: f64 = row.get(0)?;
             let bytes: Vec<u8> = row.get(1)?;
-            let mut hash = [0u64; 4];
-            for (i, chunk) in bytes.chunks_exact(8).take(4).enumerate() {
-                hash[i] = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
-            }
-            Ok((position, hash))
+            Ok((position, decode_pdq_hash(&bytes)))
         })?;
         rows.collect()
+    }
+
+    /// Stores one hash for one (position, rotation), replacing that row.
+    pub fn put_pdq_sample(
+        &self,
+        path: &str,
+        position: f64,
+        rotation: u32,
+        hash: [u64; 4],
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO pdq_samples(path, position, rotation, hash) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(path, position, rotation) DO UPDATE SET hash = excluded.hash",
+            rusqlite::params![path, position, rotation, encode_pdq_hash(&hash)],
+        )?;
+        Ok(())
+    }
+
+    /// Every stored hash as (position, rotation, hash), ordered by position and rotation.
+    pub fn get_pdq_samples_rotated(
+        &self,
+        path: &str,
+    ) -> rusqlite::Result<Vec<(f64, u32, [u64; 4])>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT position, rotation, hash FROM pdq_samples WHERE path = ?1 ORDER BY position, rotation",
+        )?;
+        let rows = stmt.query_map([path], |row| {
+            let position: f64 = row.get(0)?;
+            let rotation: u32 = row.get(1)?;
+            let bytes: Vec<u8> = row.get(2)?;
+            Ok((position, rotation, decode_pdq_hash(&bytes)))
+        })?;
+        rows.collect()
+    }
+
+    /// Cached PDQ identity of `path`, if the PDQ pipeline has seen it.
+    pub fn get_pdq_file(&self, path: &str) -> rusqlite::Result<Option<PdqFileState>> {
+        self.conn
+            .query_row(
+                "SELECT path, size, mtime, content_hash, duration, algorithm, version, thumbnail_count
+                 FROM pdq_files WHERE path = ?1",
+                [path],
+                row_to_pdq_file,
+            )
+            .map(Some)
+            .or_else(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+    }
+
+    /// Stores (or replaces) the PDQ identity of one file.
+    pub fn upsert_pdq_file(&self, state: &PdqFileState) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO pdq_files(path, size, mtime, content_hash, duration, algorithm, version, thumbnail_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(path) DO UPDATE SET
+               size = excluded.size,
+               mtime = excluded.mtime,
+               content_hash = excluded.content_hash,
+               duration = excluded.duration,
+               algorithm = excluded.algorithm,
+               version = excluded.version,
+               thumbnail_count = excluded.thumbnail_count",
+            rusqlite::params![
+                state.path,
+                state.size as i64,
+                state.mtime,
+                state.content_hash,
+                state.duration,
+                state.algorithm,
+                state.version,
+                state.thumbnail_count,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Cached music state of `path`, if the music mode has seen it.
+    pub fn get_music_file(&self, path: &str) -> rusqlite::Result<Option<MusicFileState>> {
+        self.conn
+            .query_row(
+                "SELECT path, size, mtime, content_hash, duration, tags, audio_fp
+                 FROM music_files WHERE path = ?1",
+                [path],
+                row_to_music_file,
+            )
+            .map(Some)
+            .or_else(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+    }
+
+    /// Stores (or replaces) the music state of one file.
+    pub fn upsert_music_file(&self, state: &MusicFileState) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO music_files(path, size, mtime, content_hash, duration, tags, audio_fp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path) DO UPDATE SET
+               size = excluded.size,
+               mtime = excluded.mtime,
+               content_hash = excluded.content_hash,
+               duration = excluded.duration,
+               tags = excluded.tags,
+               audio_fp = excluded.audio_fp",
+            rusqlite::params![
+                state.path,
+                state.size as i64,
+                state.mtime,
+                state.content_hash,
+                state.duration,
+                encode_tags(&state.tags),
+                state.audio_fingerprint.as_deref().map(encode_words),
+            ],
+        )?;
+        Ok(())
     }
 
     /// Cached thumbnail for exactly this file state and timestamp, if present.
@@ -602,6 +956,7 @@ mod tests {
             bitrate: None,
             codec: None,
             fps: None,
+            captured_millis: None,
         }
     }
 
@@ -655,6 +1010,7 @@ mod tests {
             bitrate: Some(4_000_000),
             codec: Some("h264".into()),
             fps: Some(29.97),
+            captured_millis: Some(1_588_748_889_000),
             ..file("a.mp4", 10, 1, None)
         };
         cache.upsert_file(&entry).unwrap();
@@ -887,6 +1243,91 @@ mod tests {
     }
 
     #[test]
+    fn old_files_table_gains_the_captured_millis_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files(
+                     path TEXT PRIMARY KEY,
+                     size INTEGER NOT NULL,
+                     mtime INTEGER NOT NULL,
+                     content_hash TEXT,
+                     duration REAL NOT NULL DEFAULT 0,
+                     kind INTEGER NOT NULL DEFAULT 0,
+                     flags INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO files(path, size, mtime) VALUES('a.mp4', 10, 1);",
+            )
+            .unwrap();
+        }
+        let cache = Cache::open(&path).unwrap();
+        let mut entry = cache.get_file("a.mp4").unwrap().unwrap();
+        assert_eq!(entry.captured_millis, None, "migrated rows start unset");
+        entry.captured_millis = Some(1_234);
+        cache.upsert_file(&entry).unwrap();
+        assert_eq!(
+            cache.get_file("a.mp4").unwrap().unwrap().captured_millis,
+            Some(1_234)
+        );
+    }
+
+    #[test]
+    fn old_pdq_table_is_migrated_with_rotation_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE pdq_samples(path TEXT NOT NULL, position REAL NOT NULL, hash BLOB NOT NULL, PRIMARY KEY(path, position));
+                 INSERT INTO pdq_samples VALUES('a.mp4', 0.5, x'0102030405060708');",
+            ).unwrap();
+        }
+        let cache = Cache::open(&path).unwrap();
+        assert_eq!(cache.get_pdq_samples("a.mp4").unwrap().len(), 1);
+        assert_eq!(cache.get_pdq_samples_rotated("a.mp4").unwrap()[0].1, 0);
+    }
+
+    #[test]
+    fn rotated_pdq_samples_roundtrip() {
+        let (_dir, mut cache) = temp_cache();
+        cache.put_pdq_sample("a.mp4", 0.5, 0, [1, 2, 3, 4]).unwrap();
+        cache.put_pdq_sample("a.mp4", 0.5, 1, [5, 6, 7, 8]).unwrap();
+        let rows = cache.get_pdq_samples_rotated("a.mp4").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().find(|r| r.1 == 1).unwrap().2, [5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn pdq_state_roundtrips_and_is_deleted_with_the_file() {
+        let (_dir, cache) = temp_cache();
+        let state = PdqFileState { path: "a.mp4".into(), size: 10, mtime: 1, content_hash: Some("h".into()),
+            duration: 2.0, algorithm: 2, version: 1, thumbnail_count: 3 };
+        assert_eq!(cache.get_pdq_file("a.mp4").unwrap(), None);
+        cache.upsert_pdq_file(&state).unwrap();
+        assert_eq!(cache.get_pdq_file("a.mp4").unwrap(), Some(state));
+        cache.delete_file("a.mp4").unwrap();
+        assert_eq!(cache.get_pdq_file("a.mp4").unwrap(), None);
+    }
+
+    #[test]
+    fn ai_embeddings_roundtrip_and_are_deleted_with_the_file() {
+        let (_dir, mut cache) = temp_cache();
+        cache.put_ai_embeddings("a.mp4", "m1", 10, 100, &[(0.5, vec![1, -2, 3])]).unwrap();
+        assert_eq!(
+            cache.get_ai_embeddings("a.mp4", "m1", 10, 100).unwrap(),
+            vec![(0.5, vec![1, -2, 3])]
+        );
+        assert!(cache.get_ai_embeddings("a.mp4", "m2", 10, 100).unwrap().is_empty());
+        // Same path but changed content state: no stale embeddings.
+        assert!(cache.get_ai_embeddings("a.mp4", "m1", 11, 100).unwrap().is_empty());
+        assert!(cache.get_ai_embeddings("a.mp4", "m1", 10, 101).unwrap().is_empty());
+        cache.delete_file("a.mp4").unwrap();
+        assert!(cache.get_ai_embeddings("a.mp4", "m1", 10, 100).unwrap().is_empty());
+    }
+
+    #[test]
     fn clear_empties_the_cache() {
         let (_dir, mut cache) = temp_cache();
         cache.upsert_file(&file("a.mp4", 10, 1, None)).unwrap();
@@ -897,5 +1338,57 @@ mod tests {
 
         assert_eq!(cache.get_file("a.mp4").unwrap(), None);
         assert!(cache.get_samples("a.mp4").unwrap().is_empty());
+    }
+
+    // ---- music ----
+
+    fn music_state(path: &str) -> MusicFileState {
+        MusicFileState {
+            path: path.to_string(),
+            size: 10,
+            mtime: 1,
+            content_hash: Some("h".into()),
+            duration: 3.0,
+            tags: [
+                ("title".to_string(), "Song".to_string()),
+                ("artist".to_string(), "A".to_string()),
+            ]
+            .into(),
+            audio_fingerprint: Some(vec![0xDEADBEEF, 0, 0x12345678]),
+        }
+    }
+
+    #[test]
+    fn music_file_state_roundtrips_and_is_deleted_with_the_file() {
+        let (_dir, cache) = temp_cache();
+        let state = music_state("a.mp3");
+        assert_eq!(cache.get_music_file("a.mp3").unwrap(), None);
+        cache.upsert_music_file(&state).unwrap();
+        assert_eq!(cache.get_music_file("a.mp3").unwrap(), Some(state));
+        cache.delete_file("a.mp3").unwrap();
+        assert_eq!(cache.get_music_file("a.mp3").unwrap(), None);
+    }
+
+    #[test]
+    fn music_file_upsert_replaces_the_previous_row() {
+        let (_dir, cache) = temp_cache();
+        cache.upsert_music_file(&music_state("a.mp3")).unwrap();
+        let mut updated = music_state("a.mp3");
+        updated.size = 20;
+        updated.tags.insert("album".to_string(), "Album".to_string());
+        updated.audio_fingerprint = None;
+        cache.upsert_music_file(&updated).unwrap();
+        let loaded = cache.get_music_file("a.mp3").unwrap().unwrap();
+        assert_eq!(loaded.size, 20);
+        assert_eq!(loaded.tags.get("album").map(String::as_str), Some("Album"));
+        assert_eq!(loaded.audio_fingerprint, None);
+    }
+
+    #[test]
+    fn clear_removes_music_files() {
+        let (_dir, cache) = temp_cache();
+        cache.upsert_music_file(&music_state("a.mp3")).unwrap();
+        cache.clear().unwrap();
+        assert_eq!(cache.get_music_file("a.mp3").unwrap(), None);
     }
 }

@@ -2,6 +2,8 @@
 
 use eframe::egui;
 
+use videoduplicate::config::{FingerprintKind, TolerancePreset};
+
 use crate::app::GuiApp;
 
 /// Whether a settings row labelled `label` should be shown for `query`.
@@ -34,6 +36,20 @@ const SECTIONS: &[Section] = &[
     Section {
         title: "Scan",
         rows: &[
+            ("Visual fingerprint", fingerprint_row),
+            ("Comparison side", comparison_side_row),
+            ("Tolerance preset", tolerance_preset_row),
+            #[cfg(feature = "onnx")]
+            ("AI similarity", ai_similarity_row),
+            ("Rotated compare", rotated_compare_row),
+            ("Minimum file size", min_file_size_row),
+            ("Maximum file size", max_file_size_row),
+            ("Excluded folders", excluded_folders_row),
+            ("Maximum depth", max_depth_row),
+            ("Include hidden folders", include_hidden_folders_row),
+            ("Scan threads", scan_threads_row),
+            ("Treat hardlinks as one", treat_hardlinks_as_one_row),
+            ("Check broken media", check_broken_media_row),
             ("Thumbnail position", thumbnail_position_row),
             ("Thumbnail cache limit", thumbnail_cache_row),
         ],
@@ -154,6 +170,216 @@ fn dupes_only_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> 
         .changed()
 }
 
+/// Every fingerprint the comparison can use, in menu order.
+const FINGERPRINTS: [FingerprintKind; 6] = [
+    FingerprintKind::Gray,
+    FingerprintKind::PHash,
+    FingerprintKind::PDQ,
+    FingerprintKind::AHash,
+    FingerprintKind::DHash,
+    FingerprintKind::WHash,
+];
+
+fn fingerprint_label(kind: FingerprintKind) -> &'static str {
+    match kind {
+        FingerprintKind::Gray => "Grayscale",
+        FingerprintKind::PHash => "Perceptual hash (pHash)",
+        FingerprintKind::PDQ => "PDQ",
+        FingerprintKind::AHash => "Average hash (aHash)",
+        FingerprintKind::DHash => "Difference hash (dHash)",
+        FingerprintKind::WHash => "Wavelet hash (wHash)",
+    }
+}
+
+fn fingerprint_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Visual fingerprint");
+    let mut chosen = app.config.fingerprint;
+    // The running scan already grouped with the old fingerprint: a change
+    // now would silently disagree with the results on screen.
+    ui.add_enabled_ui(!app.scanning, |ui| {
+        egui::ComboBox::from_id_salt("fingerprint_kind")
+            .selected_text(fingerprint_label(chosen))
+            .show_ui(ui, |ui| {
+                for kind in FINGERPRINTS {
+                    ui.selectable_value(&mut chosen, kind, fingerprint_label(kind));
+                }
+            });
+    })
+    .response
+    .on_disabled_hover_text("Wait for the scan to finish");
+    if chosen == app.config.fingerprint {
+        return false;
+    }
+    app.config.fingerprint = chosen;
+    // The grouping changes with the fingerprint: rescan right away.
+    app.start_scan();
+    true
+}
+
+/// Comparison-grid sides offered by the settings row (the same 8/16/32 grid
+/// the config clamps to).
+const COMPARISON_SIDES: [usize; 3] = [8, 16, 32];
+
+fn comparison_side_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Comparison side");
+    let mut chosen = app.config.effective_comparison_side();
+    ui.add_enabled_ui(!app.scanning, |ui| {
+        egui::ComboBox::from_id_salt("comparison_side")
+            .selected_text(chosen.to_string())
+            .show_ui(ui, |ui| {
+                for side in COMPARISON_SIDES {
+                    ui.selectable_value(&mut chosen, side, side.to_string());
+                }
+            });
+    })
+    .response
+    .on_disabled_hover_text("Wait for the scan to finish");
+    if chosen == app.config.effective_comparison_side() {
+        return false;
+    }
+    app.config.comparison_side = chosen;
+    // The grid changes every sampled comparison: rescan right away.
+    app.start_scan();
+    true
+}
+
+fn tolerance_preset_label(preset: Option<TolerancePreset>) -> &'static str {
+    match preset {
+        None => "None",
+        Some(TolerancePreset::Strict) => "Strict",
+        Some(TolerancePreset::Balanced) => "Balanced",
+        Some(TolerancePreset::Loose) => "Loose",
+    }
+}
+
+/// Every tolerance preset the row offers, plus "None" to clear the label.
+const TOLERANCE_PRESETS: [Option<TolerancePreset>; 4] = [
+    None,
+    Some(TolerancePreset::Strict),
+    Some(TolerancePreset::Balanced),
+    Some(TolerancePreset::Loose),
+];
+
+fn tolerance_preset_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Tolerance preset");
+    let mut chosen = app.config.tolerance_preset;
+    ui.add_enabled_ui(!app.scanning, |ui| {
+        egui::ComboBox::from_id_salt("tolerance_preset")
+            .selected_text(tolerance_preset_label(chosen))
+            .show_ui(ui, |ui| {
+                for preset in TOLERANCE_PRESETS {
+                    ui.selectable_value(&mut chosen, preset, tolerance_preset_label(preset));
+                }
+            });
+    })
+    .response
+    .on_disabled_hover_text("Wait for the scan to finish");
+    if chosen == app.config.tolerance_preset {
+        return false;
+    }
+    app.config.tolerance_preset = chosen;
+    // One-shot: the preset writes its values now, then manual edits win. It
+    // only touches comparison tolerances, so orthogonal settings survive.
+    if let Some(preset) = chosen {
+        preset.apply(&mut app.config);
+    }
+    app.start_scan();
+    true
+}
+
+/// Whole-video AI similarity: an extra pair source that needs the ONNX runtime,
+/// so the row only exists in a build with the `onnx` feature.
+#[cfg(feature = "onnx")]
+fn ai_similarity_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let changed = ui
+        .add_enabled(
+            !app.scanning,
+            egui::Checkbox::new(&mut app.config.enable_ai_similarity, "AI similarity"),
+        )
+        .on_hover_text(format!(
+            "Compare whole videos with the AI embedding model ({}) as an extra pair source",
+            crate::app::AI_MODEL_PATH
+        ))
+        .on_disabled_hover_text("Wait for the scan to finish")
+        .changed();
+    if changed {
+        app.start_scan();
+    }
+    changed
+}
+
+fn check_broken_media_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let changed = ui
+        .add_enabled(
+            !app.scanning,
+            egui::Checkbox::new(&mut app.config.verify_media_decode, "Check broken media"),
+        )
+        .on_hover_text("Fully decode every file to report broken media (slower)")
+        .on_disabled_hover_text("Wait for the scan to finish")
+        .changed();
+    if changed {
+        app.start_scan();
+    }
+    changed
+}
+
+fn rotated_compare_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.checkbox(&mut app.config.compare_rotated, "Rotated compare")
+        .changed()
+}
+
+fn min_file_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    option_size(ui, "Minimum file size", &mut app.config.min_file_size, 0)
+}
+
+fn max_file_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    // A newly enabled maximum must not start at 0 B, which would exclude every file.
+    option_size(ui, "Maximum file size", &mut app.config.max_file_size, 1 << 30)
+}
+
+fn excluded_folders_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Excluded folders");
+    string_list(ui, &mut app.config.excluded_dirs)
+}
+
+fn max_depth_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    option_depth(ui, "Maximum depth", &mut app.config.max_depth)
+}
+
+fn include_hidden_folders_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.checkbox(&mut app.config.include_hidden_dirs, "Include hidden folders")
+        .changed()
+}
+
+fn scan_threads_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Scan threads");
+    ui.add(egui::DragValue::new(&mut app.config.scan_threads).range(1..=256))
+        .on_hover_text("Worker threads for scanning; the storage device can lower it")
+        .changed()
+}
+
+fn treat_hardlinks_as_one_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.checkbox(&mut app.config.treat_hardlinks_as_one, "Treat hardlinks as one")
+        .on_hover_text("Report hard links to the same file as one file instead of duplicates")
+        .changed()
+}
+
+/// An optional depth limit: a checkbox enables it, a drag value edits it.
+fn option_depth(ui: &mut egui::Ui, label: &str, value: &mut Option<usize>) -> bool {
+    let mut changed = false;
+    let mut enabled = value.is_some();
+    if ui.checkbox(&mut enabled, label).changed() {
+        *value = enabled.then_some(1);
+        changed = true;
+    }
+    if let Some(depth) = value {
+        changed |= ui
+            .add(egui::DragValue::new(depth).range(1..=1024))
+            .changed();
+    }
+    changed
+}
+
 fn thumbnail_position_row(
     ui: &mut egui::Ui,
     app: &mut GuiApp,
@@ -220,19 +446,25 @@ fn string_list(ui: &mut egui::Ui, list: &mut Vec<String>) -> bool {
 }
 
 fn min_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    option_size(ui, "Minimum size", &mut app.settings.filter.min_size)
+    option_size(ui, "Minimum size", &mut app.settings.filter.min_size, 0)
 }
 
 fn max_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    option_size(ui, "Maximum size", &mut app.settings.filter.max_size)
+    option_size(ui, "Maximum size", &mut app.settings.filter.max_size, 1 << 30)
+}
+
+/// The value a byte bound gets when its checkbox is toggled: the row's
+/// default while enabled, no bound at all while disabled.
+fn enabled_value(enabled: bool, default: u64) -> Option<u64> {
+    enabled.then_some(default)
 }
 
 /// An optional byte count: a checkbox enables the limit, a drag value edits it.
-fn option_size(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>) -> bool {
+fn option_size(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>, default: u64) -> bool {
     let mut changed = false;
     let mut enabled = value.is_some();
     if ui.checkbox(&mut enabled, label).changed() {
-        *value = enabled.then_some(0);
+        *value = enabled_value(enabled, default);
         changed = true;
     }
     if let Some(bytes) = value {
@@ -288,6 +520,14 @@ mod tests {
     }
 
     #[test]
+    fn enabling_a_size_bound_starts_at_its_default() {
+        assert_eq!(enabled_value(true, 1 << 30), Some(1 << 30));
+        assert_eq!(enabled_value(true, 0), Some(0));
+        assert_eq!(enabled_value(false, 1 << 30), None);
+        assert_eq!(enabled_value(false, 0), None);
+    }
+
+    #[test]
     fn empty_query_matches_everything() {
         assert!(matches_search("anything", ""));
     }
@@ -301,6 +541,24 @@ mod tests {
     fn sections_use_the_required_headings() {
         let titles: Vec<&str> = SECTIONS.iter().map(|section| section.title).collect();
         assert_eq!(titles, ["General", "Scan", "Results", "Actions"]);
+    }
+
+    #[test]
+    fn new_rows_are_searchable() {
+        let labels: Vec<&str> = SECTIONS.iter().flat_map(|s| s.rows.iter()).map(|(l, _)| *l).collect();
+        for expected in ["Comparison side", "Tolerance preset", "Check broken media"] {
+            assert!(labels.contains(&expected), "missing {expected}");
+        }
+        assert!(matches_search("Comparison side", "side"));
+    }
+
+    #[test]
+    fn fingerprint_and_filter_rows_are_searchable() {
+        let labels: Vec<&str> = SECTIONS.iter().flat_map(|s| s.rows.iter()).map(|(l, _)| *l).collect();
+        for expected in ["Visual fingerprint", "Rotated compare", "Excluded folders", "Scan threads"] {
+            assert!(labels.contains(&expected), "missing {expected}");
+        }
+        assert!(matches_search("Visual fingerprint", "finger"));
     }
 
     #[test]

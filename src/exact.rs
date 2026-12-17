@@ -3,7 +3,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use walkdir::WalkDir;
+use crate::config::Config;
+use crate::scan::{fold_hardlinks, walk_files};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "webm", "wmv", "m4v", "flv", "mpg", "mpeg", "ts",
@@ -22,6 +23,11 @@ pub fn is_video_file(path: &Path) -> bool {
         .and_then(|ext| ext.to_str())
         .map(|ext| VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+/// Full-file blake3 hash of `path`, exposed for the folder-digest mode.
+pub fn full_hash(path: &Path) -> std::io::Result<String> {
+    hash_file(path)
 }
 
 fn hash_file(path: &Path) -> std::io::Result<String> {
@@ -90,20 +96,22 @@ fn group_by_key(
 
 /// Scans `root` recursively for byte-identical video files.
 pub fn find_duplicates(root: &Path) -> std::io::Result<Vec<DuplicateGroup>> {
+    find_duplicates_with(root, &Config::default())
+}
+
+/// Like [`find_duplicates`], honoring the configured walk filters and
+/// folding hard links into one file.
+pub fn find_duplicates_with(root: &Path, config: &Config) -> std::io::Result<Vec<DuplicateGroup>> {
+    let mut paths: Vec<PathBuf> = walk_files(root, config)
+        .into_iter()
+        .filter(|path| config.exact_include_all_files || is_video_file(path))
+        .collect();
+    if config.treat_hardlinks_as_one {
+        paths = fold_hardlinks(paths).0;
+    }
     // Cheap prefilter: only files sharing a size can be identical.
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    for entry in WalkDir::new(root).follow_links(false) {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.into_path();
-        if !is_video_file(&path) {
-            continue;
-        }
+    for path in paths {
         if let Ok(meta) = path.metadata() {
             by_size.entry(meta.len()).or_default().push(path);
         }
@@ -196,5 +204,28 @@ mod tests {
         fs::write(dir.path().join("b.mp4"), b"two").unwrap();
 
         assert!(find_duplicates(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn all_files_mode_includes_non_video_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"same").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"same").unwrap();
+        assert!(find_duplicates_with(dir.path(), &Config::default()).unwrap().is_empty());
+        let config = Config { exact_include_all_files: true, ..Config::default() };
+        assert_eq!(find_duplicates_with(dir.path(), &config).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hardlinked_copies_are_not_reported_as_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        std::fs::write(&a, b"same").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+
+        assert!(find_duplicates_with(dir.path(), &Config::default()).unwrap().is_empty());
+        let config = Config { treat_hardlinks_as_one: false, ..Config::default() };
+        assert_eq!(find_duplicates_with(dir.path(), &config).unwrap().len(), 1);
     }
 }

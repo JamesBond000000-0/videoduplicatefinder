@@ -1,3 +1,4 @@
+pub mod actions;
 pub mod ai;
 #[cfg(feature = "onnx")]
 pub mod ai_onnx;
@@ -7,9 +8,15 @@ pub mod compare;
 pub mod confidence;
 pub mod config;
 pub mod device;
+pub mod dirs;
+pub mod eval;
 pub mod exact;
+pub mod exif;
 pub mod fingerprint;
 pub mod group;
+pub mod lint;
+pub mod music;
+pub mod name;
 pub mod partial;
 pub mod pdq;
 pub mod pdq_scan;
@@ -17,6 +24,7 @@ pub mod probe;
 pub mod quality;
 pub mod quarantine;
 pub mod replication;
+pub mod report;
 pub mod sample;
 pub mod scan;
 pub mod search;
