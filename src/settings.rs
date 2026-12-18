@@ -88,6 +88,20 @@ fn normalized(text: &str) -> String {
     }
 }
 
+/// Unparsed text of the free-form settings rows. A draft is `None` while the
+/// row shows the Config value, `Some("")` when the user cleared it and
+/// `Some(text)` for typed input; a successful parse writes the Config and
+/// resets the draft to `None`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsDrafts {
+    pub modified_after: Option<String>,
+    pub modified_before: Option<String>,
+    pub ai_mean: Option<String>,
+    pub ai_std: Option<String>,
+    pub folder_state_path: String,
+}
+
 /// Everything the GUI remembers between runs. Unknown keys are ignored and
 /// missing keys fall back to the defaults.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -103,6 +117,7 @@ pub struct GuiSettings {
     pub export_path: String,
     pub columns: ColumnVisibility,
     pub filter: ResultsFilter,
+    pub drafts: SettingsDrafts,
     pub quality_order: Vec<QualityCriterion>,
     pub quality_disabled: Vec<QualityCriterion>,
     pub compact_rows: bool,
@@ -125,6 +140,7 @@ impl Default for GuiSettings {
             export_path: "report.json".to_string(),
             columns: ColumnVisibility::default(),
             filter: ResultsFilter::default(),
+            drafts: SettingsDrafts::default(),
             quality_order: QualityCriteria::default().order,
             quality_disabled: Vec::new(),
             compact_rows: false,
@@ -239,6 +255,37 @@ impl GuiSettings {
         }
         Ok(())
     }
+}
+
+/// Text a draft row displays: the draft once edited, the current Config value
+/// otherwise.
+pub fn draft_text<'a>(draft: &'a Option<String>, current: &'a str) -> &'a str {
+    draft.as_deref().unwrap_or(current)
+}
+
+/// Splits a comma/whitespace separated list into lowercase entries, dropping
+/// empty ones (the form Config extension lists use).
+pub fn parse_csv_list(text: &str) -> Vec<String> {
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Parses exactly three finite floats, separated by commas or whitespace
+/// (the AI model normalization triplets).
+pub fn parse_triplet(text: &str) -> Option<[f32; 3]> {
+    let mut parts = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty());
+    let mut triplet = [0.0_f32; 3];
+    for slot in &mut triplet {
+        *slot = parts.next()?.parse().ok()?;
+    }
+    if parts.next().is_some() || !triplet.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    Some(triplet)
 }
 
 #[cfg(test)]
@@ -391,5 +438,25 @@ mod tests {
         assert!(columns.path && columns.size && columns.duration);
         assert!(columns.resolution && columns.codec && columns.bitrate);
         assert!(columns.fps && columns.similarity && columns.modified);
+    }
+
+    #[test]
+    fn csv_lists_split_on_commas_and_spaces() {
+        assert_eq!(parse_csv_list("mp4, MKV  mov"), vec!["mp4", "mkv", "mov"]);
+        assert!(parse_csv_list(" , ").is_empty());
+    }
+
+    #[test]
+    fn triplets_parse_three_floats() {
+        assert_eq!(parse_triplet("0.485, 0.456,0.406"), Some([0.485, 0.456, 0.406]));
+        assert_eq!(parse_triplet("1,2"), None);
+        assert_eq!(parse_triplet("a,b,c"), None);
+    }
+
+    #[test]
+    fn a_none_draft_shows_the_config_value() {
+        assert_eq!(draft_text(&None, "96"), "96");
+        assert_eq!(draft_text(&Some(String::new()), "96"), "");
+        assert_eq!(draft_text(&Some("88".into()), "96"), "88");
     }
 }
