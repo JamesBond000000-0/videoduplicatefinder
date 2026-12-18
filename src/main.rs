@@ -167,20 +167,26 @@ fn usage() -> ! {
          videoduplicate show-session <file.json>   print a saved session\n\
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
          videoduplicate music <folder> [--content] [--percent N]   duplicates among music files\n\
-         videoduplicate cache <prune|clear|vacuum> [--db <path>]   maintain the cache database"
+         videoduplicate cache <prune|clear|vacuum|tombstone|list|search|ignored> [--db <path>]   maintain the cache database\n\
+          \n\
+          cache tombstone [--clear]        mark cache rows whose file is gone, or clear the marks\n\
+          cache list [--json] [--limit N]  list cached files\n\
+          cache search <text>             cached files whose path contains text\n\
+          cache ignored <list|clear>      show or clear the ignored duplicate pairs"
     );
     std::process::exit(2);
 }
 
 /// Roots a command runs on: the positional folders plus the `--files-from`
 /// entries. Only `find` and `scan` take more than one positional folder;
-/// files-from roots join them for every command.
+/// `cache` takes subcommand words as extra positionals. Files-from roots join
+/// them for every command.
 fn build_roots(
     positionals: &[PathBuf],
     files_from: Vec<PathBuf>,
     command: &str,
 ) -> Result<Vec<PathBuf>, String> {
-    if !matches!(command, "find" | "scan") && positionals.len() > 1 {
+    if !matches!(command, "find" | "scan" | "cache") && positionals.len() > 1 {
         return Err("only find and scan accept more than one root".to_string());
     }
     Ok(positionals.iter().cloned().chain(files_from).collect())
@@ -198,6 +204,9 @@ fn main() -> ExitCode {
     let mut apply = false;
     let mut report_json: Option<PathBuf> = None;
     let mut report_csv: Option<PathBuf> = None;
+    let mut json = false;
+    let mut limit: Option<usize> = None;
+    let mut clear = false;
     let mut positionals: Vec<PathBuf> = Vec::new();
     let mut files_from_roots: Vec<PathBuf> = Vec::new();
     let mut config = Config::default();
@@ -251,6 +260,15 @@ fn main() -> ExitCode {
             "--all-files" => config.exact_include_all_files = true,
             "--report-json" => report_json = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report-csv" => report_csv = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "--json" => json = true,
+            "--limit" => {
+                limit = Some(
+                    args.next()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or_else(|| usage()),
+                )
+            }
+            "--clear" => clear = true,
             "--exclude" => config
                 .excluded_patterns
                 .push(args.next().unwrap_or_else(|| usage())),
@@ -630,13 +648,76 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let action = root.to_string_lossy();
-            let result = match action.as_ref() {
+            let action = root.to_string_lossy().into_owned();
+            let sub = positionals.get(1).map(|arg| arg.to_string_lossy().into_owned());
+            let print_entries = |files: &[videoduplicate::cache::CachedFile]| {
+                for entry in files {
+                    let state = if entry.missing { "missing" } else { "ok" };
+                    println!("{state:7} {:>12} {}", entry.size, entry.path);
+                }
+                println!("{} file(s)", files.len());
+            };
+            let result = match action.as_str() {
                 "prune" => cache.prune_missing().map(|removed| {
                     println!("Removed {removed} stale entries");
                 }),
                 "clear" => cache.clear().map(|()| println!("Cleared the cache")),
                 "vacuum" => cache.vacuum().map(|()| println!("Vacuumed the cache")),
+                "tombstone" => {
+                    if clear {
+                        cache
+                            .clear_missing()
+                            .map(|restored| println!("Restored {restored} tombstoned entries"))
+                    } else {
+                        cache.mark_missing().map(|report| {
+                            println!(
+                                "Marked {} missing, restored {}, {} unreachable",
+                                report.marked, report.restored, report.unreachable
+                            )
+                        })
+                    }
+                }
+                "list" => cache.list_files(limit).map(|files| {
+                    if json {
+                        let rows: Vec<serde_json::Value> = files
+                            .iter()
+                            .map(|entry| {
+                                serde_json::json!({
+                                    "path": entry.path,
+                                    "size": entry.size,
+                                    "mtime": entry.mtime,
+                                    "kind": entry.kind.as_i64(),
+                                    "missing": entry.missing,
+                                })
+                            })
+                            .collect();
+                        println!("{}", serde_json::Value::Array(rows));
+                    } else {
+                        print_entries(&files);
+                    }
+                }),
+                "search" => match sub {
+                    Some(needle) => cache.search_files(&needle).map(|files| print_entries(&files)),
+                    None => {
+                        eprintln!("cache search needs a text argument");
+                        usage();
+                    }
+                },
+                "ignored" => match sub.as_deref() {
+                    Some("list") => cache.ignored_pairs().map(|pairs| {
+                        for (a, b) in &pairs {
+                            println!("{a}  <->  {b}");
+                        }
+                        println!("{} ignored pair(s)", pairs.len());
+                    }),
+                    Some("clear") => cache
+                        .clear_ignored_pairs()
+                        .map(|()| println!("Cleared the ignore list")),
+                    _ => {
+                        eprintln!("usage: cache ignored <list|clear>");
+                        usage();
+                    }
+                },
                 other => {
                     eprintln!("unknown cache command: {other}");
                     usage();
@@ -892,9 +973,10 @@ mod tests {
     }
 
     #[test]
-    fn extra_positionals_are_rejected_outside_find_and_scan() {
+    fn extra_positionals_are_rejected_outside_find_scan_and_cache() {
         let two = [PathBuf::from("a"), PathBuf::from("b")];
         assert!(build_roots(&two, Vec::new(), "exact").is_err());
         assert_eq!(build_roots(&two, Vec::new(), "find"), Ok(two.to_vec()));
+        assert_eq!(build_roots(&two, Vec::new(), "cache"), Ok(two.to_vec()));
     }
 }

@@ -58,6 +58,7 @@ fn pdq_state_as_cached(state: &PdqFileState) -> CachedFile {
         fps: None,
         captured_millis: None,
         identity: None,
+        missing: false,
     }
 }
 
@@ -518,6 +519,7 @@ mod tests {
             fps: None,
             captured_millis: None,
             identity: None,
+            missing: false,
         };
         cache.upsert_file(&gray_row).unwrap();
 

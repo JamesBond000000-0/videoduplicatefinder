@@ -40,6 +40,8 @@ pub struct CachedFile {
     /// Stable file identity on disk (device:inode, or volume:file index), for
     /// reusing the cache across renames.
     pub identity: Option<String>,
+    /// True when the file was last checked on disk and was gone (tombstone).
+    pub missing: bool,
 }
 
 impl CachedFile {
@@ -117,6 +119,17 @@ pub enum CacheDecision {
     Resample,
 }
 
+/// Outcome of [`Cache::mark_missing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MissingReport {
+    /// Rows tombstoned because their path is gone.
+    pub marked: usize,
+    /// Rows whose path exists and whose tombstone was cleared.
+    pub restored: usize,
+    /// Rows left untouched because the path could not be checked.
+    pub unreachable: usize,
+}
+
 /// Cache validation order: size first (cheap), then mtime, then content hash.
 pub fn decide(
     cached: Option<&CachedFile>,
@@ -178,7 +191,8 @@ CREATE TABLE IF NOT EXISTS files(
     codec TEXT,
     fps REAL,
     captured_millis INTEGER,
-    identity TEXT
+    identity TEXT,
+    missing INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS files_by_size ON files(size);
 CREATE INDEX IF NOT EXISTS files_by_hash ON files(content_hash);
@@ -241,7 +255,7 @@ CREATE TABLE IF NOT EXISTS ai_embeddings(
 );
 "#;
 
-const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps, captured_millis, identity";
+const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps, captured_millis, identity, missing";
 
 fn encode_words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
@@ -301,6 +315,7 @@ fn row_to_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFile> {
         fps: row.get(15)?,
         captured_millis: row.get(16)?,
         identity: row.get(17)?,
+        missing: row.get::<_, i64>(18)? != 0,
     })
 }
 
@@ -380,6 +395,7 @@ impl Cache {
             ("fps", "REAL"),
             ("captured_millis", "INTEGER"),
             ("identity", "TEXT"),
+            ("missing", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !has_column(&conn, "files", column)? {
                 conn.execute(
@@ -436,10 +452,29 @@ impl Cache {
             })
     }
 
+    /// Every cached file ordered by path, at most `limit` rows.
+    pub fn list_files(&self, limit: Option<usize>) -> rusqlite::Result<Vec<CachedFile>> {
+        let limit = limit.map_or(-1, |limit| limit as i64);
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {FILE_COLUMNS} FROM files ORDER BY path LIMIT ?1"))?;
+        let rows = stmt.query_map([limit], row_to_file)?;
+        rows.collect()
+    }
+
+    /// Cached files whose path contains `needle`, ordered by path.
+    pub fn search_files(&self, needle: &str) -> rusqlite::Result<Vec<CachedFile>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {FILE_COLUMNS} FROM files WHERE instr(path, ?1) > 0 ORDER BY path"
+        ))?;
+        let rows = stmt.query_map([needle], row_to_file)?;
+        rows.collect()
+    }
+
     pub fn upsert_file(&self, entry: &CachedFile) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT INTO files(path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps, captured_millis, identity)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            "INSERT INTO files(path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps, captured_millis, identity, missing)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0)
              ON CONFLICT(path) DO UPDATE SET
                size = excluded.size,
                mtime = excluded.mtime,
@@ -457,7 +492,8 @@ impl Cache {
                codec = excluded.codec,
                fps = excluded.fps,
                captured_millis = excluded.captured_millis,
-               identity = excluded.identity",
+               identity = excluded.identity,
+               missing = 0",
             rusqlite::params![
                 entry.path,
                 entry.size as i64,
@@ -508,6 +544,15 @@ impl Cache {
         self.conn.execute(
             "UPDATE files SET identity = ?2 WHERE path = ?1",
             rusqlite::params![path, identity],
+        )?;
+        Ok(())
+    }
+
+    /// Sets or clears the tombstone of one path.
+    fn set_missing(&self, path: &str, missing: bool) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE files SET missing = ?2 WHERE path = ?1",
+            rusqlite::params![path, missing as i64],
         )?;
         Ok(())
     }
@@ -714,6 +759,39 @@ impl Cache {
         }
         tx.commit()?;
         Ok(removed)
+    }
+
+    /// Tombstones rows whose file is gone and clears the tombstone of rows
+    /// whose file exists again. A path that cannot be checked (permissions,
+    /// network) keeps its flag and counts as unreachable.
+    pub fn mark_missing(&self) -> rusqlite::Result<MissingReport> {
+        let mut stmt = self.conn.prepare("SELECT path FROM files")?;
+        let paths: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        let mut report = MissingReport::default();
+        for path in paths {
+            match std::fs::metadata(&path) {
+                Ok(_) => {
+                    self.set_missing(&path, false)?;
+                    report.restored += 1;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.set_missing(&path, true)?;
+                    report.marked += 1;
+                }
+                Err(_) => report.unreachable += 1,
+            }
+        }
+        Ok(report)
+    }
+
+    /// Clears every tombstone; returns how many rows were restored.
+    pub fn clear_missing(&self) -> rusqlite::Result<usize> {
+        self.conn
+            .execute("UPDATE files SET missing = 0 WHERE missing != 0", [])
     }
 
     /// Deletes every entry and sample.
@@ -999,6 +1077,7 @@ mod tests {
             fps: None,
             captured_millis: None,
             identity: None,
+            missing: false,
         }
     }
 
@@ -1225,6 +1304,48 @@ mod tests {
         assert!(cache.get_file(&present_key).unwrap().is_some());
         assert_eq!(cache.get_file(&gone_key).unwrap(), None);
         assert!(cache.get_samples(&gone_key).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tombstone_marks_only_missing_paths_and_upsert_restores() {
+        let (dir, cache) = temp_cache();
+        let present = dir.path().join("present.mp4");
+        let gone = dir.path().join("gone.mp4");
+        std::fs::write(&present, b"x").unwrap();
+        let present_key = present.to_string_lossy().to_string();
+        let gone_key = gone.to_string_lossy().to_string();
+        cache.upsert_file(&file(&present_key, 1, 1, None)).unwrap();
+        cache.upsert_file(&file(&gone_key, 1, 1, None)).unwrap();
+
+        let report = cache.mark_missing().unwrap();
+        assert_eq!(report.marked, 1);
+        assert_eq!(report.restored, 1);
+        assert!(cache.get_file(&gone_key).unwrap().unwrap().missing);
+        assert!(!cache.get_file(&present_key).unwrap().unwrap().missing);
+
+        // A scanned path is present: upsert clears the tombstone.
+        cache.upsert_file(&file(&gone_key, 1, 1, None)).unwrap();
+        assert!(!cache.get_file(&gone_key).unwrap().unwrap().missing);
+    }
+
+    #[test]
+    fn clear_missing_restores_every_tombstone() {
+        let (_dir, cache) = temp_cache();
+        cache.upsert_file(&file("gone.mp4", 1, 1, None)).unwrap();
+        cache.mark_missing().unwrap();
+        assert_eq!(cache.clear_missing().unwrap(), 1);
+        assert!(!cache.get_file("gone.mp4").unwrap().unwrap().missing);
+    }
+
+    #[test]
+    fn list_and_search_expose_rows() {
+        let (_dir, cache) = temp_cache();
+        cache.upsert_file(&file("C:/v/clip.mp4", 10, 1, None)).unwrap();
+        cache.upsert_file(&file("C:/v/other.mp4", 20, 2, None)).unwrap();
+        assert_eq!(cache.list_files(Some(1)).unwrap().len(), 1);
+        let found = cache.search_files("clip").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "C:/v/clip.mp4");
     }
 
     #[test]

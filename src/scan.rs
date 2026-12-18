@@ -760,6 +760,7 @@ fn sample_one(
                 fps: attributes.fps,
                 captured_millis,
                 identity: identity.clone(),
+                missing: false,
             })?;
             cache.put_samples(&path_key, &samples)?;
             let audio_fingerprint =
