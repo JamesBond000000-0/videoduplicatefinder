@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 
 use walkdir::WalkDir;
@@ -64,6 +65,70 @@ pub struct ScanOutcome {
     pub broken: Vec<BrokenMedia>,
     /// Extra paths that are hard links of a scanned entry, keyed by representative.
     pub aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// True when the scan stopped early because its cancellation token was set.
+    pub cancelled: bool,
+}
+
+/// Which pass of the pipeline a progress report belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanStage {
+    Sampling,
+    Pdq,
+    Ai,
+    Partial,
+    Comparing,
+}
+
+/// One progress report: files finished so far out of the total, and the pass
+/// they were finished in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub done: usize,
+    pub total: usize,
+    pub stage: ScanStage,
+}
+
+/// Optional hooks for a scan: a cancellation token and a progress callback.
+/// Both are shared with the worker threads, so the callback must be `Sync`.
+pub struct ScanControl<'a> {
+    pub cancel: Option<&'a AtomicBool>,
+    pub on_progress: Option<&'a (dyn Fn(ScanProgress) + Sync)>,
+}
+
+impl Default for ScanControl<'_> {
+    fn default() -> Self {
+        Self {
+            cancel: None,
+            on_progress: None,
+        }
+    }
+}
+
+/// True when the token is set; `None` means nothing can cancel.
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|token| token.load(Ordering::SeqCst))
+}
+
+/// Shared progress bookkeeping for one scan. The lock covers the increment and
+/// the callback together, so reports are observed in increasing `done` order.
+struct ProgressReporter<'a> {
+    total: usize,
+    done: Mutex<usize>,
+    on_progress: Option<&'a (dyn Fn(ScanProgress) + Sync)>,
+}
+
+impl ProgressReporter<'_> {
+    fn file_finished(&self) {
+        let mut done = self.done.lock().unwrap();
+        *done += 1;
+        if let Some(on_progress) = self.on_progress {
+            on_progress(ScanProgress {
+                done: *done,
+                total: self.total,
+                stage: ScanStage::Sampling,
+            });
+        }
+    }
 }
 
 /// One media file that samples fine but does not decode end to end.
@@ -876,7 +941,21 @@ pub fn scan(
     cache: &mut Cache,
     source: &dyn FrameSource,
 ) -> anyhow::Result<ScanOutcome> {
-    scan_roots(&[root.to_path_buf()], config, cache, source)
+    scan_with_control(root, config, cache, source, &ScanControl::default())
+}
+
+/// Like [`scan`], with a cancellation token and a progress callback. Progress
+/// fires once per finished file (errors included) and `done` only grows; the
+/// cancellation token is checked before each file is taken, so in-flight files
+/// finish. [`ScanOutcome::cancelled`] records whether the token was set.
+pub fn scan_with_control(
+    root: &Path,
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+    control: &ScanControl<'_>,
+) -> anyhow::Result<ScanOutcome> {
+    scan_roots_with_control(&[root.to_path_buf()], config, cache, source, control)
 }
 
 /// Like [`scan`], over several roots: the walk covers every root and the
@@ -891,6 +970,17 @@ pub fn scan_roots(
     config: &Config,
     cache: &mut Cache,
     source: &dyn FrameSource,
+) -> anyhow::Result<ScanOutcome> {
+    scan_roots_with_control(roots, config, cache, source, &ScanControl::default())
+}
+
+/// [`scan_roots`] with a cancellation token and a progress callback.
+fn scan_roots_with_control(
+    roots: &[PathBuf],
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+    control: &ScanControl<'_>,
 ) -> anyhow::Result<ScanOutcome> {
     let mut outcome = ScanOutcome::default();
     let positions = sample_positions(config.thumbnail_count);
@@ -908,22 +998,39 @@ pub fn scan_roots(
     let device_root = roots.first().map_or(Path::new("."), PathBuf::as_path);
     let threads =
         crate::device::effective_parallelism(device_root, config.scan_threads).min(paths.len());
+    let reporter = ProgressReporter {
+        total: paths.len(),
+        done: Mutex::new(0),
+        on_progress: control.on_progress,
+    };
     if threads <= 1 {
         for path in paths {
+            if cancelled(control.cancel) {
+                break;
+            }
             let Some(kind) = file_kind(&path, config.include_images) else {
                 continue;
             };
             let result = scan_one(&path, kind, &positions, config, cache, source)
                 .map_err(|err| format!("{err:#}"));
             push_scan_result(&mut outcome, path, result);
+            reporter.file_finished();
         }
     } else {
-        for (path, result) in
-            scan_paths_parallel(&paths, &positions, config, cache.path(), source, threads)
-        {
+        for (path, result) in scan_paths_parallel(
+            &paths,
+            &positions,
+            config,
+            cache.path(),
+            source,
+            threads,
+            control,
+            &reporter,
+        ) {
             push_scan_result(&mut outcome, path, result);
         }
     }
+    outcome.cancelled = cancelled(control.cancel);
     outcome.entries.sort_by(|a, b| a.path.cmp(&b.path));
     outcome.broken.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(outcome)
@@ -933,7 +1040,10 @@ pub fn scan_roots(
 type PathScanResult = (PathBuf, Result<ScannedPath, String>);
 
 /// Scans `paths` with `threads` workers that share the job queue but each own
-/// a cache connection. Returns the results sorted by path.
+/// a cache connection. Workers stop taking jobs once `control.cancel` is set
+/// and report every finished file to the progress reporter. Returns the
+/// results sorted by path.
+#[allow(clippy::too_many_arguments)]
 fn scan_paths_parallel(
     paths: &[PathBuf],
     positions: &[f32],
@@ -941,6 +1051,8 @@ fn scan_paths_parallel(
     cache_path: &Path,
     source: &dyn FrameSource,
     threads: usize,
+    control: &ScanControl<'_>,
+    reporter: &ProgressReporter<'_>,
 ) -> Vec<PathScanResult> {
     let (job_tx, job_rx) = mpsc::channel::<PathBuf>();
     let job_rx = Mutex::new(job_rx);
@@ -958,23 +1070,27 @@ fn scan_paths_parallel(
             let result_tx = result_tx.clone();
             scope.spawn(move || {
                 let next_job = || job_rx.lock().unwrap().recv().ok();
-                let mut cache = match Cache::open(cache_path) {
-                    Ok(cache) => cache,
-                    Err(err) => {
-                        while let Some(path) = next_job() {
-                            let _ = result_tx
-                                .send((path, Err(format!("could not open the cache: {err}"))));
-                        }
-                        return;
+                let mut cache = Cache::open(cache_path)
+                    .map_err(|err| format!("could not open the cache: {err}"));
+                loop {
+                    if cancelled(control.cancel) {
+                        break;
                     }
-                };
-                while let Some(path) = next_job() {
-                    let Some(kind) = file_kind(&path, config.include_images) else {
-                        continue;
+                    let Some(path) = next_job() else {
+                        break;
                     };
-                    let result = scan_one(&path, kind, positions, config, &mut cache, source)
-                        .map_err(|err| format!("{err:#}"));
+                    let result = match &mut cache {
+                        Ok(cache) => match file_kind(&path, config.include_images) {
+                            Some(kind) => {
+                                scan_one(&path, kind, positions, config, cache, source)
+                                    .map_err(|err| format!("{err:#}"))
+                            }
+                            None => continue,
+                        },
+                        Err(message) => Err(message.clone()),
+                    };
                     let _ = result_tx.send((path, result));
+                    reporter.file_finished();
                 }
             });
         }
@@ -2580,6 +2696,47 @@ mod tests {
         let paths = |o: &ScanOutcome| o.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
         assert_eq!(paths(&sequential), paths(&parallel));
         assert_eq!(parallel.entries.len(), 6);
+    }
+
+    #[test]
+    fn progress_reports_every_file_once() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        for i in 0..5 {
+            write_file(&media.join(format!("v{i}.mp4")), b"x");
+        }
+        let seen = std::sync::Mutex::new(Vec::new());
+        let on_progress = |progress| seen.lock().unwrap().push(progress);
+        let control = ScanControl { cancel: None, on_progress: Some(&on_progress) };
+
+        let outcome = scan_with_control(&media, &Config::default(), &mut cache, &FakeSource::new(128), &control).unwrap();
+
+        assert!(!outcome.cancelled);
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 5);
+        assert!(seen.windows(2).all(|w| w[0].done < w[1].done), "done must increase");
+        assert_eq!(seen.last().unwrap().done, 5);
+        assert!(seen.iter().all(|p| p.total == 5 && p.stage == ScanStage::Sampling));
+    }
+
+    #[test]
+    fn cancel_stops_the_scan_and_marks_it() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        for i in 0..5 {
+            write_file(&media.join(format!("v{i}.mp4")), b"x");
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let on_progress = |_| cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let control = ScanControl { cancel: Some(&cancel), on_progress: Some(&on_progress) };
+        let config = Config { scan_threads: 1, ..Config::default() };
+
+        let outcome = scan_with_control(&media, &config, &mut cache, &FakeSource::new(128), &control).unwrap();
+
+        assert!(outcome.cancelled);
+        assert!(outcome.entries.len() < 5, "cancel must stop before everything is done");
     }
 
     #[test]
