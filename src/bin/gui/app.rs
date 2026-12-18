@@ -25,8 +25,9 @@ use videoduplicate::quarantine::{
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    find_partial_clips, media_facts, mtime_millis, scan_roots_with_control, BrokenMedia,
-    NearDuplicateGroup, PartialClipGroup, ScanControl, ScanProgress, ScanStage, ScannedEntry,
+    find_partial_clips, media_facts, mtime_millis, pair_allowed_by_root, scan_roots_with_control,
+    BrokenMedia, NearDuplicateGroup, PartialClipGroup, ScanControl, ScanProgress, ScanStage,
+    ScannedEntry,
 };
 #[cfg(feature = "onnx")]
 use videoduplicate::scan::compare_entries_with_ai;
@@ -400,16 +401,19 @@ fn pair_key(a: &Path, b: &Path) -> (String, String) {
 }
 
 /// Pair filter of a scan: a pair may group only when it is not on the ignore
-/// list and not a pair of two reference (master) files, following inherited
-/// folder states.
+/// list, not a pair of two reference (master) files (following inherited
+/// folder states), and, when roots are isolated, under the same root.
 fn pair_filter<'a>(
     ignored: &'a HashSet<(String, String)>,
     folder_states: &'a [FolderStateEntry],
     reference_folders: &'a [PathBuf],
+    roots: &'a [PathBuf],
+    isolate_roots: bool,
 ) -> impl Fn(&Path, &Path) -> bool + 'a {
     move |a, b| {
         !ignored.contains(&pair_key(a, b))
             && pair_allowed_by_folder_state(a, b, folder_states, reference_folders)
+            && (!isolate_roots || pair_allowed_by_root(a, b, roots))
     }
 }
 
@@ -926,7 +930,13 @@ impl GuiApp {
                         .unwrap_or_default();
                     let reference_folders = config.reference_folders.clone();
                     let folder_states = config.folder_states.clone();
-                    let pair_allowed = pair_filter(&ignored, &folder_states, &reference_folders);
+                    let pair_allowed = pair_filter(
+                        &ignored,
+                        &folder_states,
+                        &reference_folders,
+                        &roots,
+                        config.isolate_roots,
+                    );
                     // PDQ has its own grouping pipeline: its groups replace the
                     // pair-comparison ones. The normal entries stay, so metadata and
                     // keeper lookups still work. Both pipelines share the pair
@@ -2426,7 +2436,7 @@ mod tests {
         let entries = vec![pdq_entry("a.mp4", 7), pdq_entry("b.mp4", 7)];
         let ignored: HashSet<(String, String)> =
             HashSet::from([("a.mp4".to_string(), "b.mp4".to_string())]);
-        let pair_allowed = pair_filter(&ignored, &[], &[]);
+        let pair_allowed = pair_filter(&ignored, &[], &[], &[], false);
 
         assert!(
             compare_pdq_entries_with(&entries, &Config::default(), pair_allowed).is_empty(),
@@ -2440,7 +2450,7 @@ mod tests {
     fn reference_folders_filter_pdq_pairs() {
         let masters = [PathBuf::from("C:/library")];
         let ignored = HashSet::new();
-        let pair_allowed = pair_filter(&ignored, &[], &masters);
+        let pair_allowed = pair_filter(&ignored, &[], &masters, &[], false);
 
         assert!(!pair_allowed(
             Path::new("C:/library/a.mp4"),
@@ -2450,6 +2460,17 @@ mod tests {
             Path::new("C:/library/a.mp4"),
             Path::new("C:/downloads/c.mp4")
         ));
+    }
+
+    #[test]
+    fn isolated_roots_only_group_pairs_under_the_same_root() {
+        let ignored = HashSet::new();
+        let roots = [PathBuf::from("C:/a"), PathBuf::from("C:/b")];
+        let isolated = pair_filter(&ignored, &[], &[], &roots, true);
+        assert!(!isolated(Path::new("C:/a/x.mp4"), Path::new("C:/b/y.mp4")));
+        assert!(isolated(Path::new("C:/a/x.mp4"), Path::new("C:/a/y.mp4")));
+        let open = pair_filter(&ignored, &[], &[], &roots, false);
+        assert!(open(Path::new("C:/a/x.mp4"), Path::new("C:/b/y.mp4")));
     }
 
     #[test]

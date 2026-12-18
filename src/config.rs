@@ -189,6 +189,11 @@ pub struct Config {
     /// Follow symbolic links during the walk; loops and unreadable links are
     /// reported as skipped entries, never fatal.
     pub follow_symlinks: bool,
+    /// Keep symlinked files (links whose target is a regular file) in the
+    /// walk. Directory links stay governed by `follow_symlinks`.
+    pub include_symlinks: bool,
+    /// Only group files that live under the same scan root.
+    pub isolate_roots: bool,
     /// Stay on the root's file system (device on Unix, drive on Windows).
     pub one_file_system: bool,
     /// Keep files modified at or after this time (ms since the Unix epoch).
@@ -264,6 +269,8 @@ impl Default for Config {
             max_depth: None,
             include_hidden_dirs: false,
             follow_symlinks: false,
+            include_symlinks: false,
+            isolate_roots: false,
             one_file_system: false,
             modified_after_millis: None,
             modified_before_millis: None,
@@ -541,9 +548,13 @@ mod tests {
         assert!(config.exclude_extensions.is_empty());
         assert!(!config.skip_unreadable);
         assert!(config.originals_folders.is_empty());
+        assert!(!config.include_symlinks);
+        assert!(!config.isolate_roots);
 
         let old: Config = serde_json::from_str("{}").unwrap();
         assert!(!old.follow_symlinks);
+        assert!(!old.include_symlinks);
+        assert!(!old.isolate_roots);
         assert!(old.excluded_patterns.is_empty());
         let partial: Config =
             serde_json::from_str(r#"{"include_extensions": ["mp4"]}"#).unwrap();

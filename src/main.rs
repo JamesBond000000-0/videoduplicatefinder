@@ -12,7 +12,8 @@ use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
     against_db_groups_with_stats, compare_entries_with_ai, find_partial_clips, mtime_millis,
-    read_path_list, scan_roots, AiEmbeddings, NearDuplicateGroup, ScannedEntry,
+    pair_allowed_by_root, read_path_list, scan_roots, AiEmbeddings, NearDuplicateGroup,
+    ScannedEntry,
 };
 use videoduplicate::selection::{is_under, pair_allowed_by_folder_state, select_all_but_keeper};
 use videoduplicate::session::SessionData;
@@ -831,6 +832,7 @@ fn main() -> ExitCode {
                             &config.folder_states,
                             &config.reference_folders,
                         )
+                        && (!config.isolate_roots || pair_allowed_by_root(a, b, &roots))
                 };
                 let groups = compare_entries_with_ai(
                     &outcome.entries,

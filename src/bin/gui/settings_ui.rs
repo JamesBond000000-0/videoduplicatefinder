@@ -107,6 +107,8 @@ const SECTIONS: &[Section] = &[
             ("Maximum depth", max_depth_row),
             ("Include hidden folders", include_hidden_folders_row),
             ("Follow symlinks", follow_symlinks_row),
+            ("Include symlinked files", include_symlinks_row),
+            ("Isolate roots", isolate_roots_row),
             ("One file system", one_file_system_row),
             ("Skip unreadable", skip_unreadable_row),
         ],
@@ -846,6 +848,19 @@ fn include_hidden_folders_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::
 
 fn follow_symlinks_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     bool_row(ui, app.scanning, "Follow symlinks", &mut app.config.follow_symlinks)
+}
+
+fn include_symlinks_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    bool_row(
+        ui,
+        app.scanning,
+        "Include symlinked files",
+        &mut app.config.include_symlinks,
+    )
+}
+
+fn isolate_roots_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    bool_row(ui, app.scanning, "Isolate roots", &mut app.config.isolate_roots)
 }
 
 fn one_file_system_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
@@ -1590,6 +1605,14 @@ mod tests {
             labels.contains(&"Quality order"),
             "missing Quality order row"
         );
+    }
+
+    #[test]
+    fn link_rows_are_searchable() {
+        let labels: Vec<&str> = SECTIONS.iter().flat_map(|s| s.rows.iter()).map(|(l, _)| *l).collect();
+        for expected in ["Include symlinked files", "Isolate roots"] {
+            assert!(labels.contains(&expected), "missing {expected}");
+        }
     }
 
     #[test]

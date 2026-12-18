@@ -20,7 +20,7 @@ use crate::partial::{
 use crate::pattern::PatternSet;
 use crate::probe::{EntryKind, MediaInfo};
 use crate::sample::FrameSource;
-use crate::selection::folder_state_of;
+use crate::selection::{folder_state_of, is_under};
 
 pub const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp", "heic", "heif",
@@ -193,9 +193,10 @@ pub struct WalkOutcome {
 /// they are the `.duplicates` quarantine folder, deeper than `max_depth`, when
 /// matching `excluded_dirs` or `excluded_patterns`, when their inherited folder
 /// state is `Excluded`, or when on another file system and `one_file_system` is
-/// set. Files outside the size, extension or date range are dropped. Unreadable
-/// files (`skip_unreadable`) and walk errors (permission denied, symlink loops)
-/// are collected in `skipped` instead of aborting.
+/// set. Files outside the size, extension or date range are dropped, and file
+/// symlinks are only kept when `include_symlinks` is set. Unreadable files
+/// (`skip_unreadable`) and walk errors (permission denied, symlink loops) are
+/// collected in `skipped` instead of aborting.
 pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
     let patterns = PatternSet::parse(&config.excluded_patterns);
     let include_extensions: Vec<String> = config
@@ -276,18 +277,37 @@ pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
                 outcome.dirs.push((entry.into_path(), depth));
                 continue;
             }
-            if !entry.file_type().is_file() {
+            let file_type = entry.file_type();
+            if !file_type.is_file() && !file_type.is_symlink() {
                 continue;
             }
             let path = entry.path().to_path_buf();
             if patterns.is_excluded(path.strip_prefix(root).unwrap_or(&path), false) {
                 continue;
             }
-            let metadata = match entry.metadata() {
-                Ok(metadata) => metadata,
-                Err(err) => {
-                    outcome.skipped.push((path, err.to_string()));
+            // A file symlink is kept only when asked for, and its size and
+            // timestamps come from the target. Directory links stay governed
+            // by `follow_symlinks`; a link whose target cannot be read is
+            // reported as skipped, never fatal.
+            let metadata = if file_type.is_symlink() {
+                if !config.include_symlinks {
                     continue;
+                }
+                match std::fs::metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => metadata,
+                    Ok(_) => continue,
+                    Err(err) => {
+                        outcome.skipped.push((path, err.to_string()));
+                        continue;
+                    }
+                }
+            } else {
+                match entry.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(err) => {
+                        outcome.skipped.push((path, err.to_string()));
+                        continue;
+                    }
                 }
             };
             let size = metadata.len();
@@ -348,6 +368,30 @@ pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
 /// sorted.
 pub fn walk_files(root: &Path, config: &Config) -> Vec<PathBuf> {
     walk_roots(&[root.to_path_buf()], config).files
+}
+
+/// Index of the longest root containing `path`, or `None` when it is under no
+/// root. The longest root wins so a nested root is not shadowed by its parent.
+pub fn path_root_index(path: &Path, roots: &[PathBuf]) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (index, root) in roots.iter().enumerate() {
+        if is_under(path, root) {
+            let depth = root.components().count();
+            if best.is_none_or(|(_, best_depth)| depth > best_depth) {
+                best = Some((index, depth));
+            }
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Whether a pair may group while roots are isolated: both files must resolve
+/// to the same root. A file outside every root is not restricted.
+pub fn pair_allowed_by_root(a: &Path, b: &Path, roots: &[PathBuf]) -> bool {
+    match (path_root_index(a, roots), path_root_index(b, roots)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
 }
 
 /// Reads a path list: NUL-separated when the input contains a NUL byte
@@ -2687,6 +2731,47 @@ mod tests {
         assert_eq!(outcome.files, vec![root.join("a.mp4")]);
         assert_eq!(outcome.skipped.len(), 1);
         assert_eq!(outcome.skipped[0].0, missing);
+    }
+
+    #[test]
+    fn symlinked_files_are_included_only_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let target = media.join("target.mp4");
+        write_file(&target, b"data");
+        let link = media.join("link.mp4");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        if !created {
+            eprintln!("cannot create symlinks here - skipping");
+            return;
+        }
+
+        let default_files = walk_files(&media, &Config::default());
+        assert_eq!(default_files, vec![target.clone()]);
+
+        let config = Config { include_symlinks: true, ..Config::default() };
+        let with_links = walk_files(&media, &config);
+        assert!(with_links.contains(&link));
+    }
+
+    #[test]
+    fn isolate_roots_keeps_pairs_within_one_root() {
+        let roots = vec![PathBuf::from("C:/a"), PathBuf::from("C:/b")];
+        assert!(!pair_allowed_by_root(Path::new("C:/a/x.mp4"), Path::new("C:/b/y.mp4"), &roots));
+        assert!(pair_allowed_by_root(Path::new("C:/a/x.mp4"), Path::new("C:/a/y.mp4"), &roots));
+        assert_eq!(path_root_index(Path::new("C:/a/sub/x.mp4"), &roots), Some(0));
+        assert_eq!(path_root_index(Path::new("C:/c/x.mp4"), &roots), None);
+    }
+
+    #[test]
+    fn root_index_uses_the_longest_root_and_unknown_paths_do_not_isolate() {
+        let roots = vec![PathBuf::from("C:/a"), PathBuf::from("C:/a/sub")];
+        assert_eq!(path_root_index(Path::new("C:/a/sub/x.mp4"), &roots), Some(1));
+        assert!(pair_allowed_by_root(Path::new("C:/a/x.mp4"), Path::new("C:/c/y.mp4"), &roots));
     }
 
     #[test]
