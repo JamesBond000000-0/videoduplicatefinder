@@ -136,6 +136,39 @@ impl QualityCriteria {
     }
 }
 
+/// Moves the criterion at `index` one slot up (`up`) or down. Returns false
+/// when the index is out of range or already at the edge it would move to.
+pub fn move_criterion(order: &mut Vec<QualityCriterion>, index: usize, up: bool) -> bool {
+    if index >= order.len() {
+        return false;
+    }
+    let target = if up {
+        match index.checked_sub(1) {
+            Some(target) => target,
+            None => return false,
+        }
+    } else if index + 1 < order.len() {
+        index + 1
+    } else {
+        return false;
+    };
+    order.swap(index, target);
+    true
+}
+
+/// Enables or disables `criterion` in the ranking, keeping `disabled` free of
+/// duplicates.
+pub fn set_criterion_enabled(
+    criteria: &mut QualityCriteria,
+    criterion: QualityCriterion,
+    enabled: bool,
+) {
+    criteria.disabled.retain(|&existing| existing != criterion);
+    if !enabled {
+        criteria.disabled.push(criterion);
+    }
+}
+
 /// Codec preference: hevc/h265 > av1 > vp9 > h264 > anything else.
 pub fn codec_rank(codec: &str) -> u8 {
     match codec.to_ascii_lowercase().as_str() {
@@ -259,5 +292,42 @@ mod tests {
         ];
         assert_eq!(criteria.best_index(&items), Some(1));
         assert_eq!(criteria.best_index(&[]), None);
+    }
+
+    #[test]
+    fn move_criterion_swaps_neighbors_and_clamps_at_the_edges() {
+        let mut order = vec![QualityCriterion::Resolution, QualityCriterion::Bitrate, QualityCriterion::Codec];
+        assert!(move_criterion(&mut order, 1, true));
+        assert_eq!(order, vec![QualityCriterion::Bitrate, QualityCriterion::Resolution, QualityCriterion::Codec]);
+        assert!(!move_criterion(&mut order, 0, true));
+        assert!(move_criterion(&mut order, 2, false) == false);
+    }
+
+    #[test]
+    fn move_criterion_rejects_an_out_of_range_index() {
+        let mut order = vec![QualityCriterion::Resolution];
+        assert!(!move_criterion(&mut order, 1, true));
+        assert!(!move_criterion(&mut order, 1, false));
+        assert!(!move_criterion(&mut Vec::new(), 0, true));
+        assert_eq!(order, vec![QualityCriterion::Resolution]);
+    }
+
+    #[test]
+    fn disabling_a_criterion_removes_it_from_the_ranking() {
+        let mut criteria = QualityCriteria::default();
+        set_criterion_enabled(&mut criteria, QualityCriterion::Resolution, false);
+        assert!(criteria.disabled.contains(&QualityCriterion::Resolution));
+        set_criterion_enabled(&mut criteria, QualityCriterion::Resolution, true);
+        assert!(!criteria.disabled.contains(&QualityCriterion::Resolution));
+    }
+
+    #[test]
+    fn disabling_twice_never_duplicates_the_criterion() {
+        let mut criteria = QualityCriteria::default();
+        set_criterion_enabled(&mut criteria, QualityCriterion::Bitrate, false);
+        set_criterion_enabled(&mut criteria, QualityCriterion::Bitrate, false);
+        assert_eq!(criteria.disabled, vec![QualityCriterion::Bitrate]);
+        set_criterion_enabled(&mut criteria, QualityCriterion::Bitrate, true);
+        assert!(criteria.disabled.is_empty());
     }
 }

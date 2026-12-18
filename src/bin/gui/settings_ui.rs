@@ -3,6 +3,7 @@
 use eframe::egui;
 
 use videoduplicate::config::{FingerprintKind, TolerancePreset};
+use videoduplicate::quality::{move_criterion, set_criterion_enabled};
 
 use crate::app::GuiApp;
 
@@ -63,6 +64,10 @@ const SECTIONS: &[Section] = &[
             ("Filter: minimum size", min_size_row),
             ("Filter: maximum size", max_size_row),
         ],
+    },
+    Section {
+        title: "Quality",
+        rows: &[("Quality order", quality_order_row)],
     },
     Section {
         title: "Actions",
@@ -475,6 +480,49 @@ fn option_size(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>, default:
     changed
 }
 
+/// One line per quality criterion: an enabled checkbox plus Up/Down buttons.
+/// Any change invalidates the keeper memo so the BEST badge and recommended
+/// keeper follow on the next frame.
+fn quality_order_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let mut moved = None;
+    let mut toggled = None;
+    let len = app.settings.quality_order.len();
+    ui.vertical(|ui| {
+        for (index, &criterion) in app.settings.quality_order.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let mut enabled = !app.settings.quality_disabled.contains(&criterion);
+                if ui.checkbox(&mut enabled, criterion.label()).changed() {
+                    toggled = Some((criterion, enabled));
+                }
+                if ui.add_enabled(index > 0, egui::Button::new("Up")).clicked() {
+                    moved = Some((index, true));
+                }
+                if ui
+                    .add_enabled(index + 1 < len, egui::Button::new("Down"))
+                    .clicked()
+                {
+                    moved = Some((index, false));
+                }
+            });
+        }
+    });
+    let mut changed = false;
+    if let Some((criterion, enabled)) = toggled {
+        let mut criteria = app.quality_criteria();
+        set_criterion_enabled(&mut criteria, criterion, enabled);
+        app.settings.quality_order = criteria.order;
+        app.settings.quality_disabled = criteria.disabled;
+        changed = true;
+    }
+    if let Some((index, up)) = moved {
+        changed |= move_criterion(&mut app.settings.quality_order, index, up);
+    }
+    if changed {
+        app.keeper_memo.invalidate();
+    }
+    changed
+}
+
 fn rescan_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     if ui.button("Rescan").clicked() {
         app.start_scan();
@@ -540,7 +588,21 @@ mod tests {
     #[test]
     fn sections_use_the_required_headings() {
         let titles: Vec<&str> = SECTIONS.iter().map(|section| section.title).collect();
-        assert_eq!(titles, ["General", "Scan", "Results", "Actions"]);
+        assert_eq!(titles, ["General", "Scan", "Results", "Quality", "Actions"]);
+    }
+
+    #[test]
+    fn quality_rows_are_searchable() {
+        assert!(matches_search("Quality order", "quality"));
+        let labels: Vec<&str> = SECTIONS
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .map(|(label, _)| *label)
+            .collect();
+        assert!(
+            labels.contains(&"Quality order"),
+            "missing Quality order row"
+        );
     }
 
     #[test]
