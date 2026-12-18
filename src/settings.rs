@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::config::{Config, FolderState, FolderStateEntry};
 use crate::quality::{QualityCriteria, QualityCriterion};
 
 /// File name of the GUI settings file, next to `videoduplicate.db`.
@@ -99,6 +99,9 @@ pub struct SettingsDrafts {
     pub modified_before: Option<String>,
     pub ai_mean: Option<String>,
     pub ai_std: Option<String>,
+    /// CSV text of the extension lists while the field is being edited.
+    pub include_extensions: Option<String>,
+    pub exclude_extensions: Option<String>,
     pub folder_state_path: String,
 }
 
@@ -288,12 +291,68 @@ pub fn parse_triplet(text: &str) -> Option<[f32; 3]> {
     Some(triplet)
 }
 
+/// Adds `path` (trimmed) to the folder states with `state`; empty input is
+/// ignored and an already listed path gets its state replaced instead of a
+/// second entry.
+pub fn add_folder_state_entry(config: &mut Config, path: &str, state: FolderState) {
+    let path = path.trim();
+    if path.is_empty() {
+        return;
+    }
+    if let Some(entry) = config
+        .folder_states
+        .iter_mut()
+        .find(|entry| entry.path == Path::new(path))
+    {
+        entry.state = state;
+        return;
+    }
+    config.folder_states.push(FolderStateEntry {
+        path: path.into(),
+        state,
+    });
+}
+
+/// Removes the folder state at `index`; an out-of-range index is ignored.
+pub fn remove_folder_state_entry(config: &mut Config, index: usize) {
+    if index < config.folder_states.len() {
+        config.folder_states.remove(index);
+    }
+}
+
+/// Formats milliseconds since the Unix epoch as `YYYY-MM-DD` (UTC), the text
+/// `crate::config::parse_date_millis` accepts.
+pub fn format_date_millis(millis: i64) -> String {
+    let (year, month, day) = civil_from_days(millis.div_euclid(86_400_000));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Civil date for a day count since the Unix epoch (Howard Hinnant's
+/// algorithm, the inverse of `days_from_civil` in `config.rs`).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::config::Config;
+    use crate::config::{parse_date_millis, Config};
 
     /// Writes a settings file carrying a newer schema version, by hand: the
     /// save path always stamps this build's version.
@@ -458,5 +517,48 @@ mod tests {
         assert_eq!(draft_text(&None, "96"), "96");
         assert_eq!(draft_text(&Some(String::new()), "96"), "");
         assert_eq!(draft_text(&Some("88".into()), "96"), "88");
+    }
+
+    #[test]
+    fn folder_state_entries_can_be_added_and_removed() {
+        let mut config = Config::default();
+        add_folder_state_entry(&mut config, "C:/library", FolderState::Reference);
+        add_folder_state_entry(&mut config, "C:/library/drafts", FolderState::Normal);
+        assert_eq!(config.folder_states.len(), 2);
+        remove_folder_state_entry(&mut config, 0);
+        assert_eq!(config.folder_states.len(), 1);
+        assert_eq!(config.folder_states[0].path, PathBuf::from("C:/library/drafts"));
+    }
+
+    #[test]
+    fn empty_paths_are_not_added() {
+        let mut config = Config::default();
+        add_folder_state_entry(&mut config, "  ", FolderState::Excluded);
+        assert!(config.folder_states.is_empty());
+    }
+
+    #[test]
+    fn adding_an_existing_folder_replaces_its_state() {
+        let mut config = Config::default();
+        add_folder_state_entry(&mut config, "C:/library", FolderState::Reference);
+        add_folder_state_entry(&mut config, " C:/library ", FolderState::Excluded);
+        assert_eq!(config.folder_states.len(), 1);
+        assert_eq!(config.folder_states[0].path, PathBuf::from("C:/library"));
+        assert_eq!(config.folder_states[0].state, FolderState::Excluded);
+    }
+
+    #[test]
+    fn removing_an_out_of_range_folder_state_is_ignored() {
+        let mut config = Config::default();
+        add_folder_state_entry(&mut config, "C:/library", FolderState::Normal);
+        remove_folder_state_entry(&mut config, 7);
+        assert_eq!(config.folder_states.len(), 1);
+    }
+
+    #[test]
+    fn dates_format_back_to_their_text() {
+        for date in ["1970-01-02", "2020-05-06", "2024-02-29", "9999-12-31"] {
+            assert_eq!(format_date_millis(parse_date_millis(date).unwrap()), date);
+        }
     }
 }

@@ -4,8 +4,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 
-use videoduplicate::config::{FingerprintKind, TolerancePreset};
+use videoduplicate::config::{
+    parse_date_millis, AiModelSpec, FingerprintKind, FolderState, TolerancePreset,
+};
 use videoduplicate::quality::{move_criterion, set_criterion_enabled};
+use videoduplicate::settings::{
+    add_folder_state_entry, draft_text, format_date_millis, parse_csv_list, parse_triplet,
+    remove_folder_state_entry,
+};
 
 use crate::app::GuiApp;
 
@@ -69,8 +75,6 @@ const SECTIONS: &[Section] = &[
             ("Rotated compare", rotated_compare_row),
             ("Mirror compare", mirror_compare_row),
             ("SSIM confirmation", ssim_confirmation_row),
-            ("Use pHash", use_phashing_row),
-            ("Combine grayscale and pHash", combine_grayscale_and_phash_row),
             ("Partial clip min ratio", partial_clip_min_ratio_row),
             ("Partial clip similarity", partial_clip_similarity_row),
             ("Partial clip visual threshold", partial_clip_visual_threshold_row),
@@ -87,9 +91,17 @@ const SECTIONS: &[Section] = &[
         rows: &[
             ("Minimum file size", min_file_size_row),
             ("Maximum file size", max_file_size_row),
+            ("Include extensions", include_extensions_row),
+            ("Exclude extensions", exclude_extensions_row),
+            ("Modified after", modified_after_row),
+            ("Modified before", modified_before_row),
             ("Excluded folders", excluded_folders_row),
+            ("Excluded patterns", excluded_patterns_row),
             ("Maximum depth", max_depth_row),
             ("Include hidden folders", include_hidden_folders_row),
+            ("Follow symlinks", follow_symlinks_row),
+            ("One file system", one_file_system_row),
+            ("Skip unreadable", skip_unreadable_row),
         ],
     },
     Section {
@@ -110,11 +122,20 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Folders",
-        rows: &[],
+        rows: &[("Folder states", folder_states_row)],
     },
     Section {
         title: "Advanced",
-        rows: &[],
+        rows: &[
+            ("AI model input name", ai_input_name_row),
+            ("AI model output name", ai_output_name_row),
+            ("AI model input size", ai_input_size_row),
+            ("AI model mean", ai_mean_row),
+            ("AI model std", ai_std_row),
+            ("Force hardlink", force_hardlink_row),
+            ("Use pHash", use_phashing_row),
+            ("Combine grayscale and pHash", combine_grayscale_and_phash_row),
+        ],
     },
     Section {
         title: "Results",
@@ -182,11 +203,14 @@ pub fn settings_window(app: &mut GuiApp) {
         app.persist_settings();
     }
     // One rescan per frame at most, and never mid-drag: grouping rows only
-    // raise the pending flag.
-    if should_start_pending_scan(
-        ctx.input(|input| input.pointer.any_down()),
-        PENDING_RESCAN.load(Ordering::Relaxed),
-    ) {
+    // raise the pending flag. While a scan runs the flag is kept, so the
+    // latest value is scanned once the running scan finishes.
+    if !app.scanning
+        && should_start_pending_scan(
+            ctx.input(|input| input.pointer.any_down()),
+            PENDING_RESCAN.load(Ordering::Relaxed),
+        )
+    {
         PENDING_RESCAN.store(false, Ordering::Relaxed);
         app.start_scan();
     }
@@ -697,25 +721,388 @@ fn mirror_compare_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context)
 }
 
 fn min_file_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    option_size(ui, "Minimum file size", &mut app.config.min_file_size, 0)
+    rescan_on_change(ui, app.scanning, |ui| {
+        option_size(ui, "Minimum file size", &mut app.config.min_file_size, 0)
+    })
 }
 
 fn max_file_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     // A newly enabled maximum must not start at 0 B, which would exclude every file.
-    option_size(ui, "Maximum file size", &mut app.config.max_file_size, 1 << 30)
+    rescan_on_change(ui, app.scanning, |ui| {
+        option_size(ui, "Maximum file size", &mut app.config.max_file_size, 1 << 30)
+    })
+}
+
+fn include_extensions_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    csv_list_row(
+        ui,
+        "Include extensions",
+        app.scanning,
+        &mut app.settings.drafts.include_extensions,
+        &mut app.config.include_extensions,
+    )
+}
+
+fn exclude_extensions_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    csv_list_row(
+        ui,
+        "Exclude extensions",
+        app.scanning,
+        &mut app.settings.drafts.exclude_extensions,
+        &mut app.config.exclude_extensions,
+    )
+}
+
+fn modified_after_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    date_row(
+        ui,
+        "Modified after",
+        app.scanning,
+        &mut app.settings.drafts.modified_after,
+        &mut app.config.modified_after_millis,
+    )
+}
+
+fn modified_before_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    date_row(
+        ui,
+        "Modified before",
+        app.scanning,
+        &mut app.settings.drafts.modified_before,
+        &mut app.config.modified_before_millis,
+    )
 }
 
 fn excluded_folders_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     ui.label("Excluded folders");
-    string_list(ui, &mut app.config.excluded_dirs)
+    rescan_on_change(ui, app.scanning, |ui| string_list(ui, &mut app.config.excluded_dirs))
+}
+
+fn excluded_patterns_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Excluded patterns");
+    rescan_on_change(ui, app.scanning, |ui| string_list(ui, &mut app.config.excluded_patterns))
 }
 
 fn max_depth_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    option_depth(ui, "Maximum depth", &mut app.config.max_depth)
+    rescan_on_change(ui, app.scanning, |ui| {
+        option_depth(ui, "Maximum depth", &mut app.config.max_depth)
+    })
 }
 
 fn include_hidden_folders_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.checkbox(&mut app.config.include_hidden_dirs, "Include hidden folders")
+    bool_row(ui, app.scanning, "Include hidden folders", &mut app.config.include_hidden_dirs)
+}
+
+fn follow_symlinks_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    bool_row(ui, app.scanning, "Follow symlinks", &mut app.config.follow_symlinks)
+}
+
+fn one_file_system_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    bool_row(ui, app.scanning, "One file system", &mut app.config.one_file_system)
+}
+
+fn skip_unreadable_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    bool_row(ui, app.scanning, "Skip unreadable", &mut app.config.skip_unreadable)
+}
+
+/// A CSV text field for one extension list. The raw text stays in `draft`
+/// while typing; Enter or leaving the field parses it with `parse_csv_list`.
+fn csv_list_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    scanning: bool,
+    draft: &mut Option<String>,
+    list: &mut Vec<String>,
+) -> bool {
+    ui.label(label);
+    let current = list.join(", ");
+    rescan_on_change(ui, scanning, |ui| {
+        let mut text = draft_text(draft, &current).to_string();
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text("mp4, mkv")
+                .desired_width(200.0),
+        );
+        if response.changed() {
+            *draft = Some(text);
+        }
+        if response.lost_focus() {
+            if let Some(text) = draft.take() {
+                let parsed = parse_csv_list(&text);
+                if parsed != *list {
+                    *list = parsed;
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+/// Applies typed date text to the bound value: empty clears it, a valid date
+/// sets it, an invalid one leaves it untouched.
+fn apply_date_text(text: &str, value: &mut Option<i64>) -> bool {
+    if text.trim().is_empty() {
+        value.take().is_some()
+    } else if let Some(millis) = parse_date_millis(text.trim()) {
+        let changed = *value != Some(millis);
+        *value = Some(millis);
+        changed
+    } else {
+        false
+    }
+}
+
+/// A UTC date bound to `value`, edited as text: `draft` keeps the typed text
+/// until it parses or is cleared.
+fn date_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    scanning: bool,
+    draft: &mut Option<String>,
+    value: &mut Option<i64>,
+) -> bool {
+    ui.label(label);
+    let current = value.map(format_date_millis).unwrap_or_default();
+    rescan_on_change(ui, scanning, |ui| {
+        let mut text = draft_text(draft, &current).to_string();
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text("YYYY-MM-DD")
+                .desired_width(100.0),
+        );
+        let mut changed = false;
+        if response.changed() {
+            changed = apply_date_text(&text, value);
+            *draft = if text.trim().is_empty() {
+                Some(text)
+            } else if parse_date_millis(text.trim()).is_some() {
+                None
+            } else {
+                Some(text)
+            };
+        }
+        if draft.as_deref().is_some_and(|text| {
+            !text.trim().is_empty() && parse_date_millis(text.trim()).is_none()
+        }) {
+            ui.colored_label(ui.visuals().error_fg_color, "Use YYYY-MM-DD");
+        }
+        changed
+    })
+}
+
+fn format_triplet(values: [f32; 3]) -> String {
+    format!("{}, {}, {}", values[0], values[1], values[2])
+}
+
+/// Applies typed triplet text: empty resets to `default`, a valid triplet
+/// sets it, anything else leaves it untouched.
+fn apply_triplet_text(text: &str, values: &mut [f32; 3], default: [f32; 3]) -> bool {
+    if text.trim().is_empty() {
+        let changed = *values != default;
+        *values = default;
+        changed
+    } else if let Some(parsed) = parse_triplet(text) {
+        let changed = *values != parsed;
+        *values = parsed;
+        changed
+    } else {
+        false
+    }
+}
+
+/// Three normalized floats bound to `values`, edited as text: `draft` keeps
+/// the typed text until it parses or is cleared (which restores `default`).
+fn triplet_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    scanning: bool,
+    draft: &mut Option<String>,
+    values: &mut [f32; 3],
+    default: [f32; 3],
+) -> bool {
+    ui.label(label);
+    let current = format_triplet(*values);
+    rescan_on_change(ui, scanning, |ui| {
+        let mut text = draft_text(draft, &current).to_string();
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text("0.485, 0.456, 0.406")
+                .desired_width(160.0),
+        );
+        let mut changed = false;
+        if response.changed() {
+            changed = apply_triplet_text(&text, values, default);
+            *draft = if text.trim().is_empty() || parse_triplet(&text).is_some() {
+                None
+            } else {
+                Some(text)
+            };
+        }
+        if draft.as_deref().is_some_and(|text| parse_triplet(text).is_none()) {
+            ui.colored_label(ui.visuals().error_fg_color, "Use three numbers");
+        }
+        changed
+    })
+}
+
+/// Every folder state the editor offers.
+const FOLDER_STATES: [FolderState; 3] = [
+    FolderState::Normal,
+    FolderState::Reference,
+    FolderState::Excluded,
+];
+
+fn folder_state_label(state: FolderState) -> &'static str {
+    match state {
+        FolderState::Normal => "Normal",
+        FolderState::Reference => "Reference",
+        FolderState::Excluded => "Excluded",
+    }
+}
+
+/// State picked for the next added folder; transient UI state, kept across
+/// frames in egui's temporary data instead of the settings file.
+fn folder_state_add_choice(ui: &mut egui::Ui) -> FolderState {
+    let id = egui::Id::unique("folder_state_add_choice");
+    let mut state = ui
+        .ctx()
+        .data(|data| data.get_temp::<FolderState>(id))
+        .unwrap_or_default();
+    egui::ComboBox::from_id_salt("folder_state_add")
+        .selected_text(folder_state_label(state))
+        .show_ui(ui, |ui| {
+            for option in FOLDER_STATES {
+                ui.selectable_value(&mut state, option, folder_state_label(option));
+            }
+        });
+    ui.ctx().data_mut(|data| data.insert_temp(id, state));
+    state
+}
+
+/// One line per configured folder (path, state picker, Remove) plus a line
+/// adding a folder from the path draft. Any change rescans.
+fn folder_states_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Folder states");
+    rescan_on_change(ui, app.scanning, |ui| {
+        let mut changed = false;
+        let mut remove = None;
+        let mut add = None;
+        ui.vertical(|ui| {
+            for (index, entry) in app.config.folder_states.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(entry.path.display().to_string());
+                    let mut state = entry.state;
+                    egui::ComboBox::from_id_salt(("folder_state", index))
+                        .selected_text(folder_state_label(state))
+                        .show_ui(ui, |ui| {
+                            for option in FOLDER_STATES {
+                                ui.selectable_value(&mut state, option, folder_state_label(option));
+                            }
+                        });
+                    if state != entry.state {
+                        entry.state = state;
+                        changed = true;
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(index);
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.settings.drafts.folder_state_path)
+                        .hint_text("Folder path")
+                        .desired_width(180.0),
+                );
+                let state = folder_state_add_choice(ui);
+                if ui.button("Add").clicked() {
+                    add = Some(state);
+                }
+            });
+        });
+        if let Some(state) = add {
+            let path = app.settings.drafts.folder_state_path.clone();
+            if !path.trim().is_empty() {
+                add_folder_state_entry(&mut app.config, &path, state);
+                app.settings.drafts.folder_state_path.clear();
+                changed = true;
+            }
+        }
+        if let Some(index) = remove {
+            remove_folder_state_entry(&mut app.config, index);
+            changed = true;
+        }
+        changed
+    })
+}
+
+fn ai_input_name_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("AI model input name");
+    rescan_on_change(ui, app.scanning, |ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.config.ai_model_spec.input_name)
+                .desired_width(150.0),
+        )
+        .changed()
+    })
+}
+
+fn ai_output_name_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("AI model output name");
+    rescan_on_change(ui, app.scanning, |ui| {
+        let spec = &mut app.config.ai_model_spec;
+        let mut text = spec.output_name.clone().unwrap_or_default();
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text("auto")
+                .desired_width(150.0),
+        );
+        if response.changed() {
+            spec.output_name = (!text.trim().is_empty()).then_some(text);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn ai_input_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "AI model input size",
+        &mut app.config.ai_model_spec.input_size,
+        8..=4096,
+        1.0,
+        " px",
+    )
+}
+
+fn ai_mean_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    triplet_row(
+        ui,
+        "AI model mean",
+        app.scanning,
+        &mut app.settings.drafts.ai_mean,
+        &mut app.config.ai_model_spec.mean,
+        AiModelSpec::default().mean,
+    )
+}
+
+fn ai_std_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    triplet_row(
+        ui,
+        "AI model std",
+        app.scanning,
+        &mut app.settings.drafts.ai_std,
+        &mut app.config.ai_model_spec.std,
+        AiModelSpec::default().std,
+    )
+}
+
+fn force_hardlink_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.checkbox(&mut app.config.force_hardlink, "Force hardlink")
         .changed()
 }
 
@@ -1113,5 +1500,35 @@ mod tests {
                 "Thumbnail cache limit"
             ]
         );
+    }
+
+    #[test]
+    fn filters_folders_and_advanced_rows_are_searchable() {
+        let labels: Vec<&str> = SECTIONS.iter().flat_map(|s| s.rows.iter()).map(|(l, _)| *l).collect();
+        for expected in ["Excluded patterns", "Folder states", "AI model input size", "Force hardlink"] {
+            assert!(labels.contains(&expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_date_leaves_the_value_untouched() {
+        let mut value = Some(1);
+        assert!(!apply_date_text("not a date", &mut value));
+        assert_eq!(value, Some(1));
+        assert!(apply_date_text("", &mut value));
+        assert_eq!(value, None);
+        assert!(apply_date_text("1970-01-02", &mut value));
+        assert_eq!(value, Some(86_400_000));
+    }
+
+    #[test]
+    fn a_triplet_applies_only_when_it_parses() {
+        let mut values = [0.1, 0.2, 0.3];
+        assert!(!apply_triplet_text("1,2", &mut values, [0.0; 3]));
+        assert_eq!(values, [0.1, 0.2, 0.3]);
+        assert!(apply_triplet_text("0.5, 0.5, 0.5", &mut values, [0.0; 3]));
+        assert_eq!(values, [0.5, 0.5, 0.5]);
+        assert!(apply_triplet_text("", &mut values, [0.0; 3]));
+        assert_eq!(values, [0.0; 3]);
     }
 }
