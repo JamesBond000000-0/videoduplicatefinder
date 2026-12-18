@@ -4,14 +4,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 
-use videoduplicate::config::{
-    parse_date_millis, AiModelSpec, FingerprintKind, FolderState, TolerancePreset,
-};
+use videoduplicate::config::{parse_date_millis, FingerprintKind, FolderState, TolerancePreset};
+#[cfg(feature = "onnx")]
+use videoduplicate::config::AiModelSpec;
 use videoduplicate::quality::{move_criterion, set_criterion_enabled};
 use videoduplicate::settings::{
-    add_folder_state_entry, draft_text, format_date_millis, parse_csv_list, parse_triplet,
+    add_folder_state_entry, draft_text, format_date_millis, parse_csv_list,
     remove_folder_state_entry,
 };
+#[cfg(feature = "onnx")]
+use videoduplicate::settings::parse_triplet;
 
 use crate::app::GuiApp;
 
@@ -75,13 +77,17 @@ const SECTIONS: &[Section] = &[
             ("Rotated compare", rotated_compare_row),
             ("Mirror compare", mirror_compare_row),
             ("SSIM confirmation", ssim_confirmation_row),
+            ("Partial clip detection", partial_clip_detection_row),
             ("Partial clip min ratio", partial_clip_min_ratio_row),
             ("Partial clip similarity", partial_clip_similarity_row),
+            ("Partial clip requires visual match", partial_clip_visual_match_row),
             ("Partial clip visual threshold", partial_clip_visual_threshold_row),
             #[cfg(feature = "onnx")]
             ("AI similarity", ai_similarity_row),
             #[cfg(feature = "onnx")]
             ("AI similarity threshold", ai_similarity_threshold_row),
+            #[cfg(feature = "onnx")]
+            ("AI partial detection", ai_partial_detection_row),
             #[cfg(feature = "onnx")]
             ("AI partial hit percent", ai_partial_hit_row),
         ],
@@ -93,6 +99,7 @@ const SECTIONS: &[Section] = &[
             ("Maximum file size", max_file_size_row),
             ("Include extensions", include_extensions_row),
             ("Exclude extensions", exclude_extensions_row),
+            ("Include images", include_images_row),
             ("Modified after", modified_after_row),
             ("Modified before", modified_before_row),
             ("Excluded folders", excluded_folders_row),
@@ -114,6 +121,8 @@ const SECTIONS: &[Section] = &[
             ("Exact all files", exact_all_files_row),
             ("Music tag threshold", music_tag_threshold_row),
             ("Music content threshold", music_content_threshold_row),
+            ("Music compare content", music_compare_content_row),
+            ("Music duration tolerance", music_duration_tolerance_row),
             ("Name similarity threshold", name_similarity_threshold_row),
             ("Name size tolerance", name_size_tolerance_row),
             ("Thumbnail position", thumbnail_position_row),
@@ -122,15 +131,24 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Folders",
-        rows: &[("Folder states", folder_states_row)],
+        rows: &[
+            ("Folder states", folder_states_row),
+            ("Originals folders", originals_folders_hint_row),
+            ("Reference folders", reference_folders_hint_row),
+        ],
     },
     Section {
         title: "Advanced",
         rows: &[
+            #[cfg(feature = "onnx")]
             ("AI model input name", ai_input_name_row),
+            #[cfg(feature = "onnx")]
             ("AI model output name", ai_output_name_row),
+            #[cfg(feature = "onnx")]
             ("AI model input size", ai_input_size_row),
+            #[cfg(feature = "onnx")]
             ("AI model mean", ai_mean_row),
+            #[cfg(feature = "onnx")]
             ("AI model std", ai_std_row),
             ("Force hardlink", force_hardlink_row),
             ("Use pHash", use_phashing_row),
@@ -606,6 +624,15 @@ fn combine_grayscale_and_phash_row(
     changed
 }
 
+fn partial_clip_detection_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    bool_row(
+        ui,
+        app.scanning,
+        "Partial clip detection",
+        &mut app.config.enable_partial_clip_detection,
+    )
+}
+
 fn partial_clip_min_ratio_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     numeric_row(
         ui,
@@ -631,6 +658,19 @@ fn partial_clip_similarity_row(
         0.0..=1.0,
         0.01,
         "",
+    )
+}
+
+fn partial_clip_visual_match_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    bool_row(
+        ui,
+        app.scanning,
+        "Partial clip requires visual match",
+        &mut app.config.partial_clip_require_visual_match,
     )
 }
 
@@ -679,6 +719,17 @@ fn ai_similarity_threshold_row(
         0.01,
         "",
     )
+}
+
+#[cfg(feature = "onnx")]
+fn ai_partial_detection_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    rescan_on_change(ui, app.scanning, |ui| {
+        ui.checkbox(
+            &mut app.config.enable_ai_partial_detection,
+            "AI partial detection",
+        )
+        .changed()
+    })
 }
 
 #[cfg(feature = "onnx")]
@@ -805,6 +856,10 @@ fn skip_unreadable_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context
     bool_row(ui, app.scanning, "Skip unreadable", &mut app.config.skip_unreadable)
 }
 
+fn include_images_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    bool_row(ui, app.scanning, "Include images", &mut app.config.include_images)
+}
+
 /// A CSV text field for one extension list. The raw text stays in `draft`
 /// while typing; Enter or leaving the field parses it with `parse_csv_list`.
 fn csv_list_row(
@@ -891,12 +946,14 @@ fn date_row(
     })
 }
 
+#[cfg(feature = "onnx")]
 fn format_triplet(values: [f32; 3]) -> String {
     format!("{}, {}, {}", values[0], values[1], values[2])
 }
 
 /// Applies typed triplet text: empty resets to `default`, a valid triplet
 /// sets it, anything else leaves it untouched.
+#[cfg(feature = "onnx")]
 fn apply_triplet_text(text: &str, values: &mut [f32; 3], default: [f32; 3]) -> bool {
     if text.trim().is_empty() {
         let changed = *values != default;
@@ -913,6 +970,7 @@ fn apply_triplet_text(text: &str, values: &mut [f32; 3], default: [f32; 3]) -> b
 
 /// Three normalized floats bound to `values`, edited as text: `draft` keeps
 /// the typed text until it parses or is cleared (which restores `default`).
+#[cfg(feature = "onnx")]
 fn triplet_row(
     ui: &mut egui::Ui,
     label: &str,
@@ -1037,36 +1095,86 @@ fn folder_states_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) 
     })
 }
 
+/// Pointer rows: originals and reference folders are edited from the toolbar
+/// chips in the main window, so settings only says where to find them.
+fn originals_folders_hint_row(ui: &mut egui::Ui, _app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.weak("Set originals folders from the toolbar in the main window.");
+    false
+}
+
+fn reference_folders_hint_row(ui: &mut egui::Ui, _app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.weak("Set reference folders from the toolbar in the main window.");
+    false
+}
+
+/// Applies committed output-name text: empty clears the name, anything else
+/// is stored trimmed.
+#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+fn apply_output_name_text(text: &str, value: &mut Option<String>) -> bool {
+    let name = (!text.trim().is_empty()).then(|| text.trim().to_string());
+    let changed = *value != name;
+    *value = name;
+    changed
+}
+
+#[cfg(feature = "onnx")]
 fn ai_input_name_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     ui.label("AI model input name");
+    let current = app.config.ai_model_spec.input_name.clone();
     rescan_on_change(ui, app.scanning, |ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut app.config.ai_model_spec.input_name)
+        // The field edits a draft and commits when it is left, so the scan
+        // does not restart for every typed character.
+        let mut text = draft_text(&app.settings.drafts.ai_input_name, &current).to_string();
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text("input")
                 .desired_width(150.0),
-        )
-        .changed()
+        );
+        if response.changed() {
+            app.settings.drafts.ai_input_name = Some(text);
+        }
+        if response.lost_focus() {
+            if let Some(text) = app.settings.drafts.ai_input_name.take() {
+                let name = text.trim().to_string();
+                if name != app.config.ai_model_spec.input_name {
+                    app.config.ai_model_spec.input_name = name;
+                    return true;
+                }
+            }
+        }
+        false
     })
 }
 
+#[cfg(feature = "onnx")]
 fn ai_output_name_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     ui.label("AI model output name");
+    let current = app
+        .config
+        .ai_model_spec
+        .output_name
+        .clone()
+        .unwrap_or_default();
     rescan_on_change(ui, app.scanning, |ui| {
-        let spec = &mut app.config.ai_model_spec;
-        let mut text = spec.output_name.clone().unwrap_or_default();
+        let mut text = draft_text(&app.settings.drafts.ai_output_name, &current).to_string();
         let response = ui.add(
             egui::TextEdit::singleline(&mut text)
                 .hint_text("auto")
                 .desired_width(150.0),
         );
         if response.changed() {
-            spec.output_name = (!text.trim().is_empty()).then_some(text);
-            true
-        } else {
-            false
+            app.settings.drafts.ai_output_name = Some(text);
         }
+        if response.lost_focus() {
+            if let Some(text) = app.settings.drafts.ai_output_name.take() {
+                return apply_output_name_text(&text, &mut app.config.ai_model_spec.output_name);
+            }
+        }
+        false
     })
 }
 
+#[cfg(feature = "onnx")]
 fn ai_input_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     numeric_row(
         ui,
@@ -1079,6 +1187,7 @@ fn ai_input_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) 
     )
 }
 
+#[cfg(feature = "onnx")]
 fn ai_mean_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     triplet_row(
         ui,
@@ -1090,6 +1199,7 @@ fn ai_mean_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> boo
     )
 }
 
+#[cfg(feature = "onnx")]
 fn ai_std_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     triplet_row(
         ui,
@@ -1170,6 +1280,31 @@ fn music_content_threshold_row(
         0.0..=1.0,
         0.01,
         "",
+    )
+}
+
+fn music_compare_content_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    bool_row(
+        ui,
+        app.scanning,
+        "Music compare content",
+        &mut app.config.music_compare_content,
+    )
+}
+
+fn music_duration_tolerance_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Music duration tolerance",
+        &mut app.config.music_duration_tolerance_percent,
+        0.0..=100.0,
+        0.5,
+        "%",
     )
 }
 
@@ -1505,8 +1640,39 @@ mod tests {
     #[test]
     fn filters_folders_and_advanced_rows_are_searchable() {
         let labels: Vec<&str> = SECTIONS.iter().flat_map(|s| s.rows.iter()).map(|(l, _)| *l).collect();
-        for expected in ["Excluded patterns", "Folder states", "AI model input size", "Force hardlink"] {
+        for expected in ["Excluded patterns", "Folder states", "Force hardlink"] {
             assert!(labels.contains(&expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn every_config_field_has_a_reachable_row() {
+        let labels: Vec<&str> = SECTIONS.iter().flat_map(|s| s.rows.iter()).map(|(l, _)| *l).collect();
+        for expected in [
+            "Include images",
+            "Partial clip detection",
+            "Partial clip requires visual match",
+            "Music compare content",
+            "Music duration tolerance",
+            "Originals folders",
+            "Reference folders",
+        ] {
+            assert!(labels.contains(&expected), "missing {expected}");
+        }
+        // AI controls (including the model spec rows) exist only in an ONNX build.
+        for expected in [
+            "AI partial detection",
+            "AI model input name",
+            "AI model output name",
+            "AI model input size",
+            "AI model mean",
+            "AI model std",
+        ] {
+            assert_eq!(
+                labels.contains(&expected),
+                cfg!(feature = "onnx"),
+                "{expected}"
+            );
         }
     }
 
@@ -1522,6 +1688,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "onnx")]
     fn a_triplet_applies_only_when_it_parses() {
         let mut values = [0.1, 0.2, 0.3];
         assert!(!apply_triplet_text("1,2", &mut values, [0.0; 3]));
@@ -1530,5 +1697,16 @@ mod tests {
         assert_eq!(values, [0.5, 0.5, 0.5]);
         assert!(apply_triplet_text("", &mut values, [0.0; 3]));
         assert_eq!(values, [0.0; 3]);
+    }
+
+    #[test]
+    fn an_output_name_is_stored_trimmed_or_cleared() {
+        let mut value = None;
+        assert!(apply_output_name_text("  logits  ", &mut value));
+        assert_eq!(value.as_deref(), Some("logits"));
+        // Leaving the field without a net change does not rescan.
+        assert!(!apply_output_name_text("logits", &mut value));
+        assert!(apply_output_name_text("   ", &mut value));
+        assert_eq!(value, None);
     }
 }

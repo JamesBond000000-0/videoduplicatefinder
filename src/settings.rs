@@ -99,6 +99,9 @@ pub struct SettingsDrafts {
     pub modified_before: Option<String>,
     pub ai_mean: Option<String>,
     pub ai_std: Option<String>,
+    /// Text of the AI model name rows while the fields are being edited.
+    pub ai_input_name: Option<String>,
+    pub ai_output_name: Option<String>,
     /// CSV text of the extension lists while the field is being edited.
     pub include_extensions: Option<String>,
     pub exclude_extensions: Option<String>,

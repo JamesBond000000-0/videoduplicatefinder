@@ -114,6 +114,13 @@ fn final_cancelled(cancelled: bool, cancel: Option<&AtomicBool>) -> bool {
     cancelled || is_cancelled(cancel)
 }
 
+/// Whether the partial-clip phase should start: it is skipped when the user
+/// already cancelled, including a Cancel pressed during AI or PDQ grouping,
+/// which cannot observe the token.
+fn should_run_partial(enabled: bool, cancelled: bool, cancel: Option<&AtomicBool>) -> bool {
+    enabled && !final_cancelled(cancelled, cancel)
+}
+
 /// Intent-based scan presets, mirroring VDF's profile cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Profile {
@@ -958,7 +965,11 @@ impl GuiApp {
                             Some(cancel.as_ref()),
                         );
                     }
-                    if !cancelled && config.enable_partial_clip_detection {
+                    if should_run_partial(
+                        config.enable_partial_clip_detection,
+                        cancelled,
+                        Some(cancel.as_ref()),
+                    ) {
                         send_stage(&tx, ScanStage::Partial, 0, outcome.entries.len());
                         partial_groups = find_partial_clips(&outcome.entries, &config, &source);
                     }
@@ -2702,5 +2713,18 @@ mod tests {
         assert!(should_replace_results(final_cancelled(false, None)));
         // A phase that already stopped early stays cancelled.
         assert!(final_cancelled(true, None));
+    }
+
+    #[test]
+    fn a_cancel_during_grouping_skips_the_partial_phase() {
+        let cancel = AtomicBool::new(true);
+        // AI/PDQ grouping cannot see the token, so `cancelled` is still false;
+        // the partial phase must not start after a Cancel.
+        assert!(!should_run_partial(true, false, Some(&cancel)));
+        // Without a Cancel the enabled partial phase runs.
+        assert!(should_run_partial(true, false, None));
+        // Disabled stays disabled, and an already-cancelled scan never starts it.
+        assert!(!should_run_partial(false, false, None));
+        assert!(!should_run_partial(true, true, None));
     }
 }
