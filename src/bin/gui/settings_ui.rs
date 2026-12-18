@@ -1,5 +1,7 @@
 //! Searchable settings window, opened from the toolbar's "Settings" button.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use eframe::egui;
 
 use videoduplicate::config::{FingerprintKind, TolerancePreset};
@@ -18,6 +20,21 @@ pub fn matches_search(label: &str, query: &str) -> bool {
 /// a persisted setting.
 type RowFn = fn(&mut egui::Ui, &mut GuiApp, &egui::Context) -> bool;
 
+/// Set by rows whose change invalidates the current grouping. The window
+/// starts the scan once, with the pointer up, so dragging a slider does not
+/// restart the scan every frame.
+static PENDING_RESCAN: AtomicBool = AtomicBool::new(false);
+
+fn request_rescan() {
+    PENDING_RESCAN.store(true, Ordering::Relaxed);
+}
+
+/// A pending rescan starts only with the pointer up: mid-drag the value is
+/// still changing, and scanning each intermediate value would be wasted work.
+fn should_start_pending_scan(pointer_down: bool, pending: bool) -> bool {
+    pending && !pointer_down
+}
+
 struct Section {
     title: &'static str,
     rows: &'static [(&'static str, RowFn)],
@@ -35,25 +52,69 @@ const SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "Scan",
+        title: "Comparison",
         rows: &[
             ("Visual fingerprint", fingerprint_row),
             ("Comparison side", comparison_side_row),
+            ("Hash side", hash_side_row),
             ("Tolerance preset", tolerance_preset_row),
+            ("Similarity percent", similarity_percent_row),
+            ("pHash quorum", phash_quorum_row),
+            ("Duration tolerance", duration_tolerance_row),
+            ("Min duration difference", min_duration_difference_row),
+            ("Max duration difference", max_duration_difference_row),
+            ("Ignore black pixels", ignore_black_pixels_row),
+            ("Ignore white pixels", ignore_white_pixels_row),
+            ("Max sampling duration", max_sampling_duration_row),
+            ("Rotated compare", rotated_compare_row),
+            ("Mirror compare", mirror_compare_row),
+            ("SSIM confirmation", ssim_confirmation_row),
+            ("Use pHash", use_phashing_row),
+            ("Combine grayscale and pHash", combine_grayscale_and_phash_row),
+            ("Partial clip min ratio", partial_clip_min_ratio_row),
+            ("Partial clip similarity", partial_clip_similarity_row),
+            ("Partial clip visual threshold", partial_clip_visual_threshold_row),
             #[cfg(feature = "onnx")]
             ("AI similarity", ai_similarity_row),
-            ("Rotated compare", rotated_compare_row),
+            #[cfg(feature = "onnx")]
+            ("AI similarity threshold", ai_similarity_threshold_row),
+            #[cfg(feature = "onnx")]
+            ("AI partial hit percent", ai_partial_hit_row),
+        ],
+    },
+    Section {
+        title: "Filters",
+        rows: &[
             ("Minimum file size", min_file_size_row),
             ("Maximum file size", max_file_size_row),
             ("Excluded folders", excluded_folders_row),
             ("Maximum depth", max_depth_row),
             ("Include hidden folders", include_hidden_folders_row),
+        ],
+    },
+    Section {
+        title: "Scan",
+        rows: &[
+            ("Thumbnails per video", thumbnails_per_video_row),
             ("Scan threads", scan_threads_row),
             ("Treat hardlinks as one", treat_hardlinks_as_one_row),
             ("Check broken media", check_broken_media_row),
+            ("Exact all files", exact_all_files_row),
+            ("Music tag threshold", music_tag_threshold_row),
+            ("Music content threshold", music_content_threshold_row),
+            ("Name similarity threshold", name_similarity_threshold_row),
+            ("Name size tolerance", name_size_tolerance_row),
             ("Thumbnail position", thumbnail_position_row),
             ("Thumbnail cache limit", thumbnail_cache_row),
         ],
+    },
+    Section {
+        title: "Folders",
+        rows: &[],
+    },
+    Section {
+        title: "Advanced",
+        rows: &[],
     },
     Section {
         title: "Results",
@@ -120,6 +181,15 @@ pub fn settings_window(app: &mut GuiApp) {
     if changed {
         app.persist_settings();
     }
+    // One rescan per frame at most, and never mid-drag: grouping rows only
+    // raise the pending flag.
+    if should_start_pending_scan(
+        ctx.input(|input| input.pointer.any_down()),
+        PENDING_RESCAN.load(Ordering::Relaxed),
+    ) {
+        PENDING_RESCAN.store(false, Ordering::Relaxed);
+        app.start_scan();
+    }
 }
 
 fn section_ui(
@@ -145,6 +215,59 @@ fn section_ui(
         }
     }
     changed
+}
+
+/// Runs a row's widgets disabled while a scan is running, with a hint
+/// explaining why. Returns what the widgets reported.
+fn enabled_unless_scanning(
+    ui: &mut egui::Ui,
+    scanning: bool,
+    add: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    let egui::InnerResponse { inner, response } = ui.add_enabled_ui(!scanning, add);
+    response.on_disabled_hover_text("Wait for the scan to finish");
+    inner
+}
+
+/// `enabled_unless_scanning` for rows whose change invalidates the current
+/// grouping: any change asks for one rescan.
+fn rescan_on_change(
+    ui: &mut egui::Ui,
+    scanning: bool,
+    add: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    let changed = enabled_unless_scanning(ui, scanning, add);
+    if changed {
+        request_rescan();
+    }
+    changed
+}
+
+/// A labelled drag value for a numeric Config field; changing it rescans.
+fn numeric_row<T: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    scanning: bool,
+    label: &str,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    speed: f64,
+    suffix: &str,
+) -> bool {
+    ui.label(label);
+    rescan_on_change(ui, scanning, |ui| {
+        ui.add(
+            egui::DragValue::new(value)
+                .range(range)
+                .speed(speed)
+                .suffix(suffix),
+        )
+        .changed()
+    })
+}
+
+/// A checkbox for a boolean Config field; toggling it rescans.
+fn bool_row(ui: &mut egui::Ui, scanning: bool, label: &str, value: &mut bool) -> bool {
+    rescan_on_change(ui, scanning, |ui| ui.checkbox(value, label).changed())
 }
 
 fn dark_mode_row(ui: &mut egui::Ui, app: &mut GuiApp, ctx: &egui::Context) -> bool {
@@ -216,8 +339,8 @@ fn fingerprint_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) ->
         return false;
     }
     app.config.fingerprint = chosen;
-    // The grouping changes with the fingerprint: rescan right away.
-    app.start_scan();
+    // The grouping changes with the fingerprint: rescan once the pointer is up.
+    request_rescan();
     true
 }
 
@@ -243,8 +366,8 @@ fn comparison_side_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context
         return false;
     }
     app.config.comparison_side = chosen;
-    // The grid changes every sampled comparison: rescan right away.
-    app.start_scan();
+    // The grid changes every sampled comparison: rescan once the pointer is up.
+    request_rescan();
     true
 }
 
@@ -288,49 +411,289 @@ fn tolerance_preset_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Contex
     if let Some(preset) = chosen {
         preset.apply(&mut app.config);
     }
-    app.start_scan();
+    request_rescan();
     true
+}
+
+fn hash_side_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Hash side");
+    let mut chosen = app.config.effective_hash_side();
+    enabled_unless_scanning(ui, app.scanning, |ui| {
+        egui::ComboBox::from_id_salt("hash_side")
+            .selected_text(chosen.to_string())
+            .show_ui(ui, |ui| {
+                // The hash grid clamps to the same 8/16/32 choices as the
+                // comparison grid.
+                for side in COMPARISON_SIDES {
+                    ui.selectable_value(&mut chosen, side, side.to_string());
+                }
+            });
+        false
+    });
+    if chosen == app.config.effective_hash_side() {
+        return false;
+    }
+    app.config.hash_side = chosen;
+    request_rescan();
+    true
+}
+
+fn similarity_percent_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Similarity percent");
+    rescan_on_change(ui, app.scanning, |ui| {
+        ui.add(
+            egui::Slider::new(&mut app.config.percent, 0.0..=100.0)
+                .suffix("%")
+                .max_decimals(1),
+        )
+        .changed()
+    })
+}
+
+fn phash_quorum_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("pHash quorum");
+    rescan_on_change(ui, app.scanning, |ui| {
+        ui.add(
+            egui::DragValue::new(&mut app.config.phash_required_matching_sample_ratio)
+                .range(0.01..=1.0)
+                .speed(0.01)
+                .max_decimals(2),
+        )
+        .on_hover_text("Share of sampled positions that must pass in pHash mode")
+        .changed()
+    })
+}
+
+fn duration_tolerance_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Duration tolerance",
+        &mut app.config.percent_duration_difference,
+        0.0..=100.0,
+        0.5,
+        "%",
+    )
+}
+
+fn min_duration_difference_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Min duration difference",
+        &mut app.config.duration_difference_min_seconds,
+        0.0..=86_400.0,
+        0.5,
+        " s",
+    )
+}
+
+fn max_duration_difference_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Max duration difference",
+        &mut app.config.duration_difference_max_seconds,
+        0.0..=86_400.0,
+        0.5,
+        " s",
+    )
+}
+
+fn ignore_black_pixels_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    bool_row(
+        ui,
+        app.scanning,
+        "Ignore black pixels",
+        &mut app.config.ignore_black_pixels,
+    )
+}
+
+fn ignore_white_pixels_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    bool_row(
+        ui,
+        app.scanning,
+        "Ignore white pixels",
+        &mut app.config.ignore_white_pixels,
+    )
+}
+
+fn max_sampling_duration_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Max sampling duration",
+        &mut app.config.max_sampling_duration_seconds,
+        0.0..=86_400.0,
+        1.0,
+        " s",
+    )
+}
+
+fn ssim_confirmation_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    rescan_on_change(ui, app.scanning, |ui| {
+        let mut changed = ui
+            .checkbox(&mut app.config.use_ssim_confirmation, "SSIM confirmation")
+            .changed();
+        changed |= ui
+            .add_enabled(
+                app.config.use_ssim_confirmation,
+                egui::DragValue::new(&mut app.config.ssim_threshold)
+                    .range(0.0..=1.0)
+                    .speed(0.001),
+            )
+            .changed();
+        changed
+    })
+}
+
+/// The profiles write these legacy flags, so a manual edit is only shown with
+/// a note: the next profile switch overwrites it.
+fn use_phashing_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let changed = bool_row(ui, app.scanning, "Use pHash", &mut app.config.use_phashing);
+    ui.weak("(set by Profile)");
+    changed
+}
+
+fn combine_grayscale_and_phash_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    let changed = bool_row(
+        ui,
+        app.scanning,
+        "Combine grayscale and pHash",
+        &mut app.config.combine_grayscale_and_phash,
+    );
+    ui.weak("(set by Profile)");
+    changed
+}
+
+fn partial_clip_min_ratio_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Partial clip min ratio",
+        &mut app.config.partial_clip_min_ratio,
+        0.0..=1.0,
+        0.01,
+        "",
+    )
+}
+
+fn partial_clip_similarity_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Partial clip similarity",
+        &mut app.config.partial_clip_similarity_threshold,
+        0.0..=1.0,
+        0.01,
+        "",
+    )
+}
+
+fn partial_clip_visual_threshold_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Partial clip visual threshold",
+        &mut app.config.partial_clip_visual_threshold,
+        0.0..=1.0,
+        0.01,
+        "",
+    )
 }
 
 /// Whole-video AI similarity: an extra pair source that needs the ONNX runtime,
 /// so the row only exists in a build with the `onnx` feature.
 #[cfg(feature = "onnx")]
 fn ai_similarity_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    let changed = ui
-        .add_enabled(
-            !app.scanning,
-            egui::Checkbox::new(&mut app.config.enable_ai_similarity, "AI similarity"),
-        )
-        .on_hover_text(format!(
-            "Compare whole videos with the AI embedding model ({}) as an extra pair source",
-            crate::app::AI_MODEL_PATH
-        ))
-        .on_disabled_hover_text("Wait for the scan to finish")
-        .changed();
-    if changed {
-        app.start_scan();
-    }
-    changed
+    rescan_on_change(ui, app.scanning, |ui| {
+        ui.checkbox(&mut app.config.enable_ai_similarity, "AI similarity")
+            .on_hover_text(format!(
+                "Compare whole videos with the AI embedding model ({}) as an extra pair source",
+                crate::app::AI_MODEL_PATH
+            ))
+            .changed()
+    })
+}
+
+#[cfg(feature = "onnx")]
+fn ai_similarity_threshold_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "AI similarity threshold",
+        &mut app.config.ai_similarity_threshold,
+        0.0..=1.0,
+        0.01,
+        "",
+    )
+}
+
+#[cfg(feature = "onnx")]
+fn ai_partial_hit_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "AI partial hit percent",
+        &mut app.config.ai_partial_hit_percent,
+        0.0..=100.0,
+        0.5,
+        "%",
+    )
 }
 
 fn check_broken_media_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    let changed = ui
-        .add_enabled(
-            !app.scanning,
-            egui::Checkbox::new(&mut app.config.verify_media_decode, "Check broken media"),
-        )
-        .on_hover_text("Fully decode every file to report broken media (slower)")
-        .on_disabled_hover_text("Wait for the scan to finish")
-        .changed();
-    if changed {
-        app.start_scan();
-    }
-    changed
+    rescan_on_change(ui, app.scanning, |ui| {
+        ui.checkbox(&mut app.config.verify_media_decode, "Check broken media")
+            .on_hover_text("Fully decode every file to report broken media (slower)")
+            .changed()
+    })
 }
 
 fn rotated_compare_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.checkbox(&mut app.config.compare_rotated, "Rotated compare")
-        .changed()
+    bool_row(
+        ui,
+        app.scanning,
+        "Rotated compare",
+        &mut app.config.compare_rotated,
+    )
+}
+
+fn mirror_compare_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    bool_row(
+        ui,
+        app.scanning,
+        "Mirror compare",
+        &mut app.config.compare_horizontally_flipped,
+    )
 }
 
 fn min_file_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
@@ -364,9 +727,91 @@ fn scan_threads_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -
 }
 
 fn treat_hardlinks_as_one_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.checkbox(&mut app.config.treat_hardlinks_as_one, "Treat hardlinks as one")
-        .on_hover_text("Report hard links to the same file as one file instead of duplicates")
-        .changed()
+    rescan_on_change(ui, app.scanning, |ui| {
+        ui.checkbox(&mut app.config.treat_hardlinks_as_one, "Treat hardlinks as one")
+            .on_hover_text("Report hard links to the same file as one file instead of duplicates")
+            .changed()
+    })
+}
+
+fn thumbnails_per_video_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Thumbnails per video",
+        &mut app.config.thumbnail_count,
+        1..=100,
+        1.0,
+        "",
+    )
+}
+
+fn exact_all_files_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    rescan_on_change(ui, app.scanning, |ui| {
+        ui.checkbox(&mut app.config.exact_include_all_files, "Exact all files")
+            .on_hover_text("In exact mode compare every file, not only video extensions")
+            .changed()
+    })
+}
+
+fn music_tag_threshold_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Music tag threshold",
+        &mut app.config.music_tag_threshold,
+        0.0..=1.0,
+        0.01,
+        "",
+    )
+}
+
+fn music_content_threshold_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Music content threshold",
+        &mut app.config.music_content_threshold,
+        0.0..=1.0,
+        0.01,
+        "",
+    )
+}
+
+fn name_similarity_threshold_row(
+    ui: &mut egui::Ui,
+    app: &mut GuiApp,
+    _ctx: &egui::Context,
+) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Name similarity threshold",
+        &mut app.config.name_similarity_threshold,
+        0.0..=1.0,
+        0.01,
+        "",
+    )
+}
+
+fn name_size_tolerance_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    numeric_row(
+        ui,
+        app.scanning,
+        "Name size tolerance",
+        &mut app.config.name_size_tolerance_percent,
+        0.0..=100.0,
+        0.5,
+        "%",
+    )
 }
 
 /// An optional depth limit: a checkbox enables it, a drag value edits it.
@@ -588,7 +1033,27 @@ mod tests {
     #[test]
     fn sections_use_the_required_headings() {
         let titles: Vec<&str> = SECTIONS.iter().map(|section| section.title).collect();
-        assert_eq!(titles, ["General", "Scan", "Results", "Quality", "Actions"]);
+        assert_eq!(
+            titles,
+            [
+                "General",
+                "Comparison",
+                "Filters",
+                "Scan",
+                "Folders",
+                "Advanced",
+                "Results",
+                "Quality",
+                "Actions",
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_rescan_waits_for_the_pointer() {
+        assert!(should_start_pending_scan(false, true));
+        assert!(!should_start_pending_scan(true, true));
+        assert!(!should_start_pending_scan(false, false));
     }
 
     #[test]
@@ -624,6 +1089,15 @@ mod tests {
     }
 
     #[test]
+    fn comparison_and_scan_rows_are_searchable() {
+        let labels: Vec<&str> = SECTIONS.iter().flat_map(|s| s.rows.iter()).map(|(l, _)| *l).collect();
+        for expected in ["Hash side", "Similarity percent", "Duration tolerance", "Scan threads", "Thumbnails per video"] {
+            assert!(labels.contains(&expected), "missing {expected}");
+        }
+        assert!(matches_search("Hash side", "hash"));
+    }
+
+    #[test]
     fn search_narrows_the_row_table() {
         let visible: Vec<&str> = SECTIONS
             .iter()
@@ -631,6 +1105,13 @@ mod tests {
             .filter(|(label, _)| matches_search(label, "thumb"))
             .map(|(label, _)| *label)
             .collect();
-        assert_eq!(visible, ["Thumbnail position", "Thumbnail cache limit"]);
+        assert_eq!(
+            visible,
+            [
+                "Thumbnails per video",
+                "Thumbnail position",
+                "Thumbnail cache limit"
+            ]
+        );
     }
 }
