@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -11,10 +11,10 @@ use videoduplicate::replication::replication_report;
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    compare_entries_with_ai, find_partial_clips, mtime_millis, read_path_list, scan_roots,
-    AiEmbeddings, NearDuplicateGroup, ScannedEntry,
+    against_db_groups, compare_entries_with_ai, find_partial_clips, mtime_millis, read_path_list,
+    scan_roots, AiEmbeddings, NearDuplicateGroup, ScannedEntry,
 };
-use videoduplicate::selection::select_all_but_keeper;
+use videoduplicate::selection::{is_under, select_all_but_keeper};
 use videoduplicate::session::SessionData;
 
 /// Note printed before a PDQ scan: PDQ groups on its own hashes, so the AI
@@ -143,6 +143,7 @@ fn usage() -> ! {
            --partial          enable partial-clip detection (audio fingerprint)\n\
            --check-broken     fully decode every file and report broken media\n\
            --no-visual-confirm  skip visual confirmation of partial clips\n\
+           --against-db       match the scanned files against every cached entry\n\
            --ai-partial       enable AI dense partial detection (needs --features onnx)\n\
            --ai-similarity    add whole-video AI similarity to grouping (needs --features onnx)\n\
            --ai-model <path>  ONNX model (default: models/dinov2-small-int8.onnx)\n\
@@ -207,6 +208,7 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut limit: Option<usize> = None;
     let mut clear = false;
+    let mut against_db = false;
     let mut positionals: Vec<PathBuf> = Vec::new();
     let mut files_from_roots: Vec<PathBuf> = Vec::new();
     let mut config = Config::default();
@@ -269,6 +271,7 @@ fn main() -> ExitCode {
                 )
             }
             "--clear" => clear = true,
+            "--against-db" => against_db = true,
             "--exclude" => config
                 .excluded_patterns
                 .push(args.next().unwrap_or_else(|| usage())),
@@ -813,6 +816,34 @@ fn main() -> ExitCode {
                     |_, _| true,
                     ai_embeddings.as_ref(),
                 );
+                // --against-db: compare the scanned files with the rest of the
+                // cache. The scan just stored its files, so cached rows that
+                // are the same file are excluded by path and identity inside
+                // `against_db_groups`; rows under a scanned root are excluded
+                // by the pair filter here.
+                let db_match = if against_db {
+                    let new_paths: HashSet<PathBuf> =
+                        outcome.entries.iter().map(|entry| entry.path.clone()).collect();
+                    match against_db_groups(&outcome.entries, &config, &cache, |a, b| {
+                        // Task 4 wires ignore pairs and folder states here.
+                        let (a_new, b_new) = (new_paths.contains(a), new_paths.contains(b));
+                        if a_new != b_new {
+                            let cached_side = if a_new { b } else { a };
+                            if roots.iter().any(|root| is_under(cached_side, root)) {
+                                return false;
+                            }
+                        }
+                        true
+                    }) {
+                        Ok(db_groups) => Some((db_groups, new_paths)),
+                        Err(err) => {
+                            eprintln!("Database matching failed: {err}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 let partial_groups = if config.enable_partial_clip_detection {
                     find_partial_clips(&outcome.entries, &config, &source)
                 } else {
@@ -830,6 +861,30 @@ fn main() -> ExitCode {
                         );
                         for path in &group.paths {
                             println!("  {}", path.display());
+                        }
+                    }
+                }
+                if let Some((db_groups, new_paths)) = &db_match {
+                    // Groups already listed from the scan alone are not
+                    // repeated: only cached-side additions are new here.
+                    let extra: Vec<&NearDuplicateGroup> = db_groups
+                        .iter()
+                        .filter(|group| group.paths.iter().any(|path| !new_paths.contains(path)))
+                        .collect();
+                    if extra.is_empty() {
+                        println!("\nNo database matches in {}", root.display());
+                    } else {
+                        println!("\n{} database match group(s):", extra.len());
+                        for (index, group) in extra.iter().enumerate() {
+                            println!(
+                                "\n[db group {}] best difference {:.2}%",
+                                index + 1,
+                                group.difference * 100.0
+                            );
+                            for path in &group.paths {
+                                let badge = if new_paths.contains(path) { "" } else { " [db]" };
+                                println!("  {}{}", path.display(), badge);
+                            }
                         }
                     }
                 }

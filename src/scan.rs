@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1187,6 +1187,135 @@ pub fn compare_entries_with_ai(
     groups
 }
 
+/// Cached entries a fresh scan can be matched against, plus how many rows
+/// were dropped because their fingerprint no longer matches the pipeline.
+#[derive(Debug, Default)]
+pub struct DbEntries {
+    pub entries: Vec<ScannedEntry>,
+    pub skipped_incompatible: usize,
+}
+
+/// Memory guard for database-wide matching: each cached entry holds every
+/// sampled frame, so only this many are loaded and the rest are left out.
+const DB_ENTRY_LIMIT: usize = 200_000;
+
+/// One compatible cache row, with the identity it was stored under so a file
+/// is never matched against itself through a second path (hard link, rename).
+struct DbCandidate {
+    entry: ScannedEntry,
+    identity: Option<String>,
+}
+
+/// Reads every untombstoned cache row whose samples still match the current
+/// pipeline, rebuilding the entry the scan would have produced.
+fn db_candidates(cache: &Cache, config: &Config) -> rusqlite::Result<(Vec<DbCandidate>, usize)> {
+    let positions = sample_positions(config.thumbnail_count);
+    let mut candidates = Vec::new();
+    let mut skipped_incompatible = 0usize;
+    for file in cache.list_files(None)? {
+        if file.missing {
+            continue;
+        }
+        if candidates.len() >= DB_ENTRY_LIMIT {
+            eprintln!(
+                "warning: database matching is capped at {DB_ENTRY_LIMIT} cached entries"
+            );
+            break;
+        }
+        let expected = expected_positions(file.kind, &positions);
+        let samples = cache.get_samples(&file.path)?;
+        let compatible = file.is_compatible(
+            crate::fingerprint::FINGERPRINT_ALGORITHM_GRAY_PHASH,
+            crate::fingerprint::FINGERPRINT_VERSION,
+            expected.len(),
+        ) && samples.len() == expected.len()
+            && samples
+                .iter()
+                .zip(&expected)
+                .all(|(sample, &position)| sample.position == position);
+        if !compatible {
+            skipped_incompatible += 1;
+            continue;
+        }
+        candidates.push(DbCandidate {
+            entry: ScannedEntry {
+                path: PathBuf::from(&file.path),
+                kind: file.kind,
+                duration: file.duration,
+                samples,
+                too_dark: file.flags & TOO_DARK != 0,
+                audio_fingerprint: file.audio_fingerprint,
+                size: file.size,
+                mtime: file.mtime,
+                width: file.width,
+                height: file.height,
+                bitrate: file.bitrate,
+                codec: file.codec,
+                fps: file.fps,
+                captured_millis: file.captured_millis,
+            },
+            identity: file.identity,
+        });
+    }
+    Ok((candidates, skipped_incompatible))
+}
+
+/// Every cached entry that can be matched against a fresh scan, plus the
+/// count of rows dropped as incompatible with the current fingerprint
+/// pipeline. Tombstoned rows are not returned.
+pub fn entries_from_cache(cache: &Cache, config: &Config) -> rusqlite::Result<DbEntries> {
+    let (candidates, skipped_incompatible) = db_candidates(cache, config)?;
+    Ok(DbEntries {
+        entries: candidates
+            .into_iter()
+            .map(|candidate| candidate.entry)
+            .collect(),
+        skipped_incompatible,
+    })
+}
+
+/// Groups freshly scanned entries against the rest of the cache: only pairs
+/// with at least one new side are compared, and only groups with at least one
+/// new path are returned. Cached rows that are the same file as a new entry
+/// (same path or identity) never take part, so a file is never grouped with
+/// itself.
+pub fn against_db_groups(
+    new_entries: &[ScannedEntry],
+    config: &Config,
+    cache: &Cache,
+    pair_allowed: impl Fn(&Path, &Path) -> bool,
+) -> rusqlite::Result<Vec<NearDuplicateGroup>> {
+    let (candidates, _) = db_candidates(cache, config)?;
+    let new_paths: HashSet<&Path> = new_entries.iter().map(|entry| entry.path.as_path()).collect();
+    let new_identities: HashSet<String> = new_entries
+        .iter()
+        .filter_map(|entry| file_identity(&entry.path))
+        .collect();
+
+    let mut combined = new_entries.to_vec();
+    for candidate in candidates {
+        if new_paths.contains(candidate.entry.path.as_path()) {
+            continue;
+        }
+        if candidate
+            .identity
+            .as_ref()
+            .is_some_and(|identity| new_identities.contains(identity))
+        {
+            continue;
+        }
+        combined.push(candidate.entry);
+    }
+
+    let groups = compare_entries_with(&combined, config, |a, b| {
+        (new_paths.contains(a) || new_paths.contains(b)) && pair_allowed(a, b)
+    });
+    Ok(groups
+        .into_iter()
+        .filter(|group| group.paths.iter().any(|path| new_paths.contains(path.as_path())))
+        .collect())
+}
+
 /// Finds partial clips: a shorter video whose audio fingerprint matches a
 /// window of a longer video (VDF `ScanForPartialDuplicates`).
 pub fn find_partial_clips(
@@ -1463,6 +1592,30 @@ mod tests {
         let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
         file.set_times(fs::FileTimes::new().set_modified(time))
             .unwrap();
+    }
+
+    fn cached_file(path: &str) -> CachedFile {
+        CachedFile {
+            path: path.to_string(),
+            size: 0,
+            mtime: 0,
+            content_hash: None,
+            duration: 10.0,
+            kind: EntryKind::Video,
+            flags: 0,
+            audio_fingerprint: None,
+            fp_algorithm: crate::fingerprint::FINGERPRINT_ALGORITHM_GRAY_PHASH,
+            fp_version: crate::fingerprint::FINGERPRINT_VERSION,
+            thumbnail_count: 1,
+            width: None,
+            height: None,
+            bitrate: None,
+            codec: None,
+            fps: None,
+            captured_millis: None,
+            identity: None,
+            missing: false,
+        }
     }
 
     #[test]
@@ -1932,6 +2085,76 @@ mod tests {
             compare_entries_with(&entries, &Config::default(), |_, _| true).len(),
             1
         );
+    }
+
+    #[test]
+    fn against_db_groups_a_new_file_with_a_cached_twin() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let old = media.join("old.mp4");
+        write_file(&old, b"video-a");
+
+        // Seed the cache as a previous scan of `old` would.
+        let source = FakeSource::new(128);
+        scan(&media, &Config::default(), &mut cache, &source).unwrap();
+
+        // Same content at a new path, scanned into a fresh in-memory entry set.
+        let new_dir = dir.path().join("incoming");
+        fs::create_dir(&new_dir).unwrap();
+        let new_file = new_dir.join("new.mp4");
+        write_file(&new_file, b"video-a");
+        let incoming = scan(&new_dir, &Config::default(), &mut cache, &source).unwrap();
+
+        let groups = against_db_groups(&incoming.entries, &Config::default(), &cache, |_, _| true).unwrap();
+        let members: Vec<PathBuf> = groups.iter().flat_map(|g| g.paths.clone()).collect();
+        assert!(members.contains(&old));
+        assert!(members.contains(&new_file));
+    }
+
+    #[test]
+    fn against_db_skips_incompatible_cached_rows() {
+        let (_dir, cache) = temp_cache();
+        cache.upsert_file(&CachedFile { fp_algorithm: 99, fp_version: 99, ..cached_file("a.mp4") }).unwrap();
+        let db = entries_from_cache(&cache, &Config::default()).unwrap();
+        assert!(db.entries.is_empty());
+        assert_eq!(db.skipped_incompatible, 1);
+    }
+
+    #[test]
+    fn against_db_never_groups_a_scanned_file_with_itself() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        write_file(&media.join("a.mp4"), b"video-a");
+
+        let source = FakeSource::new(128);
+        let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
+        let groups = against_db_groups(&outcome.entries, &Config::default(), &cache, |_, _| true).unwrap();
+        assert!(groups.is_empty(), "a scanned file must not match itself: {groups:?}");
+    }
+
+    #[test]
+    fn entries_from_cache_skips_tombstoned_rows() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        write_file(&media.join("a.mp4"), b"video-a");
+        scan(&media, &Config::default(), &mut cache, &FakeSource::new(128)).unwrap();
+
+        let gone = dir.path().join("gone.mp4");
+        cache
+            .upsert_file(&CachedFile {
+                path: gone.to_string_lossy().to_string(),
+                ..cached_file("gone.mp4")
+            })
+            .unwrap();
+        cache.mark_missing().unwrap();
+
+        let db = entries_from_cache(&cache, &Config::default()).unwrap();
+        assert_eq!(db.entries.len(), 1);
+        assert_eq!(db.entries[0].path, media.join("a.mp4"));
+        assert_eq!(db.skipped_incompatible, 0);
     }
 
     #[test]
