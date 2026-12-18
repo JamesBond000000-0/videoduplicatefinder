@@ -13,7 +13,7 @@ use crate::results_view::{next_group_index, SortColumn};
 use crate::state::SelectionUndoStack;
 use videoduplicate::actions::{self, ActionPlan, FileAction};
 use videoduplicate::cache::Cache;
-use videoduplicate::config::{Config, FingerprintKind};
+use videoduplicate::config::{Config, FingerprintKind, FolderState, FolderStateEntry};
 use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect};
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
 use videoduplicate::quarantine::{
@@ -31,8 +31,8 @@ use videoduplicate::scan::compare_entries_with_ai;
 #[cfg(not(feature = "onnx"))]
 use videoduplicate::scan::compare_entries_with;
 use videoduplicate::selection::{
-    effective_keeper_protected, is_under_any, movable_paths_protected, pair_allowed_by_reference,
-    select_all_but,
+    effective_keeper_protected, folder_state_of, is_under_any, movable_paths_protected,
+    pair_allowed_by_folder_state, select_all_but,
 };
 use videoduplicate::session::SessionData;
 use videoduplicate::settings::{GuiSettings, LoadedSettings, SETTINGS_FILE_NAME};
@@ -314,27 +314,32 @@ fn pair_key(a: &Path, b: &Path) -> (String, String) {
 }
 
 /// Pair filter of a scan: a pair may group only when it is not on the ignore
-/// list and not a pair of two reference (master) files.
+/// list and not a pair of two reference (master) files, following inherited
+/// folder states.
 fn pair_filter<'a>(
     ignored: &'a HashSet<(String, String)>,
+    folder_states: &'a [FolderStateEntry],
     reference_folders: &'a [PathBuf],
 ) -> impl Fn(&Path, &Path) -> bool + 'a {
     move |a, b| {
-        !ignored.contains(&pair_key(a, b)) && pair_allowed_by_reference(a, b, reference_folders)
+        !ignored.contains(&pair_key(a, b))
+            && pair_allowed_by_folder_state(a, b, folder_states, reference_folders)
     }
 }
 
 /// Defense in depth for the cleanup planner: reference-folder members are
 /// masters and never cleanup targets, even when a group slipped through.
-fn without_reference_actions(plan: ActionPlan, reference_folders: &[PathBuf]) -> ActionPlan {
-    if reference_folders.is_empty() {
+fn without_reference_actions(
+    plan: ActionPlan,
+    folder_states: &[FolderStateEntry],
+    reference_folders: &[PathBuf],
+) -> ActionPlan {
+    if folder_states.is_empty() && reference_folders.is_empty() {
         return plan;
     }
     let mut actions = plan.actions;
     actions.retain(|planned| {
-        !reference_folders
-            .iter()
-            .any(|folder| planned.path.starts_with(folder))
+        folder_state_of(&planned.path, folder_states, reference_folders) != FolderState::Reference
     });
     ActionPlan {
         reclaimed_bytes: actions.iter().map(|planned| planned.size).sum(),
@@ -808,7 +813,8 @@ impl GuiApp {
                     .map(|pairs| pairs.into_iter().collect())
                     .unwrap_or_default();
                 let reference_folders = config.reference_folders.clone();
-                let pair_allowed = pair_filter(&ignored, &reference_folders);
+                let folder_states = config.folder_states.clone();
+                let pair_allowed = pair_filter(&ignored, &folder_states, &reference_folders);
                 // PDQ has its own grouping pipeline: its groups replace the
                 // pair-comparison ones. The normal entries stay, so metadata and
                 // keeper lookups still work. Both pipelines share the pair
@@ -1192,7 +1198,11 @@ impl GuiApp {
             &self.entry_facts(),
             &self.config.originals_folders,
         );
-        without_reference_actions(plan, &self.config.reference_folders)
+        without_reference_actions(
+            plan,
+            &self.config.folder_states,
+            &self.config.reference_folders,
+        )
     }
 
     /// Draws the cleanup preview window: the planned actions, their reclaimed
@@ -2233,7 +2243,7 @@ mod tests {
         let entries = vec![pdq_entry("a.mp4", 7), pdq_entry("b.mp4", 7)];
         let ignored: HashSet<(String, String)> =
             HashSet::from([("a.mp4".to_string(), "b.mp4".to_string())]);
-        let pair_allowed = pair_filter(&ignored, &[]);
+        let pair_allowed = pair_filter(&ignored, &[], &[]);
 
         assert!(
             compare_pdq_entries_with(&entries, &Config::default(), pair_allowed).is_empty(),
@@ -2247,7 +2257,7 @@ mod tests {
     fn reference_folders_filter_pdq_pairs() {
         let masters = [PathBuf::from("C:/library")];
         let ignored = HashSet::new();
-        let pair_allowed = pair_filter(&ignored, &masters);
+        let pair_allowed = pair_filter(&ignored, &[], &masters);
 
         assert!(!pair_allowed(
             Path::new("C:/library/a.mp4"),
@@ -2283,7 +2293,7 @@ mod tests {
             "without the guard the master is a cleanup target"
         );
 
-        let plan = without_reference_actions(plan, &[PathBuf::from("C:/library")]);
+        let plan = without_reference_actions(plan, &[], &[PathBuf::from("C:/library")]);
 
         assert_eq!(
             plan.actions

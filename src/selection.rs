@@ -1,3 +1,4 @@
+use crate::config::{FolderState, FolderStateEntry};
 use crate::scan::NearDuplicateGroup;
 
 /// Marks which files may be moved out of a group without emptying it.
@@ -188,15 +189,56 @@ pub fn select_all_but(
     selected
 }
 
+/// Effective folder state of `path`: the deepest folder containing it wins.
+///
+/// `states` and the runtime `reference_folders` (always Reference) are merged
+/// at query time, so a chip added in the GUI applies immediately and a deeper
+/// Normal entry can override a parent Reference. At equal depth the reference
+/// chips win, matching what the GUI shows.
+pub fn folder_state_of(
+    path: &std::path::Path,
+    states: &[FolderStateEntry],
+    reference_folders: &[std::path::PathBuf],
+) -> FolderState {
+    let mut best: Option<(usize, FolderState)> = None;
+    let mut consider = |folder: &std::path::Path, state: FolderState| {
+        if !is_under(path, folder) {
+            return;
+        }
+        let depth = std::path::absolute(folder)
+            .map(|folder| folder.components().count())
+            .unwrap_or_else(|_| folder.components().count());
+        if best.is_none_or(|(best_depth, _)| depth >= best_depth) {
+            best = Some((depth, state));
+        }
+    };
+    for entry in states {
+        consider(&entry.path, entry.state);
+    }
+    for folder in reference_folders {
+        consider(folder, FolderState::Reference);
+    }
+    best.map_or(FolderState::Normal, |(_, state)| state)
+}
+
+/// A pair may be reported unless both files are in Reference folders.
+pub fn pair_allowed_by_folder_state(
+    a: &std::path::Path,
+    b: &std::path::Path,
+    states: &[FolderStateEntry],
+    reference_folders: &[std::path::PathBuf],
+) -> bool {
+    !(folder_state_of(a, states, reference_folders) == FolderState::Reference
+        && folder_state_of(b, states, reference_folders) == FolderState::Reference)
+}
+
 /// A pair may be reported unless both files live under reference folders.
 pub fn pair_allowed_by_reference(
     a: &std::path::Path,
     b: &std::path::Path,
     reference_folders: &[std::path::PathBuf],
 ) -> bool {
-    let in_reference =
-        |path: &std::path::Path| reference_folders.iter().any(|folder| path.starts_with(folder));
-    !(in_reference(a) && in_reference(b))
+    pair_allowed_by_folder_state(a, b, &[], reference_folders)
 }
 
 #[cfg(test)]
@@ -419,5 +461,22 @@ mod tests {
             std::path::Path::new("C:/x/b.mp4"),
             &[]
         ));
+    }
+
+    #[test]
+    fn longest_folder_state_wins_and_normal_overrides() {
+        let states = vec![
+            FolderStateEntry { path: PathBuf::from("C:/library"), state: FolderState::Reference },
+            FolderStateEntry { path: PathBuf::from("C:/library/drafts"), state: FolderState::Normal },
+        ];
+        assert_eq!(folder_state_of(Path::new("C:/library/a.mp4"), &states, &[]), FolderState::Reference);
+        assert_eq!(folder_state_of(Path::new("C:/library/drafts/a.mp4"), &states, &[]), FolderState::Normal);
+        assert_eq!(folder_state_of(Path::new("C:/elsewhere/a.mp4"), &states, &[]), FolderState::Normal);
+    }
+
+    #[test]
+    fn reference_folders_are_merged_at_query_time() {
+        let runtime = vec![PathBuf::from("C:/masters")];
+        assert_eq!(folder_state_of(Path::new("C:/masters/a.mp4"), &[], &runtime), FolderState::Reference);
     }
 }

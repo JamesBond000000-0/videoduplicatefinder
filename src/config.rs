@@ -47,6 +47,25 @@ impl TolerancePreset {
     }
 }
 
+/// Inherited state of a folder: normal, reference (master copies) or excluded
+/// from the walk. The deepest matching ancestor wins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderState {
+    #[default]
+    Normal,
+    Reference,
+    Excluded,
+}
+
+/// One folder with its configured state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct FolderStateEntry {
+    pub path: std::path::PathBuf,
+    pub state: FolderState,
+}
+
 /// ONNX model contract: input tensor name, optional output name, input side
 /// and per-channel normalization. Defaults match the DINOv2-small export.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -150,6 +169,10 @@ pub struct Config {
     /// Folders whose files are master copies: a pair with both files inside
     /// them is never reported as a duplicate.
     pub reference_folders: Vec<std::path::PathBuf>,
+    /// Per-folder states inherited by their contents (Reference, Excluded or
+    /// Normal to override a parent). Merged with `reference_folders` at query
+    /// time; the deepest matching folder wins.
+    pub folder_states: Vec<FolderStateEntry>,
     /// Files smaller than this many bytes are skipped by the walk.
     pub min_file_size: Option<u64>,
     /// Files larger than this many bytes are skipped by the walk.
@@ -233,6 +256,7 @@ impl Default for Config {
             ai_similarity_threshold: 0.90,
             ai_model_spec: AiModelSpec::default(),
             reference_folders: Vec::new(),
+            folder_states: Vec::new(),
             min_file_size: None,
             max_file_size: None,
             excluded_dirs: Vec::new(),
@@ -582,6 +606,22 @@ mod tests {
         assert_eq!(parse_date_millis("2020-05-06"), Some(1_588_723_200_000));
         assert_eq!(parse_date_millis("not a date"), None);
         assert_eq!(parse_date_millis("2020-13-01"), None);
+    }
+
+    #[test]
+    fn folder_states_default_empty_and_old_settings_still_load() {
+        assert!(Config::default().folder_states.is_empty());
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.folder_states.is_empty());
+        let config = Config {
+            folder_states: vec![FolderStateEntry {
+                path: "C:/library".into(),
+                state: FolderState::Excluded,
+            }],
+            ..Config::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back.folder_states, config.folder_states);
     }
 
     #[test]

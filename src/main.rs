@@ -14,7 +14,7 @@ use videoduplicate::scan::{
     against_db_groups, compare_entries_with_ai, find_partial_clips, mtime_millis, read_path_list,
     scan_roots, AiEmbeddings, NearDuplicateGroup, ScannedEntry,
 };
-use videoduplicate::selection::{is_under, select_all_but_keeper};
+use videoduplicate::selection::{is_under, pair_allowed_by_folder_state, select_all_but_keeper};
 use videoduplicate::session::SessionData;
 
 /// Note printed before a PDQ scan: PDQ groups on its own hashes, so the AI
@@ -810,10 +810,32 @@ fn main() -> ExitCode {
                 } else {
                     None
                 };
+                // Ignored pairs (from the cache) and folder states filter
+                // every comparison, not only the --against-db pass.
+                let ignored: HashSet<(String, String)> = cache
+                    .ignored_pairs()
+                    .map(|pairs| pairs.into_iter().collect())
+                    .unwrap_or_default();
+                let pair_allowed = |a: &std::path::Path, b: &std::path::Path| {
+                    let a_key = a.to_string_lossy().to_string();
+                    let b_key = b.to_string_lossy().to_string();
+                    let key = if a_key <= b_key {
+                        (a_key, b_key)
+                    } else {
+                        (b_key, a_key)
+                    };
+                    !ignored.contains(&key)
+                        && pair_allowed_by_folder_state(
+                            a,
+                            b,
+                            &config.folder_states,
+                            &config.reference_folders,
+                        )
+                };
                 let groups = compare_entries_with_ai(
                     &outcome.entries,
                     &config,
-                    |_, _| true,
+                    &pair_allowed,
                     ai_embeddings.as_ref(),
                 );
                 // --against-db: compare the scanned files with the rest of the
@@ -825,7 +847,6 @@ fn main() -> ExitCode {
                     let new_paths: HashSet<PathBuf> =
                         outcome.entries.iter().map(|entry| entry.path.clone()).collect();
                     match against_db_groups(&outcome.entries, &config, &cache, |a, b| {
-                        // Task 4 wires ignore pairs and folder states here.
                         let (a_new, b_new) = (new_paths.contains(a), new_paths.contains(b));
                         if a_new != b_new {
                             let cached_side = if a_new { b } else { a };
@@ -833,7 +854,7 @@ fn main() -> ExitCode {
                                 return false;
                             }
                         }
-                        true
+                        pair_allowed(a, b)
                     }) {
                         Ok(db_groups) => Some((db_groups, new_paths)),
                         Err(err) => {

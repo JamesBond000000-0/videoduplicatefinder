@@ -9,7 +9,7 @@ use walkdir::WalkDir;
 use crate::audio::fingerprint_from_pcm;
 use crate::cache::{decide, Cache, CacheDecision, CachedFile, CachedSample};
 use crate::compare::{compare_with_confirmation, derived_hash_words, duration_matches, SampleSet};
-use crate::config::{Config, FingerprintKind};
+use crate::config::{Config, FingerprintKind, FolderState};
 use crate::fingerprint::{phash, sample_positions, sample_timestamp, verify_gray_scale};
 use crate::group::{connected_components, daisy_chain_split};
 use crate::partial::{
@@ -19,6 +19,7 @@ use crate::partial::{
 use crate::pattern::PatternSet;
 use crate::probe::{EntryKind, MediaInfo};
 use crate::sample::FrameSource;
+use crate::selection::folder_state_of;
 
 pub const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp", "heic", "heif",
@@ -125,11 +126,11 @@ pub struct WalkOutcome {
 ///
 /// Directories are pruned when hidden (unless `include_hidden_dirs`), when
 /// they are the `.duplicates` quarantine folder, deeper than `max_depth`, when
-/// matching `excluded_dirs` or `excluded_patterns`, or when on another file
-/// system and `one_file_system` is set. Files outside the size, extension or
-/// date range are dropped. Unreadable files (`skip_unreadable`) and walk
-/// errors (permission denied, symlink loops) are collected in `skipped`
-/// instead of aborting.
+/// matching `excluded_dirs` or `excluded_patterns`, when their inherited folder
+/// state is `Excluded`, or when on another file system and `one_file_system` is
+/// set. Files outside the size, extension or date range are dropped. Unreadable
+/// files (`skip_unreadable`) and walk errors (permission denied, symlink loops)
+/// are collected in `skipped` instead of aborting.
 pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
     let patterns = PatternSet::parse(&config.excluded_patterns);
     let include_extensions: Vec<String> = config
@@ -183,6 +184,14 @@ pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
                 }
                 let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
                 if patterns.is_excluded(relative, true) {
+                    return false;
+                }
+                if folder_state_of(
+                    entry.path(),
+                    &config.folder_states,
+                    &config.reference_folders,
+                ) == FolderState::Excluded
+                {
                     return false;
                 }
                 !config.one_file_system || same_file_system(root, entry.path())
@@ -1505,6 +1514,7 @@ pub fn embed_ai_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{FolderState, FolderStateEntry};
     use crate::fingerprint::GRAY_LEN;
     use crate::probe::MediaInfo;
     use std::fs;
@@ -2381,6 +2391,20 @@ mod tests {
         write_file(&root.join("b.mp4"), b"b");
 
         let config = Config { excluded_patterns: vec!["cache".into()], ..Config::default() };
+        assert_eq!(walk_files(&root, &config), vec![root.join("b.mp4")]);
+    }
+
+    #[test]
+    fn excluded_folder_states_prune_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        fs::create_dir_all(root.join("private")).unwrap();
+        write_file(&root.join("private/a.mp4"), b"a");
+        write_file(&root.join("b.mp4"), b"b");
+        let config = Config {
+            folder_states: vec![FolderStateEntry { path: root.join("private"), state: FolderState::Excluded }],
+            ..Config::default()
+        };
         assert_eq!(walk_files(&root, &config), vec![root.join("b.mp4")]);
     }
 
