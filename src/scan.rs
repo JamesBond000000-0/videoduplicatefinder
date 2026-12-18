@@ -413,6 +413,77 @@ pub fn mtime_millis(metadata: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: FileTime,
+    last_access_time: FileTime,
+    last_write_time: FileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "GetFileInformationByHandle"]
+    fn get_file_information_by_handle(
+        file: *mut std::ffi::c_void,
+        information: *mut ByHandleFileInformation,
+    ) -> i32;
+}
+
+/// Stable identity of one file on disk: `dev:ino` on Unix, `volume:index` on
+/// Windows. Two paths that are the same file (a rename, a hard link) share it,
+/// so the cache can follow a file across renames. `None` when it cannot be read.
+pub fn file_identity(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let file = File::open(path).ok()?;
+        let mut information = ByHandleFileInformation::default();
+        // SAFETY: the handle is valid for the open file and the out-pointer
+        // points at a correctly sized, initialized struct.
+        let ok = unsafe {
+            get_file_information_by_handle(
+                file.as_raw_handle() as *mut std::ffi::c_void,
+                &mut information,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let index =
+            ((information.file_index_high as u64) << 32) | information.file_index_low as u64;
+        Some(format!("{}:{}", information.volume_serial_number, index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Cheap content identity: blake3 over the size plus head and tail 64 KiB.
 pub fn content_hash(path: &Path) -> std::io::Result<String> {
     const CHUNK: u64 = 64 * 1024;
@@ -513,8 +584,25 @@ fn sample_one(
     let path_key = path.to_string_lossy().to_string();
     let expected = expected_positions(kind, positions);
 
-    // Cache lookup, with moved-file relink when the path is unknown.
+    // Cache lookup: the path first, then a rename-aware relink by file
+    // identity, then the older content-hash relink.
     let mut cached = cache.get_file(&path_key)?;
+    let identity = file_identity(path);
+    if cached.is_none() {
+        if let Some(identity) = &identity {
+            if let Some(candidate) = cache.get_file_by_identity(identity)? {
+                if !Path::new(&candidate.path).exists() {
+                    match cache.relink(&candidate.path, &path_key) {
+                        Ok(()) => cached = cache.get_file(&path_key)?,
+                        // Another worker linked the same identity first.
+                        Err(rusqlite::Error::SqliteFailure(err, _))
+                            if err.code == rusqlite::ErrorCode::ConstraintViolation => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+        }
+    }
     if cached.is_none() {
         if let Ok(hash) = content_hash(path) {
             for candidate in cache.find_by_hash(size, &hash)? {
@@ -524,6 +612,13 @@ fn sample_one(
                     break;
                 }
             }
+        }
+    }
+    // A cache hit backfills the identity column (rows from older databases).
+    if let (Some(identity), Some(entry)) = (&identity, cached.as_mut()) {
+        if entry.identity.as_deref() != Some(identity.as_str()) {
+            cache.set_identity(&path_key, identity)?;
+            entry.identity = Some(identity.clone());
         }
     }
 
@@ -664,6 +759,7 @@ fn sample_one(
                 codec: attributes.codec.clone(),
                 fps: attributes.fps,
                 captured_millis,
+                identity: identity.clone(),
             })?;
             cache.put_samples(&path_key, &samples)?;
             let audio_fingerprint =
@@ -1572,6 +1668,38 @@ mod tests {
         assert_eq!(source.frame_calls.load(Ordering::SeqCst), frames, "relinked entry must keep analysis");
         assert!(cache.get_file(&moved.to_string_lossy()).unwrap().is_some());
         assert!(cache.get_file(&file.to_string_lossy()).unwrap().is_none());
+    }
+
+    #[test]
+    fn renamed_file_reuses_its_cache_through_identity() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let file = media.join("a.mp4");
+        write_file(&file, b"video-a");
+
+        let source = FakeSource::new(128);
+        scan(&media, &Config::default(), &mut cache, &source).unwrap();
+        let frames = source.frame_calls.load(Ordering::SeqCst);
+
+        let moved = media.join("renamed.mp4");
+        fs::rename(&file, &moved).unwrap();
+        let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
+
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(outcome.entries[0].path, moved);
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), frames, "identity must reuse the cached analysis");
+    }
+
+    #[test]
+    fn file_identity_is_stable_for_one_file_and_differs_for_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        assert_eq!(file_identity(&a), file_identity(&a));
+        assert_ne!(file_identity(&a), file_identity(&b));
     }
 
     #[test]

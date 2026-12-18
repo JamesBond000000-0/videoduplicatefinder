@@ -37,6 +37,9 @@ pub struct CachedFile {
     /// Capture time from EXIF or the container, in milliseconds since the
     /// Unix epoch.
     pub captured_millis: Option<i64>,
+    /// Stable file identity on disk (device:inode, or volume:file index), for
+    /// reusing the cache across renames.
+    pub identity: Option<String>,
 }
 
 impl CachedFile {
@@ -174,7 +177,8 @@ CREATE TABLE IF NOT EXISTS files(
     bitrate INTEGER,
     codec TEXT,
     fps REAL,
-    captured_millis INTEGER
+    captured_millis INTEGER,
+    identity TEXT
 );
 CREATE INDEX IF NOT EXISTS files_by_size ON files(size);
 CREATE INDEX IF NOT EXISTS files_by_hash ON files(content_hash);
@@ -237,7 +241,7 @@ CREATE TABLE IF NOT EXISTS ai_embeddings(
 );
 "#;
 
-const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps, captured_millis";
+const FILE_COLUMNS: &str = "path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps, captured_millis, identity";
 
 fn encode_words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
@@ -296,6 +300,7 @@ fn row_to_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFile> {
         codec: row.get(14)?,
         fps: row.get(15)?,
         captured_millis: row.get(16)?,
+        identity: row.get(17)?,
     })
 }
 
@@ -374,6 +379,7 @@ impl Cache {
             ("codec", "TEXT"),
             ("fps", "REAL"),
             ("captured_millis", "INTEGER"),
+            ("identity", "TEXT"),
         ] {
             if !has_column(&conn, "files", column)? {
                 conn.execute(
@@ -382,6 +388,9 @@ impl Cache {
                 )?;
             }
         }
+        // Indexed only after the migration: an old `files` table lacks the
+        // column while the schema batch runs.
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS files_by_identity ON files(identity)")?;
         // `pdq_samples` gained a rotation column: rebuild the table once,
         // keeping every old hash at rotation 0.
         if !has_column(&conn, "pdq_samples", "rotation")? {
@@ -429,8 +438,8 @@ impl Cache {
 
     pub fn upsert_file(&self, entry: &CachedFile) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT INTO files(path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps, captured_millis)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            "INSERT INTO files(path, size, mtime, content_hash, duration, kind, flags, audio_fp, fp_algorithm, fp_version, thumbnail_count, width, height, bitrate, codec, fps, captured_millis, identity)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(path) DO UPDATE SET
                size = excluded.size,
                mtime = excluded.mtime,
@@ -447,7 +456,8 @@ impl Cache {
                bitrate = excluded.bitrate,
                codec = excluded.codec,
                fps = excluded.fps,
-               captured_millis = excluded.captured_millis",
+               captured_millis = excluded.captured_millis,
+               identity = excluded.identity",
             rusqlite::params![
                 entry.path,
                 entry.size as i64,
@@ -466,7 +476,38 @@ impl Cache {
                 entry.codec,
                 entry.fps,
                 entry.captured_millis,
+                entry.identity,
             ],
+        )?;
+        Ok(())
+    }
+
+    /// First cached entry with this file identity: a row whose path still
+    /// exists is preferred (another hard link may share the identity), else
+    /// the first by path.
+    pub fn get_file_by_identity(&self, identity: &str) -> rusqlite::Result<Option<CachedFile>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {FILE_COLUMNS} FROM files WHERE identity = ?1 ORDER BY path"
+        ))?;
+        let rows = stmt.query_map([identity], row_to_file)?;
+        let mut first = None;
+        for row in rows {
+            let entry = row?;
+            if Path::new(&entry.path).exists() {
+                return Ok(Some(entry));
+            }
+            if first.is_none() {
+                first = Some(entry);
+            }
+        }
+        Ok(first)
+    }
+
+    /// Stores just the file identity of a path (backfill for cache hits).
+    pub fn set_identity(&self, path: &str, identity: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE files SET identity = ?2 WHERE path = ?1",
+            rusqlite::params![path, identity],
         )?;
         Ok(())
     }
@@ -957,6 +998,7 @@ mod tests {
             codec: None,
             fps: None,
             captured_millis: None,
+            identity: None,
         }
     }
 
@@ -1085,6 +1127,17 @@ mod tests {
         assert_eq!(cache.get_file("old.mp4").unwrap(), None);
         assert_eq!(cache.get_file("new.mp4").unwrap().unwrap().size, 10);
         assert_eq!(cache.get_samples("new.mp4").unwrap(), vec![sample(0.5, 7, 42)]);
+    }
+
+    #[test]
+    fn identity_roundtrips_and_is_queryable() {
+        let (_dir, cache) = temp_cache();
+        let entry = CachedFile { identity: Some("1:42".into()), ..file("a.mp4", 10, 1, None) };
+        cache.upsert_file(&entry).unwrap();
+        assert_eq!(cache.get_file_by_identity("1:42").unwrap(), Some(entry));
+        assert_eq!(cache.get_file_by_identity("9:9").unwrap(), None);
+        cache.set_identity("a.mp4", "2:7").unwrap();
+        assert_eq!(cache.get_file("a.mp4").unwrap().unwrap().identity.as_deref(), Some("2:7"));
     }
 
     #[test]
