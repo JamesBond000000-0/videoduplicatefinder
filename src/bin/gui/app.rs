@@ -107,6 +107,13 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|token| token.load(Ordering::SeqCst))
 }
 
+/// The cancelled flag of a finished scan: true when a phase stopped early or
+/// when the token was set while a phase that cannot observe it was running
+/// (PDQ grouping, partial matching). Such a scan is partial and is discarded.
+fn final_cancelled(cancelled: bool, cancel: Option<&AtomicBool>) -> bool {
+    cancelled || is_cancelled(cancel)
+}
+
 /// Intent-based scan presets, mirroring VDF's profile cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Profile {
@@ -950,13 +957,14 @@ impl GuiApp {
                             &tx,
                             Some(cancel.as_ref()),
                         );
-                        cancelled = is_cancelled(Some(cancel.as_ref()));
                     }
                     if !cancelled && config.enable_partial_clip_detection {
                         send_stage(&tx, ScanStage::Partial, 0, outcome.entries.len());
                         partial_groups = find_partial_clips(&outcome.entries, &config, &source);
-                        cancelled = is_cancelled(Some(cancel.as_ref()));
                     }
+                    // Grouping and partial matching cannot observe the token:
+                    // a Cancel pressed during them is only seen here.
+                    cancelled = final_cancelled(cancelled, Some(cancel.as_ref()));
                 }
                 Ok(ScanPayload {
                     entries: outcome.entries,
@@ -2680,5 +2688,19 @@ mod tests {
         assert_eq!(stage_label(ScanStage::Sampling), "Scanning");
         assert_eq!(stage_label(ScanStage::Pdq), "PDQ");
         assert_eq!(stage_label(ScanStage::Ai), "AI matching");
+    }
+
+    #[test]
+    fn a_cancel_during_pdq_grouping_discards_the_payload() {
+        let cancel = AtomicBool::new(true);
+        // PDQ grouping cannot see the token, so the worker still has
+        // `cancelled = false` afterwards; the final check must catch it.
+        assert!(final_cancelled(false, Some(&cancel)));
+        assert!(!should_replace_results(final_cancelled(false, Some(&cancel))));
+        // Nothing cancelled: the payload is applied.
+        assert!(!final_cancelled(false, None));
+        assert!(should_replace_results(final_cancelled(false, None)));
+        // A phase that already stopped early stays cancelled.
+        assert!(final_cancelled(true, None));
     }
 }
