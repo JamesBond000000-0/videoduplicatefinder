@@ -975,7 +975,7 @@ pub fn scan_roots(
 }
 
 /// [`scan_roots`] with a cancellation token and a progress callback.
-fn scan_roots_with_control(
+pub fn scan_roots_with_control(
     roots: &[PathBuf],
     config: &Config,
     cache: &mut Cache,
@@ -1583,6 +1583,20 @@ pub fn embed_ai_frames(
     source: &dyn FrameSource,
     embedder: &mut crate::ai_onnx::OnnxEmbedder,
 ) -> anyhow::Result<(AiEmbeddings, Vec<(PathBuf, String)>)> {
+    embed_ai_frames_with_control(entries, config, cache, source, embedder, None)
+}
+
+/// Like [`embed_ai_frames`], but stops before the next entry once `cancel` is
+/// set (the entry in flight finishes). Entries embedded so far are returned.
+#[cfg(feature = "onnx")]
+pub fn embed_ai_frames_with_control(
+    entries: &[ScannedEntry],
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+    embedder: &mut crate::ai_onnx::OnnxEmbedder,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<(AiEmbeddings, Vec<(PathBuf, String)>)> {
     let positions = sample_positions(config.thumbnail_count);
     let size = embedder.input_side();
     let model_id = embedder.model_id().to_string();
@@ -1590,6 +1604,9 @@ pub fn embed_ai_frames(
     let mut errors: Vec<(PathBuf, String)> = Vec::new();
 
     for entry in entries {
+        if cancelled(cancel) {
+            break;
+        }
         if entry.kind != EntryKind::Video || entry.too_dark {
             continue;
         }
