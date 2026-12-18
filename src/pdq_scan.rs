@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use crate::cache::{decide, Cache, CacheDecision, CachedFile, PdqFileState};
 use crate::compare::duration_matches;
@@ -12,7 +13,10 @@ use crate::group::{connected_components, daisy_chain_split};
 use crate::pdq::{pdq_hash, PdqHash};
 use crate::probe::EntryKind;
 use crate::sample::FrameSource;
-use crate::scan::{content_hash, file_kind, mtime_millis, walk_roots, NearDuplicateGroup};
+use crate::scan::{
+    content_hash, file_kind, mtime_millis, walk_roots, NearDuplicateGroup, ScanControl,
+    ScanProgress, ScanStage,
+};
 
 const MATRIX_BUDGET_BYTES: u64 = 1 << 30;
 
@@ -35,6 +39,8 @@ pub struct PdqEntry {
 pub struct PdqOutcome {
     pub entries: Vec<PdqEntry>,
     pub errors: Vec<(PathBuf, String)>,
+    /// True when the pass stopped early because its cancellation token was set.
+    pub cancelled: bool,
 }
 
 /// Views a cached PDQ row through the shared cache-decision logic.
@@ -96,14 +102,42 @@ pub fn scan_pdq_collect(
     cache: &mut Cache,
     source: &dyn FrameSource,
 ) -> anyhow::Result<PdqOutcome> {
+    scan_pdq_collect_with_control(root, config, cache, source, &ScanControl::default())
+}
+
+/// Like [`scan_pdq_collect`], with a cancellation token and a progress
+/// callback. Cancellation is checked before each file, so the file in flight
+/// finishes; [`PdqOutcome::cancelled`] records whether the token was set.
+pub fn scan_pdq_collect_with_control(
+    root: &Path,
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+    control: &ScanControl<'_>,
+) -> anyhow::Result<PdqOutcome> {
     let positions = sample_positions(config.thumbnail_count);
     let expected: Vec<f64> = positions.iter().map(|&p| p as f64).collect();
     let rotations_enabled = config.compare_rotated;
     let mut outcome = PdqOutcome::default();
     let walk = walk_roots(&[root.to_path_buf()], config);
     outcome.errors.extend(walk.skipped);
+    let total = walk.files.len();
+    let mut done = 0usize;
+    let is_cancelled = || control.cancel.is_some_and(|token| token.load(Ordering::SeqCst));
 
     for path in walk.files {
+        if is_cancelled() {
+            outcome.cancelled = true;
+            break;
+        }
+        done += 1;
+        if let Some(on_progress) = control.on_progress {
+            on_progress(ScanProgress {
+                done,
+                total,
+                stage: ScanStage::Pdq,
+            });
+        }
         if file_kind(&path, false) != Some(EntryKind::Video) {
             continue;
         }
@@ -251,6 +285,7 @@ pub fn scan_pdq_collect(
             }
         }
     }
+    outcome.cancelled |= is_cancelled();
     outcome.entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(outcome)
 }
@@ -629,5 +664,21 @@ mod tests {
             groups[0].paths,
             vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")]
         );
+    }
+
+    #[test]
+    fn pdq_control_cancel_skips_the_remaining_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        std::fs::write(media.join("a.mp4"), b"a").unwrap();
+        std::fs::write(media.join("b.mp4"), b"b").unwrap();
+        let mut cache = Cache::open(&dir.path().join("cache.db")).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let control = ScanControl { cancel: Some(&cancel), on_progress: None };
+
+        let outcome = scan_pdq_collect_with_control(&media, &Config::default(), &mut cache, &FakePdqSource::new(), &control).unwrap();
+        assert!(outcome.entries.is_empty());
+        assert_eq!(outcome.cancelled, true);
     }
 }

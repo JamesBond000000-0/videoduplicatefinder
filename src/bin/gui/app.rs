@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -14,7 +16,7 @@ use crate::state::SelectionUndoStack;
 use videoduplicate::actions::{self, ActionPlan, FileAction};
 use videoduplicate::cache::Cache;
 use videoduplicate::config::{Config, FingerprintKind, FolderState, FolderStateEntry};
-use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect};
+use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect_with_control};
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
 use videoduplicate::quarantine::{
     append_move_log, replace_with_hardlink, replace_with_hardlink_force, undo_move, MoveRecord,
@@ -23,8 +25,8 @@ use videoduplicate::quarantine::{
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    find_partial_clips, media_facts, mtime_millis, scan_roots, BrokenMedia, NearDuplicateGroup,
-    PartialClipGroup, ScannedEntry,
+    find_partial_clips, media_facts, mtime_millis, scan_roots_with_control, BrokenMedia,
+    NearDuplicateGroup, PartialClipGroup, ScanControl, ScanProgress, ScanStage, ScannedEntry,
 };
 #[cfg(feature = "onnx")]
 use videoduplicate::scan::compare_entries_with_ai;
@@ -50,6 +52,59 @@ struct ScanPayload {
     aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
     /// PDQ skips, collapsed into one status-line suffix.
     note: Option<String>,
+    /// True when the scan stopped early because Cancel was pressed: the
+    /// results are partial and must not replace the previous ones.
+    cancelled: bool,
+}
+
+/// One message from the scan worker to the UI thread.
+enum ScanMessage {
+    Progress {
+        done: usize,
+        total: usize,
+        stage: &'static str,
+    },
+    Finished(Result<ScanPayload, String>),
+}
+
+/// Human-readable label of a scan pass, shown in the progress bar.
+pub fn stage_label(stage: ScanStage) -> &'static str {
+    match stage {
+        ScanStage::Sampling => "Scanning",
+        ScanStage::Pdq => "PDQ",
+        ScanStage::Ai => "AI matching",
+        ScanStage::Partial => "Partial matching",
+        ScanStage::Comparing => "Comparing",
+    }
+}
+
+/// Progress bar fill for `done` out of `total`, clamped to `0..=1`; an empty
+/// pass is 0, not a division by zero.
+pub fn progress_fraction(done: usize, total: usize) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    (done as f32 / total as f32).clamp(0.0, 1.0)
+}
+
+/// Whether a finished scan may replace the shown results: a cancelled scan is
+/// partial, so the previous results stay.
+pub fn should_replace_results(outcome_cancelled: bool) -> bool {
+    !outcome_cancelled
+}
+
+/// Sends one stage boundary to the UI thread; a closed channel is ignored
+/// because the worker is about to stop anyway.
+fn send_stage(tx: &Sender<ScanMessage>, stage: ScanStage, done: usize, total: usize) {
+    let _ = tx.send(ScanMessage::Progress {
+        done,
+        total,
+        stage: stage_label(stage),
+    });
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|token| token.load(Ordering::SeqCst))
 }
 
 /// Intent-based scan presets, mirroring VDF's profile cards.
@@ -164,6 +219,7 @@ fn ai_embeddings_for(
     entries: &[ScannedEntry],
     cache: &mut Cache,
     source: &CliFfmpeg,
+    cancel: Option<&AtomicBool>,
 ) -> (Option<videoduplicate::scan::AiEmbeddings>, Option<String>) {
     let model_path = Path::new(AI_MODEL_PATH);
     let mut embedder = match videoduplicate::ai_onnx::OnnxEmbedder::with_spec(
@@ -178,15 +234,23 @@ fn ai_embeddings_for(
             )
         }
     };
-    match videoduplicate::scan::embed_ai_frames(entries, config, cache, source, &mut embedder) {
+    match videoduplicate::scan::embed_ai_frames_with_control(
+        entries,
+        config,
+        cache,
+        source,
+        &mut embedder,
+        cancel,
+    ) {
         Ok((embeddings, _errors)) => (Some(embeddings), None),
         Err(err) => (None, Some(format!("{err:#}"))),
     }
 }
 
 /// Groups entries with the pair comparator, adding whole-video AI pairs when
-/// this ONNX build has the pass enabled. Returns the groups plus an optional
-/// status note about the AI pass.
+/// this ONNX build has the pass enabled. Reports the AI and comparison stages
+/// to the UI; returns no groups when the scan was cancelled during the AI
+/// pass. The second value is an optional status note about the AI pass.
 #[cfg_attr(not(feature = "onnx"), allow(unused_variables))]
 fn compare_entries_for_gui(
     entries: &[ScannedEntry],
@@ -194,14 +258,21 @@ fn compare_entries_for_gui(
     pair_allowed: impl Fn(&Path, &Path) -> bool,
     cache: &mut Cache,
     source: &CliFfmpeg,
+    progress: &Sender<ScanMessage>,
+    cancel: Option<&AtomicBool>,
 ) -> (Vec<NearDuplicateGroup>, Option<String>) {
     #[cfg(feature = "onnx")]
     {
         let (ai, failure) = if config.enable_ai_similarity {
-            ai_embeddings_for(config, entries, cache, source)
+            send_stage(progress, ScanStage::Ai, 0, entries.len());
+            ai_embeddings_for(config, entries, cache, source, cancel)
         } else {
             (None, None)
         };
+        if is_cancelled(cancel) {
+            return (Vec::new(), None);
+        }
+        send_stage(progress, ScanStage::Comparing, 0, entries.len());
         (
             compare_entries_with_ai(entries, config, pair_allowed, ai.as_ref()),
             ai_status_note(config, failure.as_deref()),
@@ -209,6 +280,7 @@ fn compare_entries_for_gui(
     }
     #[cfg(not(feature = "onnx"))]
     {
+        send_stage(progress, ScanStage::Comparing, 0, entries.len());
         (compare_entries_with(entries, config, pair_allowed), None)
     }
 }
@@ -568,7 +640,11 @@ pub struct GuiApp {
     /// up before the first save overwrites it.
     preserve_settings_file: bool,
     pub(crate) scanning: bool,
-    scan_rx: Option<Receiver<Result<ScanPayload, String>>>,
+    scan_rx: Option<Receiver<ScanMessage>>,
+    /// Token the toolbar's Cancel button sets; the scan worker checks it.
+    cancel_flag: Option<Arc<AtomicBool>>,
+    /// Latest progress report: done, total and stage label.
+    scan_progress: Option<(usize, usize, &'static str)>,
     confirm_move: bool,
     pub(crate) last_moves: Vec<MoveRecord>,
     pub(crate) pending_hardlink: Option<(PathBuf, PathBuf)>,
@@ -693,6 +769,8 @@ impl GuiApp {
             preserve_settings_file: preserve_file,
             scanning: false,
             scan_rx: None,
+            cancel_flag: None,
+            scan_progress: None,
             confirm_move: false,
             last_moves: Vec::new(),
             pending_hardlink: None,
@@ -791,6 +869,9 @@ impl GuiApp {
         let db = self.db.clone();
         let (tx, rx) = mpsc::channel();
         self.scan_rx = Some(rx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel.clone());
+        self.scan_progress = None;
         self.scanning = true;
         self.status = "Scanning...".to_string();
 
@@ -802,48 +883,81 @@ impl GuiApp {
                         "Cannot open the cache database: {err}. Check that the file is writable."
                     )
                 })?;
-                let outcome = scan_roots(&roots, &config, &mut cache, &source)
+                let progress_tx = tx.clone();
+                let on_progress = move |progress: ScanProgress| {
+                    let _ = progress_tx.send(ScanMessage::Progress {
+                        done: progress.done,
+                        total: progress.total,
+                        stage: stage_label(progress.stage),
+                    });
+                };
+                let control = ScanControl {
+                    cancel: Some(cancel.as_ref()),
+                    on_progress: Some(&on_progress),
+                };
+                let outcome = scan_roots_with_control(&roots, &config, &mut cache, &source, &control)
                     .map_err(|err| format!("Scan failed: {err:#}. Check the folder and try again."))?;
-                // Thumbnails of vanished or changed files can never be reused:
-                // drop them so the SQLite cache does not grow without bound.
-                let _ = cache.prune_thumbnails();
-                // Pairs the user marked as "not a duplicate" never group again.
-                let ignored: std::collections::HashSet<(String, String)> = cache
-                    .ignored_pairs()
-                    .map(|pairs| pairs.into_iter().collect())
-                    .unwrap_or_default();
-                let reference_folders = config.reference_folders.clone();
-                let folder_states = config.folder_states.clone();
-                let pair_allowed = pair_filter(&ignored, &folder_states, &reference_folders);
-                // PDQ has its own grouping pipeline: its groups replace the
-                // pair-comparison ones. The normal entries stay, so metadata and
-                // keeper lookups still work. Both pipelines share the pair
-                // filter, so ignored pairs and two-master pairs never group.
-                let (groups, note) = if config.fingerprint == FingerprintKind::PDQ {
-                    let mut pdq_entries = Vec::new();
-                    let mut pdq_errors = Vec::new();
-                    for root in &roots {
-                        let pdq = scan_pdq_collect(root, &config, &mut cache, &source)
+                let mut cancelled = outcome.cancelled;
+                let mut groups = Vec::new();
+                let mut partial_groups = Vec::new();
+                let mut note = None;
+                if !cancelled {
+                    // Thumbnails of vanished or changed files can never be reused:
+                    // drop them so the SQLite cache does not grow without bound.
+                    let _ = cache.prune_thumbnails();
+                    // Pairs the user marked as "not a duplicate" never group again.
+                    let ignored: std::collections::HashSet<(String, String)> = cache
+                        .ignored_pairs()
+                        .map(|pairs| pairs.into_iter().collect())
+                        .unwrap_or_default();
+                    let reference_folders = config.reference_folders.clone();
+                    let folder_states = config.folder_states.clone();
+                    let pair_allowed = pair_filter(&ignored, &folder_states, &reference_folders);
+                    // PDQ has its own grouping pipeline: its groups replace the
+                    // pair-comparison ones. The normal entries stay, so metadata and
+                    // keeper lookups still work. Both pipelines share the pair
+                    // filter, so ignored pairs and two-master pairs never group.
+                    if config.fingerprint == FingerprintKind::PDQ {
+                        let mut pdq_entries = Vec::new();
+                        let mut pdq_errors = Vec::new();
+                        for root in &roots {
+                            if is_cancelled(Some(cancel.as_ref())) {
+                                cancelled = true;
+                                break;
+                            }
+                            let pdq = scan_pdq_collect_with_control(
+                                root, &config, &mut cache, &source, &control,
+                            )
                             .map_err(|err| format!("PDQ scan failed: {err:#}"))?;
-                        pdq_entries.extend(pdq.entries);
-                        pdq_errors.extend(pdq.errors);
+                            pdq_entries.extend(pdq.entries);
+                            pdq_errors.extend(pdq.errors);
+                            if pdq.cancelled {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                        if !cancelled {
+                            groups = compare_pdq_entries_with(&pdq_entries, &config, pair_allowed);
+                            note = pdq_note(&pdq_errors);
+                        }
+                    } else {
+                        (groups, note) = compare_entries_for_gui(
+                            &outcome.entries,
+                            &config,
+                            pair_allowed,
+                            &mut cache,
+                            &source,
+                            &tx,
+                            Some(cancel.as_ref()),
+                        );
+                        cancelled = is_cancelled(Some(cancel.as_ref()));
                     }
-                    let groups = compare_pdq_entries_with(&pdq_entries, &config, pair_allowed);
-                    (groups, pdq_note(&pdq_errors))
-                } else {
-                    compare_entries_for_gui(
-                        &outcome.entries,
-                        &config,
-                        pair_allowed,
-                        &mut cache,
-                        &source,
-                    )
-                };
-                let partial_groups = if config.enable_partial_clip_detection {
-                    find_partial_clips(&outcome.entries, &config, &source)
-                } else {
-                    Vec::new()
-                };
+                    if !cancelled && config.enable_partial_clip_detection {
+                        send_stage(&tx, ScanStage::Partial, 0, outcome.entries.len());
+                        partial_groups = find_partial_clips(&outcome.entries, &config, &source);
+                        cancelled = is_cancelled(Some(cancel.as_ref()));
+                    }
+                }
                 Ok(ScanPayload {
                     entries: outcome.entries,
                     groups,
@@ -851,76 +965,113 @@ impl GuiApp {
                     broken: outcome.broken,
                     aliases: outcome.aliases,
                     note,
+                    cancelled,
                 })
             })();
-            let _ = tx.send(result);
+            let _ = tx.send(ScanMessage::Finished(result));
         });
     }
 
+    /// Resets the scan worker state after it finished or went away.
+    fn finish_scan(&mut self) {
+        self.scanning = false;
+        self.scan_rx = None;
+        self.cancel_flag = None;
+        self.scan_progress = None;
+    }
+
+    /// Drains the scan worker's messages: progress updates the bar, a finished
+    /// scan either replaces the results or, when cancelled, keeps the previous
+    /// ones and says so.
     fn poll_scan(&mut self) {
-        let Some(rx) = &self.scan_rx else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(Ok(payload)) => {
-                let ScanPayload {
-                    entries,
-                    groups,
-                    partial_groups,
-                    broken,
-                    aliases,
-                    note,
-                } = payload;
-                let mut status = format!(
-                    "{}, {}, {}",
-                    files(entries.len()),
-                    count_noun(groups.len(), "duplicate group", "duplicate groups"),
-                    count_noun(
-                        partial_groups.len(),
-                        "partial clip group",
-                        "partial clip groups"
-                    )
-                );
-                if let Some(note) = note {
-                    status.push_str("; ");
-                    status.push_str(&note);
+        let mut finished = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.scan_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ScanMessage::Progress {
+                        done,
+                        total,
+                        stage,
+                    }) => {
+                        self.scan_progress = Some((done, total, stage));
+                    }
+                    Ok(ScanMessage::Finished(result)) => {
+                        finished = Some(result);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
-                self.status = status;
-                self.entries = entries;
-                self.groups = groups;
-                self.partial_groups = partial_groups;
-                self.broken_media = broken;
-                self.aliases = aliases;
-                self.forget_thumbnails();
-                self.selected
-                    .retain(|path| self.entries.iter().any(|entry| &entry.path == path));
-                // The selection was reset wholesale: old snapshots would
-                // restore paths from a previous scan.
-                self.selection_undo.clear();
-                // A rescan may reorder or drop groups: keeper overrides only
-                // survive while their path is still a member of their group.
-                self.keepers.retain(|index, path| {
-                    self.groups
-                        .get(*index)
-                        .is_some_and(|group| group.paths.contains(path))
-                });
-                self.clamp_focused_group();
-                self.keeper_memo.invalidate();
-                self.scanning = false;
-                self.scan_rx = None;
-            }
-            Ok(Err(err)) => {
-                self.status = err;
-                self.scanning = false;
-                self.scan_rx = None;
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                self.status = "Scan worker stopped unexpectedly. Press Scan to retry.".to_string();
-                self.scanning = false;
-                self.scan_rx = None;
             }
         }
+        if disconnected {
+            self.status = "Scan worker stopped unexpectedly. Press Scan to retry.".to_string();
+            self.finish_scan();
+            return;
+        }
+        let Some(result) = finished else {
+            return;
+        };
+        self.finish_scan();
+        let payload = match result {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.status = err;
+                return;
+            }
+        };
+        if !should_replace_results(payload.cancelled) {
+            self.status = "Scan cancelled".to_string();
+            return;
+        }
+        let ScanPayload {
+            entries,
+            groups,
+            partial_groups,
+            broken,
+            aliases,
+            note,
+            ..
+        } = payload;
+        let mut status = format!(
+            "{}, {}, {}",
+            files(entries.len()),
+            count_noun(groups.len(), "duplicate group", "duplicate groups"),
+            count_noun(
+                partial_groups.len(),
+                "partial clip group",
+                "partial clip groups"
+            )
+        );
+        if let Some(note) = note {
+            status.push_str("; ");
+            status.push_str(&note);
+        }
+        self.status = status;
+        self.entries = entries;
+        self.groups = groups;
+        self.partial_groups = partial_groups;
+        self.broken_media = broken;
+        self.aliases = aliases;
+        self.forget_thumbnails();
+        self.selected
+            .retain(|path| self.entries.iter().any(|entry| &entry.path == path));
+        // The selection was reset wholesale: old snapshots would
+        // restore paths from a previous scan.
+        self.selection_undo.clear();
+        // A rescan may reorder or drop groups: keeper overrides only
+        // survive while their path is still a member of their group.
+        self.keepers.retain(|index, path| {
+            self.groups
+                .get(*index)
+                .is_some_and(|group| group.paths.contains(path))
+        });
+        self.clamp_focused_group();
+        self.keeper_memo.invalidate();
     }
 
     /// Starts the thumbnail worker on first use; one thread serves the app
@@ -1781,6 +1932,19 @@ impl eframe::App for GuiApp {
             {
                 self.start_scan();
             }
+            if self.scanning {
+                let (done, total, stage) = self.scan_progress.unwrap_or((0, 0, "Scanning"));
+                ui.add(
+                    egui::ProgressBar::new(progress_fraction(done, total))
+                        .desired_width(180.0)
+                        .text(format!("{stage} {done}/{total}")),
+                );
+                if ui.button("Cancel").clicked() {
+                    if let Some(cancel) = &self.cancel_flag {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
             let mut chosen = self.profile;
             egui::ComboBox::from_label("Profile")
                 .selected_text(self.profile.label())
@@ -2496,5 +2660,25 @@ mod tests {
                 record.moved.display()
             );
         }
+    }
+
+    #[test]
+    fn progress_fraction_is_clamped() {
+        assert_eq!(progress_fraction(0, 0), 0.0);
+        assert_eq!(progress_fraction(5, 10), 0.5);
+        assert_eq!(progress_fraction(20, 10), 1.0);
+    }
+
+    #[test]
+    fn cancelled_scans_keep_the_previous_results() {
+        assert!(should_replace_results(false));
+        assert!(!should_replace_results(true));
+    }
+
+    #[test]
+    fn stage_labels_are_human_readable() {
+        assert_eq!(stage_label(ScanStage::Sampling), "Scanning");
+        assert_eq!(stage_label(ScanStage::Pdq), "PDQ");
+        assert_eq!(stage_label(ScanStage::Ai), "AI matching");
     }
 }
