@@ -103,6 +103,7 @@
 - 2026-12-17 の波: M1-5(dry-run操作計画), M1-8(JSON/CSVレポート), M2-1(PDQ 256bit), M2-4(デバイス考慮の並列スキャン), M2-12(0/90/180/270回転), M2-10のCLI公開(cache prune/clear/vacuum), M3-18のゴミ箱/完全削除(dry-run既定), M4-4の一部(サイズ範囲・除外パターン・深さ・隠しディレクトリ), 視覚指紋の選択(Gray/pHash/AHash/DHash/WHash/PDQ)+GUI設定行
 - 2026-12-18 の波: 比較解像度・ハッシュビット長・許容度プリセット, AI全体類似(埋め込みキャッシュ), カスタムONNXモデル仕様, 音楽モード(タグ+音声内容), あいまいファイル名, フォルダダイジェスト, 全形式exact, lint(badlinks/空ファイル/空フォルダ/nonstripped/uid-gid), EXIF撮影日+creation_time, 権限一致ハードリンク, PDQ回転, 壊れたメディア検証, 評価ハーネス(mAP/NDCG/Jaccard)
 - 2026-12-18 の波(走査): gitignore風パターン, マルチルート走査, originals 保護, `--files-from`(stdin), シンボリックリンク追従方針, one-file-system, 日付/拡張子/読み取り不可フィルタ, GUIの複数ルート入力とoriginalsチップ
+- 2026-12-18 の波(データモデル): identityキーのキャッシュ, tombstone, DB全体照合(`--against-db`), `cache list/search/tombstone/ignored` CLI, フォルダ状態の継承(Reference/Excluded/Normal), xattrチェックサム(Unix)
 
 未完了(次):
 - M2-10のinodeキー化、M3-14(ドライブ別進捗+一時停止/再開)、M4-6評価ハーネス
