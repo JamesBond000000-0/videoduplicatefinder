@@ -4,6 +4,7 @@ pub mod ai;
 pub mod ai_onnx;
 pub mod audio;
 pub mod cache;
+pub mod checksum;
 pub mod compare;
 pub mod confidence;
 pub mod config;

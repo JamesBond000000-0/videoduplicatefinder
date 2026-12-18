@@ -516,6 +516,22 @@ pub fn content_hash(path: &Path) -> std::io::Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Like [`content_hash`], but reuses a hash stored in the file's xattr when
+/// the stored size and mtime still match. Off Unix nothing is stored, so it
+/// is exactly [`content_hash`].
+pub fn content_hash_cached(path: &Path) -> std::io::Result<String> {
+    let metadata = std::fs::metadata(path)?;
+    let (size, mtime) = (metadata.len(), mtime_millis(&metadata));
+    if let Some((stored_size, stored_mtime, hash)) = crate::checksum::read_checksum(path) {
+        if stored_size == size && stored_mtime == mtime {
+            return Ok(hash);
+        }
+    }
+    let hash = content_hash(path)?;
+    crate::checksum::write_checksum(path, size, mtime, &hash);
+    Ok(hash)
+}
+
 fn expected_positions(kind: EntryKind, positions: &[f32]) -> Vec<f64> {
     match kind {
         EntryKind::Image => vec![0.0],
@@ -613,7 +629,7 @@ fn sample_one(
         }
     }
     if cached.is_none() {
-        if let Ok(hash) = content_hash(path) {
+        if let Ok(hash) = content_hash_cached(path) {
             for candidate in cache.find_by_hash(size, &hash)? {
                 if !Path::new(&candidate.path).exists() {
                     cache.relink(&candidate.path, &path_key)?;
@@ -631,7 +647,7 @@ fn sample_one(
         }
     }
 
-    let decision = decide(cached.as_ref(), size, mtime, || content_hash(path).ok());
+    let decision = decide(cached.as_ref(), size, mtime, || content_hash_cached(path).ok());
     let samples_compatible = match &cached {
         Some(entry) => {
             let samples = cache.get_samples(&path_key)?;
@@ -754,7 +770,7 @@ fn sample_one(
                 path: path_key.clone(),
                 size,
                 mtime,
-                content_hash: content_hash(path).ok(),
+                content_hash: content_hash_cached(path).ok(),
                 duration,
                 kind,
                 flags,
@@ -1809,6 +1825,50 @@ mod tests {
         write_file(&file, b"video-CHANGED");
         scan(&media, &Config::default(), &mut cache, &source).unwrap();
         assert!(source.frame_calls.load(Ordering::SeqCst) > frames, "changed content must resample");
+    }
+
+    #[test]
+    fn content_hash_cached_matches_content_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mp4");
+        write_file(&file, b"video-a");
+        assert_eq!(
+            content_hash_cached(&file).unwrap(),
+            content_hash(&file).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checksum_xattr_short_circuits_content_hashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mp4");
+        write_file(&file, b"video-a");
+        let meta = fs::metadata(&file).unwrap();
+        let hash = content_hash(&file).unwrap();
+        crate::checksum::write_checksum(&file, meta.len(), mtime_millis(&meta), &hash);
+        assert_eq!(content_hash_cached(&file).unwrap(), hash);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checksum_xattr_is_written_on_a_miss_and_trusted_on_a_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mp4");
+        write_file(&file, b"video-a");
+        let meta = fs::metadata(&file).unwrap();
+        let (size, mtime) = (meta.len(), mtime_millis(&meta));
+
+        let hash = content_hash_cached(&file).unwrap();
+        assert_eq!(hash, content_hash(&file).unwrap());
+        assert_eq!(
+            crate::checksum::read_checksum(&file),
+            Some((size, mtime, hash))
+        );
+
+        // A stored value matching size and mtime is trusted without hashing.
+        crate::checksum::write_checksum(&file, size, mtime, "deadbeef");
+        assert_eq!(content_hash_cached(&file).unwrap(), "deadbeef");
     }
 
     #[test]
