@@ -104,6 +104,7 @@
 - 2026-12-18 の波: 比較解像度・ハッシュビット長・許容度プリセット, AI全体類似(埋め込みキャッシュ), カスタムONNXモデル仕様, 音楽モード(タグ+音声内容), あいまいファイル名, フォルダダイジェスト, 全形式exact, lint(badlinks/空ファイル/空フォルダ/nonstripped/uid-gid), EXIF撮影日+creation_time, 権限一致ハードリンク, PDQ回転, 壊れたメディア検証, 評価ハーネス(mAP/NDCG/Jaccard)
 - 2026-12-18 の波(走査): gitignore風パターン, マルチルート走査, originals 保護, `--files-from`(stdin), シンボリックリンク追従方針, one-file-system, 日付/拡張子/読み取り不可フィルタ, GUIの複数ルート入力とoriginalsチップ
 - 2026-12-18 の波(データモデル): identityキーのキャッシュ, tombstone, DB全体照合(`--against-db`), `cache list/search/tombstone/ignored` CLI, フォルダ状態の継承(Reference/Excluded/Normal), xattrチェックサム(Unix)
+- 2026-12-18 の波(GUI): スキャン進捗バーとキャンセル, Config全項目の設定UI化(下書き付き), 品質基準の並べ替え/有効化エディタ
 
 未完了(次):
 - M2-10のinodeキー化、M3-14(ドライブ別進捗+一時停止/再開)、M4-6評価ハーネス
