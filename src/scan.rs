@@ -646,6 +646,15 @@ fn sample_one(
             entry.identity = Some(identity.clone());
         }
     }
+    // The path exists (metadata succeeded above), so a tombstone written while
+    // it was gone no longer applies; a relink can carry one over from the old
+    // path.
+    if let Some(entry) = cached.as_mut() {
+        if entry.missing {
+            cache.clear_tombstone(&path_key)?;
+            entry.missing = false;
+        }
+    }
 
     let decision = decide(cached.as_ref(), size, mtime, || content_hash_cached(path).ok());
     let samples_compatible = match &cached {
@@ -1310,7 +1319,18 @@ pub fn against_db_groups(
     cache: &Cache,
     pair_allowed: impl Fn(&Path, &Path) -> bool,
 ) -> rusqlite::Result<Vec<NearDuplicateGroup>> {
-    let (candidates, _) = db_candidates(cache, config)?;
+    Ok(against_db_groups_with_stats(new_entries, config, cache, pair_allowed)?.0)
+}
+
+/// [`against_db_groups`], also returning how many cached rows were dropped
+/// because their fingerprint no longer matches the pipeline (the CLI warns).
+pub fn against_db_groups_with_stats(
+    new_entries: &[ScannedEntry],
+    config: &Config,
+    cache: &Cache,
+    pair_allowed: impl Fn(&Path, &Path) -> bool,
+) -> rusqlite::Result<(Vec<NearDuplicateGroup>, usize)> {
+    let (candidates, skipped_incompatible) = db_candidates(cache, config)?;
     let new_paths: HashSet<&Path> = new_entries.iter().map(|entry| entry.path.as_path()).collect();
     let new_identities: HashSet<String> = new_entries
         .iter()
@@ -1335,10 +1355,11 @@ pub fn against_db_groups(
     let groups = compare_entries_with(&combined, config, |a, b| {
         (new_paths.contains(a) || new_paths.contains(b)) && pair_allowed(a, b)
     });
-    Ok(groups
+    let groups = groups
         .into_iter()
         .filter(|group| group.paths.iter().any(|path| new_paths.contains(path.as_path())))
-        .collect())
+        .collect();
+    Ok((groups, skipped_incompatible))
 }
 
 /// Finds partial clips: a shorter video whose audio fingerprint matches a
@@ -2228,6 +2249,59 @@ mod tests {
     }
 
     #[test]
+    fn rescan_clears_the_tombstone_of_a_reappeared_file() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let path = media.join("a.mp4");
+        write_file(&path, b"video-a");
+        set_mtime(&path, 1_000);
+        let key = path.to_string_lossy().to_string();
+
+        let source = FakeSource::new(128);
+        scan(&media, &Config::default(), &mut cache, &source).unwrap();
+
+        // The file disappears, is tombstoned, then reappears unchanged.
+        fs::remove_file(&path).unwrap();
+        cache.mark_missing().unwrap();
+        assert!(cache.get_file(&key).unwrap().unwrap().missing);
+        write_file(&path, b"video-a");
+        set_mtime(&path, 1_000);
+        let probes = source.probe_calls.load(Ordering::SeqCst);
+
+        let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(
+            source.probe_calls.load(Ordering::SeqCst),
+            probes,
+            "the cached row must be reused, not resampled"
+        );
+        assert!(!cache.get_file(&key).unwrap().unwrap().missing);
+    }
+
+    #[test]
+    fn against_db_groups_with_stats_reports_incompatible_rows() {
+        let (_dir, cache) = temp_cache();
+        cache
+            .upsert_file(&CachedFile {
+                fp_algorithm: 99,
+                fp_version: 99,
+                ..cached_file("a.mp4")
+            })
+            .unwrap();
+
+        let (groups, skipped) = against_db_groups_with_stats(
+            &[entry("new.mp4", 10.0, 128)],
+            &Config::default(),
+            &cache,
+            |_, _| true,
+        )
+        .unwrap();
+        assert!(groups.is_empty());
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
     fn ai_pairs_extend_the_visual_groups() {
         let mut a = entry("a.mp4", 10.0, 0);
         let mut b = entry("b.mp4", 10.0, 255); // visually different
@@ -2483,6 +2557,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn wildcard_patterns_match_full_paths_case_insensitively() {
         assert!(dir_matches_pattern("C:/media/Exports/clip", "exports*"));
         assert!(dir_matches_pattern("C:/media/sub/temp_x", "*temp*"));

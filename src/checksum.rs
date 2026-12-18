@@ -26,7 +26,7 @@ pub fn decode_checksum(value: &[u8]) -> Option<(u64, i64, String)> {
     Some((size, mtime, hash.to_string()))
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod ffi {
     use std::ffi::{c_char, c_int, c_void};
 
@@ -50,9 +50,9 @@ mod ffi {
     }
 }
 
-/// Reads the stored checksum, if any. Always `None` off Unix.
+/// Reads the stored checksum, if any. Always `None` off Linux and Android.
 pub fn read_checksum(path: &Path) -> Option<(u64, i64, String)> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
@@ -77,16 +77,17 @@ pub fn read_checksum(path: &Path) -> Option<(u64, i64, String)> {
         }
         decode_checksum(&value[..len as usize])
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         let _ = path;
         None
     }
 }
 
-/// Stores the checksum; false when it could not be written. Always false off Unix.
+/// Stores the checksum; false when it could not be written. Always false off
+/// Linux and Android.
 pub fn write_checksum(path: &Path, size: u64, mtime: i64, hash: &str) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
@@ -108,7 +109,7 @@ pub fn write_checksum(path: &Path, size: u64, mtime: i64, hash: &str) -> bool {
             ) == 0
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         let _ = (path, size, mtime, hash);
         false
@@ -128,7 +129,7 @@ mod tests {
         assert_eq!(decode_checksum(b"1:2:nothex!"), None);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn unix_xattr_roundtrips_on_a_tempfile() {
         let dir = tempfile::tempdir().unwrap();

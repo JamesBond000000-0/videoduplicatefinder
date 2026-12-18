@@ -557,6 +557,11 @@ impl Cache {
         Ok(())
     }
 
+    /// Clears the tombstone of one path: the file was seen again on disk.
+    pub(crate) fn clear_tombstone(&self, path: &str) -> rusqlite::Result<()> {
+        self.set_missing(path, false)
+    }
+
     /// Stores (or clears) just the audio fingerprint of a file.
     pub fn set_audio_fingerprint(&self, path: &str, words: Option<&[u32]>) -> rusqlite::Result<()> {
         self.conn.execute(
@@ -687,11 +692,12 @@ impl Cache {
         rows.collect()
     }
 
-    /// Re-keys a cached entry (and its samples) from `from` to `to`.
+    /// Re-keys a cached entry (and its samples) from `from` to `to`. The
+    /// destination is a live path, so its tombstone is cleared.
     pub fn relink(&mut self, from: &str, to: &str) -> rusqlite::Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE files SET path = ?2 WHERE path = ?1",
+            "UPDATE files SET path = ?2, missing = 0 WHERE path = ?1",
             rusqlite::params![from, to],
         )?;
         tx.execute(
@@ -1335,6 +1341,28 @@ mod tests {
         cache.mark_missing().unwrap();
         assert_eq!(cache.clear_missing().unwrap(), 1);
         assert!(!cache.get_file("gone.mp4").unwrap().unwrap().missing);
+    }
+
+    #[test]
+    fn clear_tombstone_restores_one_path() {
+        let (_dir, cache) = temp_cache();
+        cache.upsert_file(&file("a.mp4", 1, 1, None)).unwrap();
+        cache.upsert_file(&file("b.mp4", 1, 1, None)).unwrap();
+        cache.mark_missing().unwrap();
+        cache.clear_tombstone("a.mp4").unwrap();
+        assert!(!cache.get_file("a.mp4").unwrap().unwrap().missing);
+        assert!(cache.get_file("b.mp4").unwrap().unwrap().missing);
+    }
+
+    #[test]
+    fn relink_clears_the_destination_tombstone() {
+        let (_dir, mut cache) = temp_cache();
+        cache.upsert_file(&file("old.mp4", 1, 1, None)).unwrap();
+        cache.mark_missing().unwrap();
+        assert!(cache.get_file("old.mp4").unwrap().unwrap().missing);
+
+        cache.relink("old.mp4", "new.mp4").unwrap();
+        assert!(!cache.get_file("new.mp4").unwrap().unwrap().missing);
     }
 
     #[test]

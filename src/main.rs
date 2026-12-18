@@ -11,8 +11,8 @@ use videoduplicate::replication::replication_report;
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    against_db_groups, compare_entries_with_ai, find_partial_clips, mtime_millis, read_path_list,
-    scan_roots, AiEmbeddings, NearDuplicateGroup, ScannedEntry,
+    against_db_groups_with_stats, compare_entries_with_ai, find_partial_clips, mtime_millis,
+    read_path_list, scan_roots, AiEmbeddings, NearDuplicateGroup, ScannedEntry,
 };
 use videoduplicate::selection::{is_under, pair_allowed_by_folder_state, select_all_but_keeper};
 use videoduplicate::session::SessionData;
@@ -846,7 +846,7 @@ fn main() -> ExitCode {
                 let db_match = if against_db {
                     let new_paths: HashSet<PathBuf> =
                         outcome.entries.iter().map(|entry| entry.path.clone()).collect();
-                    match against_db_groups(&outcome.entries, &config, &cache, |a, b| {
+                    match against_db_groups_with_stats(&outcome.entries, &config, &cache, |a, b| {
                         let (a_new, b_new) = (new_paths.contains(a), new_paths.contains(b));
                         if a_new != b_new {
                             let cached_side = if a_new { b } else { a };
@@ -856,7 +856,14 @@ fn main() -> ExitCode {
                         }
                         pair_allowed(a, b)
                     }) {
-                        Ok(db_groups) => Some((db_groups, new_paths)),
+                        Ok((db_groups, skipped_incompatible)) => {
+                            if skipped_incompatible > 0 {
+                                eprintln!(
+                                    "warning: {skipped_incompatible} cached entries were skipped (incompatible fingerprint)"
+                                );
+                            }
+                            Some((db_groups, new_paths))
+                        }
                         Err(err) => {
                             eprintln!("Database matching failed: {err}");
                             None
