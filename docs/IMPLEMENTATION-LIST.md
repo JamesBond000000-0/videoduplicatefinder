@@ -105,6 +105,7 @@
 - 2026-12-18 の波(走査): gitignore風パターン, マルチルート走査, originals 保護, `--files-from`(stdin), シンボリックリンク追従方針, one-file-system, 日付/拡張子/読み取り不可フィルタ, GUIの複数ルート入力とoriginalsチップ
 - 2026-12-18 の波(データモデル): identityキーのキャッシュ, tombstone, DB全体照合(`--against-db`), `cache list/search/tombstone/ignored` CLI, フォルダ状態の継承(Reference/Excluded/Normal), xattrチェックサム(Unix)
 - 2026-12-18 の波(GUI): スキャン進捗バーとキャンセル, Config全項目の設定UI化(下書き付き), 品質基準の並べ替え/有効化エディタ
+- 2026-12-18 の波(走査追補): シンボリックリンク同梱オプション, ルート分離比較, 読み取り専用/uid/gidフィルタ, gitignoreアンカーとエスケープの完全パリティ
 
 未完了(次):
 - M2-10のinodeキー化、M3-14(ドライブ別進捗+一時停止/再開)、M4-6評価ハーネス
