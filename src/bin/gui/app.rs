@@ -25,7 +25,7 @@ use videoduplicate::quarantine::{
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    find_partial_clips, media_facts, mtime_millis, pair_allowed_by_root, scan_roots_with_control,
+    find_partial_clips, media_facts, mtime_millis, scan_roots_with_control, RootIndexer,
     BrokenMedia, NearDuplicateGroup, PartialClipGroup, ScanControl, ScanProgress, ScanStage,
     ScannedEntry,
 };
@@ -410,10 +410,11 @@ fn pair_filter<'a>(
     roots: &'a [PathBuf],
     isolate_roots: bool,
 ) -> impl Fn(&Path, &Path) -> bool + 'a {
+    let root_indexer = RootIndexer::new(roots);
     move |a, b| {
         !ignored.contains(&pair_key(a, b))
             && pair_allowed_by_folder_state(a, b, folder_states, reference_folders)
-            && (!isolate_roots || pair_allowed_by_root(a, b, roots))
+            && (!isolate_roots || root_indexer.pair_allowed(a, b))
     }
 }
 

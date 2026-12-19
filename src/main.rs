@@ -12,8 +12,7 @@ use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
     against_db_groups_with_stats, compare_entries_with_ai, find_partial_clips, mtime_millis,
-    pair_allowed_by_root, read_path_list, scan_roots, AiEmbeddings, NearDuplicateGroup,
-    ScannedEntry,
+    read_path_list, scan_roots, AiEmbeddings, NearDuplicateGroup, RootIndexer, ScannedEntry,
 };
 use videoduplicate::selection::{is_under, pair_allowed_by_folder_state, select_all_but_keeper};
 use videoduplicate::session::SessionData;
@@ -26,6 +25,19 @@ fn ai_not_used_note(config: &Config) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Parses a comma-separated list of u32 values; blank items are ignored.
+fn parse_u32_list(value: &str) -> Result<Vec<u32>, String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            part.parse::<u32>()
+                .map_err(|_| format!("invalid number: {part}"))
+        })
+        .collect()
 }
 
 /// Parses the `--action` value. `move-to` is not offered on the command line.
@@ -157,12 +169,17 @@ fn usage() -> ! {
            --report-csv <path>   write the near-duplicate groups as a CSV report\n\
            --exclude <pattern>   drop matching paths (gitignore-style, repeatable)\n\
            --follow-links     follow symbolic links during the walk\n\
+           --include-symlinks keep symlinked files (directory links need --follow-links)\n\
+           --isolate-roots    only group files under the same scan root\n\
            --one-file-system  stay on the root's file system\n\
            --modified-after <YYYY-MM-DD>   keep files modified on or after that UTC date\n\
            --modified-before <YYYY-MM-DD>  keep files modified on or before that UTC date\n\
            --extensions <a,b>  only keep these extensions\n\
            --exclude-extensions <a,b>  drop these extensions\n\
            --skip-unreadable  report unreadable files instead of failing on them\n\
+           --skip-readonly    drop read-only files\n\
+           --allowed-uids <a,b>  keep only files owned by these user ids (Unix)\n\
+           --allowed-gids <a,b>  keep only files owned by these group ids (Unix)\n\
            --files-from <path|->  add the listed files/folders as roots (- reads stdin)\n\
            --originals <folder>  folder of original copies to protect (repeatable)\n\
          \n\
@@ -277,7 +294,24 @@ fn main() -> ExitCode {
                 .excluded_patterns
                 .push(args.next().unwrap_or_else(|| usage())),
             "--follow-links" => config.follow_symlinks = true,
+            "--include-symlinks" => config.include_symlinks = true,
+            "--isolate-roots" => config.isolate_roots = true,
             "--one-file-system" => config.one_file_system = true,
+            "--skip-readonly" => config.skip_readonly = true,
+            "--allowed-uids" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.allowed_uids = parse_u32_list(&value).unwrap_or_else(|err| {
+                    eprintln!("invalid uid list: {err}");
+                    usage()
+                });
+            }
+            "--allowed-gids" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.allowed_gids = parse_u32_list(&value).unwrap_or_else(|err| {
+                    eprintln!("invalid gid list: {err}");
+                    usage()
+                });
+            }
             "--modified-after" => {
                 let value = args.next().unwrap_or_else(|| usage());
                 config.modified_after_millis = Some(parse_date_millis(&value).unwrap_or_else(|| {
@@ -817,6 +851,7 @@ fn main() -> ExitCode {
                     .ignored_pairs()
                     .map(|pairs| pairs.into_iter().collect())
                     .unwrap_or_default();
+                let root_indexer = RootIndexer::new(&roots);
                 let pair_allowed = |a: &std::path::Path, b: &std::path::Path| {
                     let a_key = a.to_string_lossy().to_string();
                     let b_key = b.to_string_lossy().to_string();
@@ -832,7 +867,7 @@ fn main() -> ExitCode {
                             &config.folder_states,
                             &config.reference_folders,
                         )
-                        && (!config.isolate_roots || pair_allowed_by_root(a, b, &roots))
+                        && (!config.isolate_roots || root_indexer.pair_allowed(a, b))
                 };
                 let groups = compare_entries_with_ai(
                     &outcome.entries,
@@ -1048,6 +1083,14 @@ mod tests {
         assert_eq!(ai_not_used_note(&pdq), None);
         let ai = Config { enable_ai_similarity: true, ..Config::default() };
         assert_eq!(ai_not_used_note(&ai), None);
+    }
+
+    #[test]
+    fn u32_lists_parse_from_csv() {
+        assert_eq!(parse_u32_list("1000,1001").unwrap(), vec![1000, 1001]);
+        assert_eq!(parse_u32_list(" 42 ,, 7 ").unwrap(), vec![42, 7]);
+        assert_eq!(parse_u32_list("").unwrap(), Vec::<u32>::new());
+        assert!(parse_u32_list("1000,x").is_err());
     }
 
     #[test]

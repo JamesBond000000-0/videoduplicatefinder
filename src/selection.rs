@@ -61,6 +61,10 @@ fn group_keeper<'a>(
 /// Windows paths compare case-insensitively: a folder typed as
 /// `D:/Originals` still matches `d:\originals\sub` from a scan.
 pub fn is_under(path: &std::path::Path, folder: &std::path::Path) -> bool {
+    // Absolute paths need no absolutization, which re-walks every component.
+    if path.is_absolute() && folder.is_absolute() {
+        return normalized_starts_with(path, folder);
+    }
     match (std::path::absolute(path), std::path::absolute(folder)) {
         (Ok(path), Ok(folder)) => normalized_starts_with(&path, &folder),
         _ => normalized_starts_with(path, folder),

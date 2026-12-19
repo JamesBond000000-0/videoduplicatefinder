@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -396,6 +397,40 @@ pub fn pair_allowed_by_root(a: &Path, b: &Path, roots: &[PathBuf]) -> bool {
     match (path_root_index(a, roots), path_root_index(b, roots)) {
         (Some(a), Some(b)) => a == b,
         _ => true,
+    }
+}
+
+/// Memoizing [`path_root_index`] for pair loops: a path's root index is
+/// resolved once instead of once per pair (pairs are O(n²)).
+pub struct RootIndexer<'a> {
+    roots: &'a [PathBuf],
+    cache: RefCell<HashMap<PathBuf, Option<usize>>>,
+}
+
+impl<'a> RootIndexer<'a> {
+    pub fn new(roots: &'a [PathBuf]) -> Self {
+        Self {
+            roots,
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Same result as [`path_root_index`], computed once per path.
+    pub fn index_of(&self, path: &Path) -> Option<usize> {
+        if let Some(&index) = self.cache.borrow().get(path) {
+            return index;
+        }
+        let index = path_root_index(path, self.roots);
+        self.cache.borrow_mut().insert(path.to_path_buf(), index);
+        index
+    }
+
+    /// Same result as [`pair_allowed_by_root`], with both indexes cached.
+    pub fn pair_allowed(&self, a: &Path, b: &Path) -> bool {
+        match (self.index_of(a), self.index_of(b)) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
     }
 }
 
@@ -2825,6 +2860,42 @@ mod tests {
         let roots = vec![PathBuf::from("C:/a"), PathBuf::from("C:/a/sub")];
         assert_eq!(path_root_index(Path::new("C:/a/sub/x.mp4"), &roots), Some(1));
         assert!(pair_allowed_by_root(Path::new("C:/a/x.mp4"), Path::new("C:/c/y.mp4"), &roots));
+    }
+
+    #[test]
+    fn root_indexer_memoizes_and_matches_the_uncached_semantics() {
+        let roots = vec![
+            PathBuf::from("C:/a"),
+            PathBuf::from("C:/a/sub"),
+            PathBuf::from("C:/b"),
+        ];
+        let indexer = RootIndexer::new(&roots);
+        let paths = [
+            PathBuf::from("C:/a/x.mp4"),
+            PathBuf::from("C:/a/sub/deep/y.mp4"),
+            PathBuf::from("C:/b/z.mp4"),
+            PathBuf::from("C:/c/outside.mp4"),
+        ];
+        for path in &paths {
+            let index = indexer.index_of(path);
+            assert_eq!(index, path_root_index(path, &roots));
+            // Repeated lookups return the same answer from the cache.
+            assert_eq!(indexer.index_of(path), index);
+            assert_eq!(indexer.index_of(path), index);
+        }
+        // One cache entry per distinct path: the nested root was not re-walked.
+        assert_eq!(indexer.cache.borrow().len(), paths.len());
+        assert_eq!(indexer.index_of(Path::new("C:/a/sub/deep/y.mp4")), Some(1));
+        assert_eq!(indexer.index_of(Path::new("C:/c/outside.mp4")), None);
+        for a in &paths {
+            for b in &paths {
+                assert_eq!(
+                    indexer.pair_allowed(a, b),
+                    pair_allowed_by_root(a, b, &roots),
+                    "pair {a:?} / {b:?}"
+                );
+            }
+        }
     }
 
     #[test]
