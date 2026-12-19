@@ -1,7 +1,8 @@
 //! Music duplicate detection: metadata tags plus optional audio-content
 //! comparison, cached in the `music_files` table.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::audio::fingerprint_from_pcm;
@@ -10,7 +11,7 @@ use crate::config::Config;
 use crate::group::{connected_components, daisy_chain_split};
 use crate::partial::is_silent_fingerprint;
 use crate::sample::FrameSource;
-use crate::scan::{content_hash, mtime_millis, walk_files};
+use crate::scan::{content_hash, mtime_millis, walk_roots};
 
 /// Audio file extensions understood by the music mode.
 pub const AUDIO_EXTENSIONS: &[&str] =
@@ -89,18 +90,28 @@ fn string_similarity(a: &str, b: &str) -> f32 {
     }
 }
 
+/// Present tag values in title, artist, album, year order, lowercased.
+fn lowered_tags(tags: &MusicTags) -> [Option<String>; 4] {
+    [
+        present(&tags.title).map(str::to_lowercase),
+        present(&tags.artist).map(str::to_lowercase),
+        present(&tags.album).map(str::to_lowercase),
+        present(&tags.year).map(str::to_lowercase),
+    ]
+}
+
 /// Weighted tag similarity: title 0.5, artist 0.3, album 0.15, year 0.05.
 /// Fields missing on either side are dropped from the denominator.
 pub fn tag_similarity(a: &MusicTags, b: &MusicTags) -> f32 {
+    weighted_tag_similarity(&lowered_tags(a), &lowered_tags(b))
+}
+
+/// Weighted similarity of two lowercased tag sets, aligned by field.
+fn weighted_tag_similarity(a: &[Option<String>; 4], b: &[Option<String>; 4]) -> f32 {
     let mut score = 0.0f32;
     let mut weight_sum = 0.0f32;
-    for (left, right, weight) in [
-        (&a.title, &b.title, 0.5f32),
-        (&a.artist, &b.artist, 0.3),
-        (&a.album, &b.album, 0.15),
-        (&a.year, &b.year, 0.05),
-    ] {
-        let (Some(left), Some(right)) = (present(left), present(right)) else {
+    for ((left, right), weight) in a.iter().zip(b).zip([0.5f32, 0.3, 0.15, 0.05]) {
+        let (Some(left), Some(right)) = (left, right) else {
             continue;
         };
         weight_sum += weight;
@@ -145,27 +156,43 @@ pub fn music_duration_matches(a: f64, b: f64, config: &Config) -> bool {
     (a - b).abs() <= tolerance
 }
 
-/// True when a pair passes the duration gate and matches by tags, or by audio
-/// content when content comparison is enabled.
-fn pair_is_similar(a: &MusicEntry, b: &MusicEntry, config: &Config) -> bool {
-    if !music_duration_matches(a.duration, b.duration, config) {
-        return false;
+/// Per-file pair inputs, prepared once: duration, lowercased tags and the
+/// fingerprint slice when it is present and not silent.
+struct PairData<'a> {
+    duration: f64,
+    tags: [Option<String>; 4],
+    fingerprint: Option<&'a [u32]>,
+}
+
+fn pair_data(entry: &MusicEntry) -> PairData<'_> {
+    PairData {
+        duration: entry.duration,
+        tags: lowered_tags(&entry.tags),
+        // Two silent tracks would otherwise match each other perfectly.
+        fingerprint: entry
+            .audio_fingerprint
+            .as_deref()
+            .filter(|fingerprint| !is_silent_fingerprint(fingerprint)),
     }
-    if tag_similarity(&a.tags, &b.tags) >= config.music_tag_threshold {
-        return true;
+}
+
+/// Pair score (0..=1) when the pair passes the duration gate and matches by
+/// tags or, in content mode, by audio content; `None` otherwise.
+fn pair_is_similar(a: &PairData, b: &PairData, config: &Config) -> Option<f32> {
+    if !music_duration_matches(a.duration, b.duration, config) {
+        return None;
+    }
+    let tag_score = weighted_tag_similarity(&a.tags, &b.tags);
+    if tag_score >= config.music_tag_threshold {
+        return Some(tag_score);
     }
     if !config.music_compare_content {
-        return false;
+        return None;
     }
-    match (&a.audio_fingerprint, &b.audio_fingerprint) {
-        // Two silent tracks would otherwise match each other perfectly.
-        (Some(first), Some(second))
-            if !is_silent_fingerprint(first) && !is_silent_fingerprint(second) =>
-        {
-            content_similarity(first, second)
-                .is_some_and(|similarity| similarity >= config.music_content_threshold)
-        }
-        _ => false,
+    match (a.fingerprint, b.fingerprint) {
+        (Some(first), Some(second)) => content_similarity(first, second)
+            .filter(|&similarity| similarity >= config.music_content_threshold),
+        _ => None,
     }
 }
 
@@ -237,7 +264,8 @@ pub fn find_music_duplicates(
     cache: &mut Cache,
     source: &dyn FrameSource,
 ) -> anyhow::Result<Vec<MusicGroup>> {
-    let paths: Vec<PathBuf> = walk_files(root, config)
+    let paths: Vec<PathBuf> = walk_roots(&[root.to_path_buf()], config)
+        .files
         .into_iter()
         .filter(|path| is_audio_file(path))
         .collect();
@@ -250,15 +278,27 @@ pub fn find_music_duplicates(
         }
     }
 
-    let similar = |a: usize, b: usize| pair_is_similar(&entries[a], &entries[b], config);
+    let prepared: Vec<PairData> = entries.iter().map(pair_data).collect();
+    // Pair scores are memoized once and shared by the component and
+    // daisy-chain passes.
+    let pair_scores = RefCell::new(HashMap::<(usize, usize), Option<f32>>::new());
+    let pair_score = |a: usize, b: usize| -> Option<f32> {
+        let key = if a < b { (a, b) } else { (b, a) };
+        if let Some(score) = pair_scores.borrow().get(&key).copied() {
+            return score;
+        }
+        let score = pair_is_similar(&prepared[key.0], &prepared[key.1], config);
+        pair_scores.borrow_mut().insert(key, score);
+        score
+    };
     let mut groups = Vec::new();
-    for component in connected_components(entries.len(), similar) {
+    for component in connected_components(entries.len(), |a, b| pair_score(a, b).is_some()) {
         if component.len() < 2 {
             continue;
         }
         let split = daisy_chain_split(
             component.len(),
-            |a, b| similar(component[a], component[b]),
+            |a, b| pair_score(component[a], component[b]).is_some(),
             DEFAULT_MATRIX_BUDGET_BYTES,
         );
         for group in split.groups {
@@ -356,5 +396,29 @@ mod tests {
         let config = Config { music_duration_tolerance_percent: 10.0, ..Config::default() };
         assert!(music_duration_matches(10.0, 10.9, &config));
         assert!(!music_duration_matches(10.0, 11.2, &config));
+    }
+
+    #[test]
+    fn pair_is_similar_compares_content_in_content_mode() {
+        let config = Config { music_compare_content: true, ..Config::default() };
+        let identical = [1u32, 2, 3, 4];
+        let unrelated = [9u32, 9, 9, 9];
+        let a = PairData {
+            duration: 10.0,
+            tags: [None, None, None, None],
+            fingerprint: Some(&identical),
+        };
+        let b = PairData {
+            duration: 10.0,
+            tags: [None, None, None, None],
+            fingerprint: Some(&identical),
+        };
+        let c = PairData {
+            duration: 10.0,
+            tags: [None, None, None, None],
+            fingerprint: Some(&unrelated),
+        };
+        assert!(pair_is_similar(&a, &b, &config).is_some());
+        assert!(pair_is_similar(&a, &c, &config).is_none());
     }
 }

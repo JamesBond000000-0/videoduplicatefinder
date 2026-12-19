@@ -1,3 +1,4 @@
+use crate::config::{FolderState, FolderStateEntry};
 use crate::scan::NearDuplicateGroup;
 
 /// Marks which files may be moved out of a group without emptying it.
@@ -55,17 +56,59 @@ fn group_keeper<'a>(
         .or_else(|| paths.first().map(|path| path.as_path()))
 }
 
+/// Whether `path` is inside `folder`, comparing normalized absolute paths.
+///
+/// Windows paths compare case-insensitively: a folder typed as
+/// `D:/Originals` still matches `d:\originals\sub` from a scan.
+pub fn is_under(path: &std::path::Path, folder: &std::path::Path) -> bool {
+    // Absolute paths need no absolutization, which re-walks every component.
+    if path.is_absolute() && folder.is_absolute() {
+        return normalized_starts_with(path, folder);
+    }
+    match (std::path::absolute(path), std::path::absolute(folder)) {
+        (Ok(path), Ok(folder)) => normalized_starts_with(&path, &folder),
+        _ => normalized_starts_with(path, folder),
+    }
+}
+
+#[cfg(windows)]
+fn normalized_starts_with(path: &std::path::Path, folder: &std::path::Path) -> bool {
+    let components = |path: &std::path::Path| {
+        path.components()
+            .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    components(path).starts_with(&components(folder))
+}
+
+#[cfg(not(windows))]
+fn normalized_starts_with(path: &std::path::Path, folder: &std::path::Path) -> bool {
+    path.starts_with(folder)
+}
+
+/// Whether `path` is inside one of the protected folders.
+pub fn is_under_any(path: &std::path::Path, folders: &[std::path::PathBuf]) -> bool {
+    folders.iter().any(|folder| is_under(path, folder))
+}
+
 /// Picks the keeper of one group: an explicit choice that is still a member
-/// wins, otherwise the best-quality member, otherwise the first path.
-pub fn effective_keeper(
+/// wins, then the first member under an originals folder (folders in order,
+/// paths sorted), then the best-quality member, then the first path.
+pub fn effective_keeper_protected(
     paths: &[std::path::PathBuf],
     facts: &[crate::quality::MediaFacts],
     criteria: &crate::quality::QualityCriteria,
     explicit: Option<&std::path::Path>,
+    protected: &[std::path::PathBuf],
 ) -> Option<std::path::PathBuf> {
     if let Some(explicit) = explicit {
         if paths.iter().any(|path| path == explicit) {
             return Some(explicit.to_path_buf());
+        }
+    }
+    for folder in protected {
+        if let Some(path) = paths.iter().filter(|path| is_under(path, folder)).min() {
+            return Some(path.clone());
         }
     }
     if let Some(index) = criteria.best_index(facts) {
@@ -74,6 +117,47 @@ pub fn effective_keeper(
         }
     }
     paths.first().cloned()
+}
+
+/// Picks the keeper of one group: an explicit choice that is still a member
+/// wins, otherwise the best-quality member, otherwise the first path.
+pub fn effective_keeper(
+    paths: &[std::path::PathBuf],
+    facts: &[crate::quality::MediaFacts],
+    criteria: &crate::quality::QualityCriteria,
+    explicit: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    effective_keeper_protected(paths, facts, criteria, explicit, &[])
+}
+
+/// Selected paths that may be moved while every group keeps its keeper.
+///
+/// A group without an explicit keeper protects its first member, so a full
+/// selection never empties a group. Paths under `protected` folders are never
+/// movable.
+pub fn movable_paths_protected(
+    groups: &[NearDuplicateGroup],
+    selected: &std::collections::HashSet<std::path::PathBuf>,
+    keepers: &[Option<std::path::PathBuf>],
+    protected: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let mut movable = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        let keeper = group_keeper(
+            &group.paths,
+            keepers.get(index).and_then(|keeper| keeper.as_deref()),
+        );
+        for path in &group.paths {
+            if selected.contains(path)
+                && Some(path.as_path()) != keeper
+                && !is_under_any(path, protected)
+            {
+                movable.push(path.clone());
+            }
+        }
+    }
+    movable.sort();
+    movable
 }
 
 /// Selected paths that may be moved while every group keeps its keeper.
@@ -85,20 +169,7 @@ pub fn movable_paths_for(
     selected: &std::collections::HashSet<std::path::PathBuf>,
     keepers: &[Option<std::path::PathBuf>],
 ) -> Vec<std::path::PathBuf> {
-    let mut movable = Vec::new();
-    for (index, group) in groups.iter().enumerate() {
-        let keeper = group_keeper(
-            &group.paths,
-            keepers.get(index).and_then(|keeper| keeper.as_deref()),
-        );
-        for path in &group.paths {
-            if selected.contains(path) && Some(path.as_path()) != keeper {
-                movable.push(path.clone());
-            }
-        }
-    }
-    movable.sort();
-    movable
+    movable_paths_protected(groups, selected, keepers, &[])
 }
 
 /// Selects every member except the keeper of each group (explicit keeper,
@@ -122,15 +193,56 @@ pub fn select_all_but(
     selected
 }
 
+/// Effective folder state of `path`: the deepest folder containing it wins.
+///
+/// `states` and the runtime `reference_folders` (always Reference) are merged
+/// at query time, so a chip added in the GUI applies immediately and a deeper
+/// Normal entry can override a parent Reference. At equal depth the reference
+/// chips win, matching what the GUI shows.
+pub fn folder_state_of(
+    path: &std::path::Path,
+    states: &[FolderStateEntry],
+    reference_folders: &[std::path::PathBuf],
+) -> FolderState {
+    let mut best: Option<(usize, FolderState)> = None;
+    let mut consider = |folder: &std::path::Path, state: FolderState| {
+        if !is_under(path, folder) {
+            return;
+        }
+        let depth = std::path::absolute(folder)
+            .map(|folder| folder.components().count())
+            .unwrap_or_else(|_| folder.components().count());
+        if best.is_none_or(|(best_depth, _)| depth >= best_depth) {
+            best = Some((depth, state));
+        }
+    };
+    for entry in states {
+        consider(&entry.path, entry.state);
+    }
+    for folder in reference_folders {
+        consider(folder, FolderState::Reference);
+    }
+    best.map_or(FolderState::Normal, |(_, state)| state)
+}
+
+/// A pair may be reported unless both files are in Reference folders.
+pub fn pair_allowed_by_folder_state(
+    a: &std::path::Path,
+    b: &std::path::Path,
+    states: &[FolderStateEntry],
+    reference_folders: &[std::path::PathBuf],
+) -> bool {
+    !(folder_state_of(a, states, reference_folders) == FolderState::Reference
+        && folder_state_of(b, states, reference_folders) == FolderState::Reference)
+}
+
 /// A pair may be reported unless both files live under reference folders.
 pub fn pair_allowed_by_reference(
     a: &std::path::Path,
     b: &std::path::Path,
     reference_folders: &[std::path::PathBuf],
 ) -> bool {
-    let in_reference =
-        |path: &std::path::Path| reference_folders.iter().any(|folder| path.starts_with(folder));
-    !(in_reference(a) && in_reference(b))
+    pair_allowed_by_folder_state(a, b, &[], reference_folders)
 }
 
 #[cfg(test)]
@@ -280,6 +392,59 @@ mod tests {
     }
 
     #[test]
+    fn originals_win_the_keeper_choice() {
+        let paths = vec![PathBuf::from("work/a.mp4"), PathBuf::from("backup/a.mp4")];
+        let facts = vec![MediaFacts::default(), MediaFacts::default()];
+        let originals = vec![PathBuf::from("backup")];
+        assert_eq!(
+            effective_keeper_protected(&paths, &facts, &QualityCriteria::default(), None, &originals),
+            Some(PathBuf::from("backup/a.mp4"))
+        );
+    }
+
+    #[test]
+    fn originals_are_never_movable() {
+        let groups = [NearDuplicateGroup { paths: vec!["backup/a".into(), "work/a".into()], difference: 0.0 }];
+        let selected: HashSet<PathBuf> = groups[0].paths.iter().cloned().collect();
+        let originals = vec![PathBuf::from("backup")];
+        let movable = movable_paths_protected(&groups, &selected, &[None], &originals);
+        assert_eq!(movable, vec![PathBuf::from("work/a")]);
+    }
+
+    #[test]
+    fn originals_are_never_movable_even_when_not_the_keeper() {
+        let groups = [group(&["work/a", "backup/a"])];
+        let keepers = [Some(PathBuf::from("work/a"))];
+        let all = selected(&["work/a", "backup/a"]);
+        assert_eq!(
+            movable_paths_protected(&groups, &all, &keepers, &[PathBuf::from("backup")]),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn originals_protect_their_contents() {
+        let originals = [PathBuf::from("C:/library")];
+        assert!(is_under_any(Path::new("C:/library/a.mp4"), &originals));
+        assert!(is_under_any(Path::new("C:/library/sub/a.mp4"), &originals));
+        // A sibling sharing the name prefix is not protected.
+        assert!(!is_under_any(Path::new("C:/library2/a.mp4"), &originals));
+        assert!(!is_under_any(Path::new("C:/downloads/a.mp4"), &originals));
+        // A relative originals folder still matches an absolute scanned path.
+        let relative = [PathBuf::from("backup")];
+        let absolute = std::env::current_dir().unwrap().join("backup").join("a.mp4");
+        assert!(is_under_any(&absolute, &relative));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn originals_match_case_insensitively_on_windows() {
+        let originals = [PathBuf::from("D:/Originals")];
+        assert!(is_under_any(Path::new("d:/originals/sub/a.mp4"), &originals));
+        assert!(!is_under_any(Path::new("D:/Originals2/a.mp4"), &originals));
+    }
+
+    #[test]
     fn reference_folders_protect_their_contents() {
         let reference = [PathBuf::from("C:/library")];
         // Both under the reference folder: no comparison.
@@ -300,5 +465,22 @@ mod tests {
             std::path::Path::new("C:/x/b.mp4"),
             &[]
         ));
+    }
+
+    #[test]
+    fn longest_folder_state_wins_and_normal_overrides() {
+        let states = vec![
+            FolderStateEntry { path: PathBuf::from("C:/library"), state: FolderState::Reference },
+            FolderStateEntry { path: PathBuf::from("C:/library/drafts"), state: FolderState::Normal },
+        ];
+        assert_eq!(folder_state_of(Path::new("C:/library/a.mp4"), &states, &[]), FolderState::Reference);
+        assert_eq!(folder_state_of(Path::new("C:/library/drafts/a.mp4"), &states, &[]), FolderState::Normal);
+        assert_eq!(folder_state_of(Path::new("C:/elsewhere/a.mp4"), &states, &[]), FolderState::Normal);
+    }
+
+    #[test]
+    fn reference_folders_are_merged_at_query_time() {
+        let runtime = vec![PathBuf::from("C:/masters")];
+        assert_eq!(folder_state_of(Path::new("C:/masters/a.mp4"), &[], &runtime), FolderState::Reference);
     }
 }

@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -13,8 +15,8 @@ use crate::results_view::{next_group_index, SortColumn};
 use crate::state::SelectionUndoStack;
 use videoduplicate::actions::{self, ActionPlan, FileAction};
 use videoduplicate::cache::Cache;
-use videoduplicate::config::{Config, FingerprintKind};
-use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect};
+use videoduplicate::config::{Config, FingerprintKind, FolderState, FolderStateEntry};
+use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect_with_control};
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
 use videoduplicate::quarantine::{
     append_move_log, replace_with_hardlink, replace_with_hardlink_force, undo_move, MoveRecord,
@@ -23,15 +25,17 @@ use videoduplicate::quarantine::{
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    find_partial_clips, media_facts, mtime_millis, scan, BrokenMedia, NearDuplicateGroup,
-    PartialClipGroup, ScannedEntry,
+    find_partial_clips, media_facts, mtime_millis, scan_roots_with_control, RootIndexer,
+    BrokenMedia, NearDuplicateGroup, PartialClipGroup, ScanControl, ScanProgress, ScanStage,
+    ScannedEntry,
 };
 #[cfg(feature = "onnx")]
 use videoduplicate::scan::compare_entries_with_ai;
 #[cfg(not(feature = "onnx"))]
 use videoduplicate::scan::compare_entries_with;
 use videoduplicate::selection::{
-    effective_keeper, movable_paths_for, pair_allowed_by_reference, select_all_but,
+    effective_keeper_protected, folder_state_of, is_under_any, movable_paths_protected,
+    pair_allowed_by_folder_state, select_all_but,
 };
 use videoduplicate::session::SessionData;
 use videoduplicate::settings::{GuiSettings, LoadedSettings, SETTINGS_FILE_NAME};
@@ -49,6 +53,73 @@ struct ScanPayload {
     aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
     /// PDQ skips, collapsed into one status-line suffix.
     note: Option<String>,
+    /// True when the scan stopped early because Cancel was pressed: the
+    /// results are partial and must not replace the previous ones.
+    cancelled: bool,
+}
+
+/// One message from the scan worker to the UI thread.
+enum ScanMessage {
+    Progress {
+        done: usize,
+        total: usize,
+        stage: &'static str,
+    },
+    Finished(Result<ScanPayload, String>),
+}
+
+/// Human-readable label of a scan pass, shown in the progress bar.
+pub fn stage_label(stage: ScanStage) -> &'static str {
+    match stage {
+        ScanStage::Sampling => "Scanning",
+        ScanStage::Pdq => "PDQ",
+        ScanStage::Ai => "AI matching",
+        ScanStage::Partial => "Partial matching",
+        ScanStage::Comparing => "Comparing",
+    }
+}
+
+/// Progress bar fill for `done` out of `total`, clamped to `0..=1`; an empty
+/// pass is 0, not a division by zero.
+pub fn progress_fraction(done: usize, total: usize) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    (done as f32 / total as f32).clamp(0.0, 1.0)
+}
+
+/// Whether a finished scan may replace the shown results: a cancelled scan is
+/// partial, so the previous results stay.
+pub fn should_replace_results(outcome_cancelled: bool) -> bool {
+    !outcome_cancelled
+}
+
+/// Sends one stage boundary to the UI thread; a closed channel is ignored
+/// because the worker is about to stop anyway.
+fn send_stage(tx: &Sender<ScanMessage>, stage: ScanStage, done: usize, total: usize) {
+    let _ = tx.send(ScanMessage::Progress {
+        done,
+        total,
+        stage: stage_label(stage),
+    });
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|token| token.load(Ordering::SeqCst))
+}
+
+/// The cancelled flag of a finished scan: true when a phase stopped early or
+/// when the token was set while a phase that cannot observe it was running
+/// (PDQ grouping, partial matching). Such a scan is partial and is discarded.
+fn final_cancelled(cancelled: bool, cancel: Option<&AtomicBool>) -> bool {
+    cancelled || is_cancelled(cancel)
+}
+
+/// Whether the partial-clip phase should start: it is skipped when the user
+/// already cancelled, including a Cancel pressed during AI or PDQ grouping,
+/// which cannot observe the token.
+fn should_run_partial(enabled: bool, cancelled: bool, cancel: Option<&AtomicBool>) -> bool {
+    enabled && !final_cancelled(cancelled, cancel)
 }
 
 /// Intent-based scan presets, mirroring VDF's profile cards.
@@ -91,43 +162,20 @@ impl Profile {
     }
 
     fn apply(self, config: &mut Config) {
-        // A profile only describes comparison options: the folder filters,
-        // size limits, depth and threading settings are orthogonal and stay
-        // exactly as the user set them.
-        let reference_folders = std::mem::take(&mut config.reference_folders);
-        let excluded_dirs = std::mem::take(&mut config.excluded_dirs);
-        let min_file_size = config.min_file_size.take();
-        let max_file_size = config.max_file_size.take();
-        let max_depth = config.max_depth.take();
-        let include_hidden_dirs = config.include_hidden_dirs;
-        let scan_threads = config.scan_threads;
-        let treat_hardlinks_as_one = config.treat_hardlinks_as_one;
-        let force_hardlink = config.force_hardlink;
-
-        *config = Config {
-            use_phashing: matches!(self, Profile::PHash | Profile::Combined),
-            combine_grayscale_and_phash: self == Profile::Combined,
-            enable_partial_clip_detection: self == Profile::PartialClips,
-            // The profile owns the visual fingerprint too: PHash selects the
-            // pHash comparator (and its BK-tree reduction), the others the
-            // legacy grayscale path.
-            fingerprint: if self == Profile::PHash {
-                FingerprintKind::PHash
-            } else {
-                FingerprintKind::Gray
-            },
-            ..Config::default()
+        // A profile only describes comparison options: every other setting
+        // (folder filters, size limits, depth, threading, AI, tolerance
+        // display, ...) is orthogonal and stays exactly as the user set it.
+        config.use_phashing = matches!(self, Profile::PHash | Profile::Combined);
+        config.combine_grayscale_and_phash = self == Profile::Combined;
+        config.enable_partial_clip_detection = self == Profile::PartialClips;
+        // The profile owns the visual fingerprint too: PHash selects the
+        // pHash comparator (and its BK-tree reduction), the others the
+        // legacy grayscale path.
+        config.fingerprint = if self == Profile::PHash {
+            FingerprintKind::PHash
+        } else {
+            FingerprintKind::Gray
         };
-
-        config.reference_folders = reference_folders;
-        config.excluded_dirs = excluded_dirs;
-        config.min_file_size = min_file_size;
-        config.max_file_size = max_file_size;
-        config.max_depth = max_depth;
-        config.include_hidden_dirs = include_hidden_dirs;
-        config.scan_threads = scan_threads;
-        config.treat_hardlinks_as_one = treat_hardlinks_as_one;
-        config.force_hardlink = force_hardlink;
     }
 }
 
@@ -186,6 +234,7 @@ fn ai_embeddings_for(
     entries: &[ScannedEntry],
     cache: &mut Cache,
     source: &CliFfmpeg,
+    cancel: Option<&AtomicBool>,
 ) -> (Option<videoduplicate::scan::AiEmbeddings>, Option<String>) {
     let model_path = Path::new(AI_MODEL_PATH);
     let mut embedder = match videoduplicate::ai_onnx::OnnxEmbedder::with_spec(
@@ -200,15 +249,23 @@ fn ai_embeddings_for(
             )
         }
     };
-    match videoduplicate::scan::embed_ai_frames(entries, config, cache, source, &mut embedder) {
+    match videoduplicate::scan::embed_ai_frames_with_control(
+        entries,
+        config,
+        cache,
+        source,
+        &mut embedder,
+        cancel,
+    ) {
         Ok((embeddings, _errors)) => (Some(embeddings), None),
         Err(err) => (None, Some(format!("{err:#}"))),
     }
 }
 
 /// Groups entries with the pair comparator, adding whole-video AI pairs when
-/// this ONNX build has the pass enabled. Returns the groups plus an optional
-/// status note about the AI pass.
+/// this ONNX build has the pass enabled. Reports the AI and comparison stages
+/// to the UI; returns no groups when the scan was cancelled during the AI
+/// pass. The second value is an optional status note about the AI pass.
 #[cfg_attr(not(feature = "onnx"), allow(unused_variables))]
 fn compare_entries_for_gui(
     entries: &[ScannedEntry],
@@ -216,14 +273,21 @@ fn compare_entries_for_gui(
     pair_allowed: impl Fn(&Path, &Path) -> bool,
     cache: &mut Cache,
     source: &CliFfmpeg,
+    progress: &Sender<ScanMessage>,
+    cancel: Option<&AtomicBool>,
 ) -> (Vec<NearDuplicateGroup>, Option<String>) {
     #[cfg(feature = "onnx")]
     {
         let (ai, failure) = if config.enable_ai_similarity {
-            ai_embeddings_for(config, entries, cache, source)
+            send_stage(progress, ScanStage::Ai, 0, entries.len());
+            ai_embeddings_for(config, entries, cache, source, cancel)
         } else {
             (None, None)
         };
+        if is_cancelled(cancel) {
+            return (Vec::new(), None);
+        }
+        send_stage(progress, ScanStage::Comparing, 0, entries.len());
         (
             compare_entries_with_ai(entries, config, pair_allowed, ai.as_ref()),
             ai_status_note(config, failure.as_deref()),
@@ -231,6 +295,7 @@ fn compare_entries_for_gui(
     }
     #[cfg(not(feature = "onnx"))]
     {
+        send_stage(progress, ScanStage::Comparing, 0, entries.len());
         (compare_entries_with(entries, config, pair_allowed), None)
     }
 }
@@ -279,6 +344,30 @@ fn pair_moved_files(
     records
 }
 
+/// Pairs the files moved from each root with the quarantine copies that
+/// appeared under that same root, so a batch move across roots stays undoable.
+fn pair_moved_files_per_root(
+    roots: &[PathBuf],
+    before: &[(PathBuf, BTreeSet<PathBuf>)],
+    done: &[PathBuf],
+    facts: &HashMap<PathBuf, (u64, i64)>,
+) -> Vec<MoveRecord> {
+    let mut records = Vec::new();
+    for (root, old) in before {
+        let mut fresh: Vec<PathBuf> = quarantine_files(&root.join(QUARANTINE_DIR_NAME))
+            .difference(old)
+            .cloned()
+            .collect();
+        let moved_from_root: Vec<PathBuf> = done
+            .iter()
+            .filter(|path| actions::containing_root(roots, path) == Some(root.as_path()))
+            .cloned()
+            .collect();
+        records.extend(pair_moved_files(&moved_from_root, &mut fresh, facts));
+    }
+    records
+}
+
 /// Report paths for the export field: JSON is the typed path (default
 /// `report.json`) and CSV shares its stem.
 fn report_paths(input: &str) -> (PathBuf, PathBuf) {
@@ -312,27 +401,36 @@ fn pair_key(a: &Path, b: &Path) -> (String, String) {
 }
 
 /// Pair filter of a scan: a pair may group only when it is not on the ignore
-/// list and not a pair of two reference (master) files.
+/// list, not a pair of two reference (master) files (following inherited
+/// folder states), and, when roots are isolated, under the same root.
 fn pair_filter<'a>(
     ignored: &'a HashSet<(String, String)>,
+    folder_states: &'a [FolderStateEntry],
     reference_folders: &'a [PathBuf],
+    roots: &'a [PathBuf],
+    isolate_roots: bool,
 ) -> impl Fn(&Path, &Path) -> bool + 'a {
+    let root_indexer = RootIndexer::new(roots);
     move |a, b| {
-        !ignored.contains(&pair_key(a, b)) && pair_allowed_by_reference(a, b, reference_folders)
+        !ignored.contains(&pair_key(a, b))
+            && pair_allowed_by_folder_state(a, b, folder_states, reference_folders)
+            && (!isolate_roots || root_indexer.pair_allowed(a, b))
     }
 }
 
 /// Defense in depth for the cleanup planner: reference-folder members are
 /// masters and never cleanup targets, even when a group slipped through.
-fn without_reference_actions(plan: ActionPlan, reference_folders: &[PathBuf]) -> ActionPlan {
-    if reference_folders.is_empty() {
+fn without_reference_actions(
+    plan: ActionPlan,
+    folder_states: &[FolderStateEntry],
+    reference_folders: &[PathBuf],
+) -> ActionPlan {
+    if folder_states.is_empty() && reference_folders.is_empty() {
         return plan;
     }
     let mut actions = plan.actions;
     actions.retain(|planned| {
-        !reference_folders
-            .iter()
-            .any(|folder| planned.path.starts_with(folder))
+        folder_state_of(&planned.path, folder_states, reference_folders) != FolderState::Reference
     });
     ActionPlan {
         reclaimed_bytes: actions.iter().map(|planned| planned.size).sum(),
@@ -473,12 +571,14 @@ impl KeeperMemo {
 
 /// Effective keeper and best-quality member of every group. Facts come from
 /// `entries_by_path` (a missing entry ranks as unknown), never from a scan of
-/// the whole entry list per member.
+/// the whole entry list per member. Members under `originals` win the keeper
+/// choice.
 pub(crate) fn resolve_keepers(
     groups: &[NearDuplicateGroup],
     keepers: &HashMap<usize, PathBuf>,
     entries_by_path: &HashMap<&Path, &ScannedEntry>,
     criteria: &QualityCriteria,
+    originals: &[PathBuf],
 ) -> (Vec<Option<PathBuf>>, Vec<Option<usize>>) {
     let mut effective = Vec::with_capacity(groups.len());
     let mut best = Vec::with_capacity(groups.len());
@@ -493,11 +593,12 @@ pub(crate) fn resolve_keepers(
                     .unwrap_or_default()
             })
             .collect();
-        effective.push(effective_keeper(
+        effective.push(effective_keeper_protected(
             &group.paths,
             &facts,
             criteria,
             keepers.get(&index).map(PathBuf::as_path),
+            originals,
         ));
         best.push(criteria.best_index(&facts));
     }
@@ -522,8 +623,11 @@ pub(crate) fn touch_thumbnail_lru(
 
 pub struct GuiApp {
     root: PathBuf,
+    /// Every root of the last scan (`;`-separated folder input).
+    roots: Vec<PathBuf>,
     root_input: String,
     reference_input: String,
+    originals_input: String,
     db: PathBuf,
     settings_path: PathBuf,
     pub(crate) config: Config,
@@ -555,7 +659,11 @@ pub struct GuiApp {
     /// up before the first save overwrites it.
     preserve_settings_file: bool,
     pub(crate) scanning: bool,
-    scan_rx: Option<Receiver<Result<ScanPayload, String>>>,
+    scan_rx: Option<Receiver<ScanMessage>>,
+    /// Token the toolbar's Cancel button sets; the scan worker checks it.
+    cancel_flag: Option<Arc<AtomicBool>>,
+    /// Latest progress report: done, total and stage label.
+    scan_progress: Option<(usize, usize, &'static str)>,
     confirm_move: bool,
     pub(crate) last_moves: Vec<MoveRecord>,
     pub(crate) pending_hardlink: Option<(PathBuf, PathBuf)>,
@@ -602,6 +710,22 @@ pub struct GuiApp {
     pub(crate) compare_show_diff: bool,
 }
 
+/// Hardlink replace is refused when either side is an original, unless forced.
+fn hardlink_allowed(keeper: &Path, member: &Path, originals: &[PathBuf], force: bool) -> bool {
+    force || !(is_under_any(keeper, originals) || is_under_any(member, originals))
+}
+
+/// Roots typed into the folder field: `;`-separated, trimmed, empty parts
+/// dropped.
+pub(crate) fn split_roots(input: &str) -> Vec<PathBuf> {
+    input
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
 impl GuiApp {
     pub fn new(root: Option<PathBuf>, ctx: &egui::Context) -> Self {
         let db = std::env::current_dir()
@@ -620,6 +744,11 @@ impl GuiApp {
             None if !settings.root_input.trim().is_empty() => settings.root_input.clone(),
             None => ".".to_string(),
         };
+        let roots = split_roots(&root_input);
+        let root = roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(root_input.trim()));
         let dark_mode_preference = settings.dark_mode;
         if let Some(dark) = dark_mode_preference {
             ctx.set_theme(if dark {
@@ -629,9 +758,11 @@ impl GuiApp {
             });
         }
         let mut app = Self {
-            root: PathBuf::from(root_input.trim()),
+            root,
+            roots,
             root_input,
             reference_input: settings.reference_input.clone(),
+            originals_input: String::new(),
             db,
             settings_path,
             config: settings.config.clone(),
@@ -657,6 +788,8 @@ impl GuiApp {
             preserve_settings_file: preserve_file,
             scanning: false,
             scan_rx: None,
+            cancel_flag: None,
+            scan_progress: None,
             confirm_move: false,
             last_moves: Vec::new(),
             pending_hardlink: None,
@@ -731,15 +864,20 @@ impl GuiApp {
         if self.scanning {
             return;
         }
-        let root = PathBuf::from(self.root_input.trim());
-        if !root.is_dir() {
+        let roots = split_roots(&self.root_input);
+        let Some(root) = roots.first().cloned() else {
+            self.status = "Enter at least one folder path.".to_string();
+            return;
+        };
+        if let Some(missing) = roots.iter().find(|root| !root.is_dir()) {
             self.status = format!(
                 "Not a folder: {}. Choose a folder that exists.",
-                root.display()
+                missing.display()
             );
             return;
         }
-        self.root = root.clone();
+        self.root = root;
+        self.roots = roots.clone();
         self.aliases.clear();
         // A plan drawn for the previous results must not survive a rescan:
         // its paths could act on files that are no longer duplicates.
@@ -750,6 +888,9 @@ impl GuiApp {
         let db = self.db.clone();
         let (tx, rx) = mpsc::channel();
         self.scan_rx = Some(rx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel.clone());
+        self.scan_progress = None;
         self.scanning = true;
         self.status = "Scanning...".to_string();
 
@@ -761,41 +902,92 @@ impl GuiApp {
                         "Cannot open the cache database: {err}. Check that the file is writable."
                     )
                 })?;
-                let outcome = scan(&root, &config, &mut cache, &source)
+                let progress_tx = tx.clone();
+                let on_progress = move |progress: ScanProgress| {
+                    let _ = progress_tx.send(ScanMessage::Progress {
+                        done: progress.done,
+                        total: progress.total,
+                        stage: stage_label(progress.stage),
+                    });
+                };
+                let control = ScanControl {
+                    cancel: Some(cancel.as_ref()),
+                    on_progress: Some(&on_progress),
+                };
+                let outcome = scan_roots_with_control(&roots, &config, &mut cache, &source, &control)
                     .map_err(|err| format!("Scan failed: {err:#}. Check the folder and try again."))?;
-                // Thumbnails of vanished or changed files can never be reused:
-                // drop them so the SQLite cache does not grow without bound.
-                let _ = cache.prune_thumbnails();
-                // Pairs the user marked as "not a duplicate" never group again.
-                let ignored: std::collections::HashSet<(String, String)> = cache
-                    .ignored_pairs()
-                    .map(|pairs| pairs.into_iter().collect())
-                    .unwrap_or_default();
-                let reference_folders = config.reference_folders.clone();
-                let pair_allowed = pair_filter(&ignored, &reference_folders);
-                // PDQ has its own grouping pipeline: its groups replace the
-                // pair-comparison ones. The normal entries stay, so metadata and
-                // keeper lookups still work. Both pipelines share the pair
-                // filter, so ignored pairs and two-master pairs never group.
-                let (groups, note) = if config.fingerprint == FingerprintKind::PDQ {
-                    let pdq = scan_pdq_collect(&root, &config, &mut cache, &source)
-                        .map_err(|err| format!("PDQ scan failed: {err:#}"))?;
-                    let groups = compare_pdq_entries_with(&pdq.entries, &config, pair_allowed);
-                    (groups, pdq_note(&pdq.errors))
-                } else {
-                    compare_entries_for_gui(
-                        &outcome.entries,
-                        &config,
-                        pair_allowed,
-                        &mut cache,
-                        &source,
-                    )
-                };
-                let partial_groups = if config.enable_partial_clip_detection {
-                    find_partial_clips(&outcome.entries, &config, &source)
-                } else {
-                    Vec::new()
-                };
+                let mut cancelled = outcome.cancelled;
+                let mut groups = Vec::new();
+                let mut partial_groups = Vec::new();
+                let mut note = None;
+                if !cancelled {
+                    // Thumbnails of vanished or changed files can never be reused:
+                    // drop them so the SQLite cache does not grow without bound.
+                    let _ = cache.prune_thumbnails();
+                    // Pairs the user marked as "not a duplicate" never group again.
+                    let ignored: std::collections::HashSet<(String, String)> = cache
+                        .ignored_pairs()
+                        .map(|pairs| pairs.into_iter().collect())
+                        .unwrap_or_default();
+                    let reference_folders = config.reference_folders.clone();
+                    let folder_states = config.folder_states.clone();
+                    let pair_allowed = pair_filter(
+                        &ignored,
+                        &folder_states,
+                        &reference_folders,
+                        &roots,
+                        config.isolate_roots,
+                    );
+                    // PDQ has its own grouping pipeline: its groups replace the
+                    // pair-comparison ones. The normal entries stay, so metadata and
+                    // keeper lookups still work. Both pipelines share the pair
+                    // filter, so ignored pairs and two-master pairs never group.
+                    if config.fingerprint == FingerprintKind::PDQ {
+                        let mut pdq_entries = Vec::new();
+                        let mut pdq_errors = Vec::new();
+                        for root in &roots {
+                            if is_cancelled(Some(cancel.as_ref())) {
+                                cancelled = true;
+                                break;
+                            }
+                            let pdq = scan_pdq_collect_with_control(
+                                root, &config, &mut cache, &source, &control,
+                            )
+                            .map_err(|err| format!("PDQ scan failed: {err:#}"))?;
+                            pdq_entries.extend(pdq.entries);
+                            pdq_errors.extend(pdq.errors);
+                            if pdq.cancelled {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                        if !cancelled {
+                            groups = compare_pdq_entries_with(&pdq_entries, &config, pair_allowed);
+                            note = pdq_note(&pdq_errors);
+                        }
+                    } else {
+                        (groups, note) = compare_entries_for_gui(
+                            &outcome.entries,
+                            &config,
+                            pair_allowed,
+                            &mut cache,
+                            &source,
+                            &tx,
+                            Some(cancel.as_ref()),
+                        );
+                    }
+                    if should_run_partial(
+                        config.enable_partial_clip_detection,
+                        cancelled,
+                        Some(cancel.as_ref()),
+                    ) {
+                        send_stage(&tx, ScanStage::Partial, 0, outcome.entries.len());
+                        partial_groups = find_partial_clips(&outcome.entries, &config, &source);
+                    }
+                    // Grouping and partial matching cannot observe the token:
+                    // a Cancel pressed during them is only seen here.
+                    cancelled = final_cancelled(cancelled, Some(cancel.as_ref()));
+                }
                 Ok(ScanPayload {
                     entries: outcome.entries,
                     groups,
@@ -803,76 +995,113 @@ impl GuiApp {
                     broken: outcome.broken,
                     aliases: outcome.aliases,
                     note,
+                    cancelled,
                 })
             })();
-            let _ = tx.send(result);
+            let _ = tx.send(ScanMessage::Finished(result));
         });
     }
 
+    /// Resets the scan worker state after it finished or went away.
+    fn finish_scan(&mut self) {
+        self.scanning = false;
+        self.scan_rx = None;
+        self.cancel_flag = None;
+        self.scan_progress = None;
+    }
+
+    /// Drains the scan worker's messages: progress updates the bar, a finished
+    /// scan either replaces the results or, when cancelled, keeps the previous
+    /// ones and says so.
     fn poll_scan(&mut self) {
-        let Some(rx) = &self.scan_rx else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(Ok(payload)) => {
-                let ScanPayload {
-                    entries,
-                    groups,
-                    partial_groups,
-                    broken,
-                    aliases,
-                    note,
-                } = payload;
-                let mut status = format!(
-                    "{}, {}, {}",
-                    files(entries.len()),
-                    count_noun(groups.len(), "duplicate group", "duplicate groups"),
-                    count_noun(
-                        partial_groups.len(),
-                        "partial clip group",
-                        "partial clip groups"
-                    )
-                );
-                if let Some(note) = note {
-                    status.push_str("; ");
-                    status.push_str(&note);
+        let mut finished = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.scan_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ScanMessage::Progress {
+                        done,
+                        total,
+                        stage,
+                    }) => {
+                        self.scan_progress = Some((done, total, stage));
+                    }
+                    Ok(ScanMessage::Finished(result)) => {
+                        finished = Some(result);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
-                self.status = status;
-                self.entries = entries;
-                self.groups = groups;
-                self.partial_groups = partial_groups;
-                self.broken_media = broken;
-                self.aliases = aliases;
-                self.forget_thumbnails();
-                self.selected
-                    .retain(|path| self.entries.iter().any(|entry| &entry.path == path));
-                // The selection was reset wholesale: old snapshots would
-                // restore paths from a previous scan.
-                self.selection_undo.clear();
-                // A rescan may reorder or drop groups: keeper overrides only
-                // survive while their path is still a member of their group.
-                self.keepers.retain(|index, path| {
-                    self.groups
-                        .get(*index)
-                        .is_some_and(|group| group.paths.contains(path))
-                });
-                self.clamp_focused_group();
-                self.keeper_memo.invalidate();
-                self.scanning = false;
-                self.scan_rx = None;
-            }
-            Ok(Err(err)) => {
-                self.status = err;
-                self.scanning = false;
-                self.scan_rx = None;
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                self.status = "Scan worker stopped unexpectedly. Press Scan to retry.".to_string();
-                self.scanning = false;
-                self.scan_rx = None;
             }
         }
+        if disconnected {
+            self.status = "Scan worker stopped unexpectedly. Press Scan to retry.".to_string();
+            self.finish_scan();
+            return;
+        }
+        let Some(result) = finished else {
+            return;
+        };
+        self.finish_scan();
+        let payload = match result {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.status = err;
+                return;
+            }
+        };
+        if !should_replace_results(payload.cancelled) {
+            self.status = "Scan cancelled".to_string();
+            return;
+        }
+        let ScanPayload {
+            entries,
+            groups,
+            partial_groups,
+            broken,
+            aliases,
+            note,
+            ..
+        } = payload;
+        let mut status = format!(
+            "{}, {}, {}",
+            files(entries.len()),
+            count_noun(groups.len(), "duplicate group", "duplicate groups"),
+            count_noun(
+                partial_groups.len(),
+                "partial clip group",
+                "partial clip groups"
+            )
+        );
+        if let Some(note) = note {
+            status.push_str("; ");
+            status.push_str(&note);
+        }
+        self.status = status;
+        self.entries = entries;
+        self.groups = groups;
+        self.partial_groups = partial_groups;
+        self.broken_media = broken;
+        self.aliases = aliases;
+        self.forget_thumbnails();
+        self.selected
+            .retain(|path| self.entries.iter().any(|entry| &entry.path == path));
+        // The selection was reset wholesale: old snapshots would
+        // restore paths from a previous scan.
+        self.selection_undo.clear();
+        // A rescan may reorder or drop groups: keeper overrides only
+        // survive while their path is still a member of their group.
+        self.keepers.retain(|index, path| {
+            self.groups
+                .get(*index)
+                .is_some_and(|group| group.paths.contains(path))
+        });
+        self.clamp_focused_group();
+        self.keeper_memo.invalidate();
     }
 
     /// Starts the thumbnail worker on first use; one thread serves the app
@@ -1074,25 +1303,31 @@ impl GuiApp {
             &self.selected,
             FileAction::MoveToQuarantine,
             &facts,
+            &self.config.originals_folders,
         );
         if plan.actions.is_empty() {
             self.status = "Nothing to move: every group keeps at least one file.".to_string();
             return;
         }
 
-        // The plan knows the originals; the quarantine folder diff tells where
-        // each one landed, so the batch stays undoable and auditable.
-        let quarantine = self.root.join(QUARANTINE_DIR_NAME);
-        let before = quarantine_files(&quarantine);
-        let report = actions::execute(&self.root, &plan, false);
-        let mut fresh: Vec<PathBuf> = quarantine_files(&quarantine)
-            .difference(&before)
-            .cloned()
+        // The plan knows the originals; each root's quarantine folder diff
+        // tells where each one landed, so the batch stays undoable and
+        // auditable even when the scan covered several roots.
+        let quarantines: Vec<(PathBuf, BTreeSet<PathBuf>)> = self
+            .roots
+            .iter()
+            .map(|root| {
+                (
+                    root.clone(),
+                    quarantine_files(&root.join(QUARANTINE_DIR_NAME)),
+                )
+            })
             .collect();
+        let report = actions::execute_in_roots(&self.roots, &plan, false);
         for path in &report.done {
             self.selected.remove(path);
         }
-        let records = pair_moved_files(&report.done, &mut fresh, &facts);
+        let records = pair_moved_files_per_root(&self.roots, &quarantines, &report.done, &facts);
 
         let mut errors: Vec<String> = report
             .failed
@@ -1142,8 +1377,13 @@ impl GuiApp {
             &self.selected,
             self.cleanup_action.clone(),
             &self.entry_facts(),
+            &self.config.originals_folders,
         );
-        without_reference_actions(plan, &self.config.reference_folders)
+        without_reference_actions(
+            plan,
+            &self.config.folder_states,
+            &self.config.reference_folders,
+        )
     }
 
     /// Draws the cleanup preview window: the planned actions, their reclaimed
@@ -1246,7 +1486,7 @@ impl GuiApp {
             self.action_preview = Some(plan);
             return;
         }
-        let report = actions::execute(&self.root, &plan, false);
+        let report = actions::execute_in_roots(&self.roots, &plan, false);
         let mut status = format!(
             "{} action(s) done, {} reclaimed",
             report.done.len(),
@@ -1270,7 +1510,7 @@ impl GuiApp {
     fn export_report(&mut self, csv: bool) {
         self.refresh_keeper_memo();
         let mut report = ReportData::capture_with_broken(
-            &self.root,
+            &self.roots,
             &self.config,
             &self.entries,
             &self.groups,
@@ -1371,6 +1611,18 @@ impl GuiApp {
 
     fn execute_hardlink(&mut self, keeper: &Path, member: &Path) {
         self.pending_hardlink = None;
+        if !hardlink_allowed(
+            keeper,
+            member,
+            &self.config.originals_folders,
+            self.config.force_hardlink,
+        ) {
+            self.status = format!(
+                "Refusing to replace {} with a hardlink: it is inside an originals folder. Enable force hardlink to override.",
+                member.display()
+            );
+            return;
+        }
         let result = if self.config.force_hardlink {
             replace_with_hardlink_force(keeper, member)
         } else {
@@ -1484,6 +1736,66 @@ impl GuiApp {
         }
     }
 
+    /// Originals folders hold the only original copies: their members win the
+    /// keeper choice and are never cleanup targets. Mirrors the reference
+    /// section; changing the list invalidates the keeper memo.
+    fn originals_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Originals folder:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.originals_input)
+                    .desired_width(380.0)
+                    .hint_text("Folder with the original copies"),
+            );
+            let can_add = !self.scanning && !self.originals_input.trim().is_empty();
+            if ui
+                .add_enabled(can_add, egui::Button::new("Add originals folder"))
+                .on_disabled_hover_text("Enter a folder path first, and wait for the scan to finish")
+                .clicked()
+            {
+                let path = PathBuf::from(self.originals_input.trim());
+                if self.config.originals_folders.contains(&path) {
+                    self.status = format!("Already an originals folder: {}", path.display());
+                } else {
+                    self.config.originals_folders.push(path);
+                    self.originals_input.clear();
+                    self.keeper_memo.invalidate();
+                    self.start_scan();
+                    self.persist_settings();
+                }
+            }
+        });
+        if self.config.originals_folders.is_empty() {
+            ui.label("No originals folders: the best-quality member is the keeper.");
+            return;
+        }
+        // Snapshot the flag and defer the removal: the list closure borrows
+        // `config.originals_folders`, so it must not call `&mut self`.
+        let scanning = self.scanning;
+        let mut remove: Option<usize> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Originals folders:");
+            for (index, folder) in self.config.originals_folders.iter().enumerate() {
+                ui.group(|ui| {
+                    ui.label(folder.display().to_string());
+                    if ui
+                        .add_enabled(!scanning, egui::Button::new("Remove"))
+                        .on_disabled_hover_text("Wait for the scan to finish")
+                        .clicked()
+                    {
+                        remove = Some(index);
+                    }
+                });
+            }
+        });
+        if let Some(index) = remove {
+            self.config.originals_folders.remove(index);
+            self.keeper_memo.invalidate();
+            self.start_scan();
+            self.persist_settings();
+        }
+    }
+
     /// Quality criteria configured in the settings window.
     pub(crate) fn quality_criteria(&self) -> QualityCriteria {
         QualityCriteria {
@@ -1501,8 +1813,13 @@ impl GuiApp {
             return;
         }
         let entries_by_path = entries_by_path(&self.entries);
-        let (effective, best) =
-            resolve_keepers(&self.groups, &self.keepers, &entries_by_path, &criteria);
+        let (effective, best) = resolve_keepers(
+            &self.groups,
+            &self.keepers,
+            &entries_by_path,
+            &criteria,
+            &self.config.originals_folders,
+        );
         self.keeper_memo.store(criteria, effective, best);
     }
 
@@ -1645,6 +1962,19 @@ impl eframe::App for GuiApp {
             {
                 self.start_scan();
             }
+            if self.scanning {
+                let (done, total, stage) = self.scan_progress.unwrap_or((0, 0, "Scanning"));
+                ui.add(
+                    egui::ProgressBar::new(progress_fraction(done, total))
+                        .desired_width(180.0)
+                        .text(format!("{stage} {done}/{total}")),
+                );
+                if ui.button("Cancel").clicked() {
+                    if let Some(cancel) = &self.cancel_flag {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
             let mut chosen = self.profile;
             egui::ComboBox::from_label("Profile")
                 .selected_text(self.profile.label())
@@ -1678,6 +2008,7 @@ impl eframe::App for GuiApp {
             }
         });
         self.reference_section(ui);
+        self.originals_section(ui);
         let mut dismiss_warning = false;
         ui.horizontal(|ui| {
             let can_move = !self.selected.is_empty() && !self.scanning;
@@ -1793,8 +2124,12 @@ impl eframe::App for GuiApp {
 
         if self.confirm_move {
             self.refresh_keeper_memo();
-            let movable =
-                movable_paths_for(&self.groups, &self.selected, self.keeper_memo.effective());
+            let movable = movable_paths_protected(
+                &self.groups,
+                &self.selected,
+                self.keeper_memo.effective(),
+                &self.config.originals_folders,
+            );
             let mut open = true;
             egui::Window::new("Move to quarantine?")
                 .collapsible(false)
@@ -1802,10 +2137,14 @@ impl eframe::App for GuiApp {
                 .open(&mut open)
                 .show(ui.ctx(), |ui| {
                     let quarantine_dir = videoduplicate::quarantine::QUARANTINE_DIR_NAME;
+                    let destination = if self.roots.len() > 1 {
+                        format!("the {quarantine_dir} folder of each root")
+                    } else {
+                        format!("{}\\{quarantine_dir}", self.root.display())
+                    };
                     ui.label(format!(
-                        "Move {} to {}\\{quarantine_dir}?",
-                        files(movable.len()),
-                        self.root.display()
+                        "Move {} to {destination}?",
+                        files(movable.len())
                     ));
                     ui.label("The files are kept on disk and this can be undone.");
                     ui.horizontal(|ui| {
@@ -1876,6 +2215,7 @@ impl eframe::App for GuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use videoduplicate::config::TolerancePreset;
     use videoduplicate::pdq::PdqHash;
     use videoduplicate::pdq_scan::{compare_pdq_entries, PdqEntry};
     use videoduplicate::probe::EntryKind;
@@ -1898,6 +2238,15 @@ mod tests {
             fps: None,
             captured_millis: None,
         }
+    }
+
+    #[test]
+    fn root_input_splits_on_semicolons() {
+        assert_eq!(
+            split_roots(" C:/a ; D:/b ;; "),
+            vec![PathBuf::from("C:/a"), PathBuf::from("D:/b")]
+        );
+        assert_eq!(split_roots(""), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -1960,6 +2309,25 @@ mod tests {
         assert_eq!(config.max_depth, Some(3));
         assert!(config.include_hidden_dirs);
         assert!(config.force_hardlink);
+    }
+
+    #[test]
+    fn profile_switch_keeps_non_comparison_settings() {
+        let mut config = Config {
+            verify_media_decode: true,
+            enable_ai_similarity: true,
+            comparison_side: 16,
+            hash_side: 16,
+            tolerance_preset: Some(TolerancePreset::Strict),
+            ..Config::default()
+        };
+        Profile::PartialClips.apply(&mut config);
+        assert!(config.enable_partial_clip_detection);
+        assert!(config.verify_media_decode);
+        assert!(config.enable_ai_similarity);
+        assert_eq!(config.comparison_side, 16);
+        assert_eq!(config.hash_side, 16);
+        assert_eq!(config.tolerance_preset, Some(TolerancePreset::Strict));
     }
 
     #[test]
@@ -2069,7 +2437,7 @@ mod tests {
         let entries = vec![pdq_entry("a.mp4", 7), pdq_entry("b.mp4", 7)];
         let ignored: HashSet<(String, String)> =
             HashSet::from([("a.mp4".to_string(), "b.mp4".to_string())]);
-        let pair_allowed = pair_filter(&ignored, &[]);
+        let pair_allowed = pair_filter(&ignored, &[], &[], &[], false);
 
         assert!(
             compare_pdq_entries_with(&entries, &Config::default(), pair_allowed).is_empty(),
@@ -2083,7 +2451,7 @@ mod tests {
     fn reference_folders_filter_pdq_pairs() {
         let masters = [PathBuf::from("C:/library")];
         let ignored = HashSet::new();
-        let pair_allowed = pair_filter(&ignored, &masters);
+        let pair_allowed = pair_filter(&ignored, &[], &masters, &[], false);
 
         assert!(!pair_allowed(
             Path::new("C:/library/a.mp4"),
@@ -2093,6 +2461,17 @@ mod tests {
             Path::new("C:/library/a.mp4"),
             Path::new("C:/downloads/c.mp4")
         ));
+    }
+
+    #[test]
+    fn isolated_roots_only_group_pairs_under_the_same_root() {
+        let ignored = HashSet::new();
+        let roots = [PathBuf::from("C:/a"), PathBuf::from("C:/b")];
+        let isolated = pair_filter(&ignored, &[], &[], &roots, true);
+        assert!(!isolated(Path::new("C:/a/x.mp4"), Path::new("C:/b/y.mp4")));
+        assert!(isolated(Path::new("C:/a/x.mp4"), Path::new("C:/a/y.mp4")));
+        let open = pair_filter(&ignored, &[], &[], &roots, false);
+        assert!(open(Path::new("C:/a/x.mp4"), Path::new("C:/b/y.mp4")));
     }
 
     #[test]
@@ -2111,7 +2490,7 @@ mod tests {
             (PathBuf::from("C:/library/b.mp4"), (10, 1)),
             (PathBuf::from("C:/downloads/c.mp4"), (20, 1)),
         ]);
-        let plan = actions::plan(&groups, &keepers, &selected, FileAction::Delete, &facts);
+        let plan = actions::plan(&groups, &keepers, &selected, FileAction::Delete, &facts, &[]);
         assert!(
             plan.actions
                 .iter()
@@ -2119,7 +2498,7 @@ mod tests {
             "without the guard the master is a cleanup target"
         );
 
-        let plan = without_reference_actions(plan, &[PathBuf::from("C:/library")]);
+        let plan = without_reference_actions(plan, &[], &[PathBuf::from("C:/library")]);
 
         assert_eq!(
             plan.actions
@@ -2145,6 +2524,7 @@ mod tests {
             &selected,
             FileAction::MoveToQuarantine,
             &facts,
+            &[],
         );
         let fresh = actions::plan(
             &groups,
@@ -2152,6 +2532,7 @@ mod tests {
             &selected,
             FileAction::MoveToQuarantine,
             &facts,
+            &[],
         );
         // The keeper move swapped which file is the cleanup target.
         assert_eq!(preview.actions[0].path, PathBuf::from("b.mp4"));
@@ -2208,14 +2589,43 @@ mod tests {
         let criteria = QualityCriteria::default();
 
         let (effective, best) =
-            resolve_keepers(&groups, &HashMap::new(), &by_path, &criteria);
+            resolve_keepers(&groups, &HashMap::new(), &by_path, &criteria, &[]);
         assert_eq!(effective, vec![Some(PathBuf::from("high.mp4"))]);
         assert_eq!(best, vec![Some(1)]);
 
         // An explicit keeper overrides the quality pick.
         let keepers = HashMap::from([(0, PathBuf::from("low.mp4"))]);
-        let (effective, _) = resolve_keepers(&groups, &keepers, &by_path, &criteria);
+        let (effective, _) = resolve_keepers(&groups, &keepers, &by_path, &criteria, &[]);
         assert_eq!(effective, vec![Some(PathBuf::from("low.mp4"))]);
+    }
+
+    #[test]
+    fn hardlink_replace_refuses_originals_unless_forced() {
+        let originals = [PathBuf::from("backup")];
+        assert!(!hardlink_allowed(
+            Path::new("backup/a.mp4"),
+            Path::new("work/a.mp4"),
+            &originals,
+            false
+        ));
+        assert!(!hardlink_allowed(
+            Path::new("work/a.mp4"),
+            Path::new("backup/a.mp4"),
+            &originals,
+            false
+        ));
+        assert!(hardlink_allowed(
+            Path::new("work/a.mp4"),
+            Path::new("work/b.mp4"),
+            &originals,
+            false
+        ));
+        assert!(hardlink_allowed(
+            Path::new("backup/a.mp4"),
+            Path::new("work/a.mp4"),
+            &originals,
+            true
+        ));
     }
 
     #[test]
@@ -2256,5 +2666,87 @@ mod tests {
             MISSING_ENTRY_REASON
         );
         assert!(MISSING_ENTRY_REASON.contains("rescan"));
+    }
+
+    #[test]
+    fn move_records_pair_each_root_with_its_own_quarantine() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let roots = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        // Before the move: the first root already quarantines a same-named file.
+        std::fs::create_dir_all(first.path().join(".duplicates")).unwrap();
+        std::fs::write(first.path().join(".duplicates/clip.mp4"), b"old").unwrap();
+        let before: Vec<(PathBuf, BTreeSet<PathBuf>)> = roots
+            .iter()
+            .map(|root| (root.clone(), quarantine_files(&root.join(".duplicates"))))
+            .collect();
+        // The move: both roots quarantine a clip.mp4; the first one collides
+        // and lands as "clip (1).mp4".
+        std::fs::write(first.path().join(".duplicates/clip (1).mp4"), b"one").unwrap();
+        std::fs::create_dir_all(second.path().join(".duplicates")).unwrap();
+        std::fs::write(second.path().join(".duplicates/clip.mp4"), b"two").unwrap();
+        let done = vec![
+            first.path().join("clip.mp4"),
+            second.path().join("clip.mp4"),
+        ];
+
+        let records = pair_moved_files_per_root(&roots, &before, &done, &HashMap::new());
+
+        assert_eq!(records.len(), 2);
+        for record in &records {
+            assert!(
+                record.moved.starts_with(record.original.parent().unwrap()),
+                "{} was paired with {}",
+                record.original.display(),
+                record.moved.display()
+            );
+        }
+    }
+
+    #[test]
+    fn progress_fraction_is_clamped() {
+        assert_eq!(progress_fraction(0, 0), 0.0);
+        assert_eq!(progress_fraction(5, 10), 0.5);
+        assert_eq!(progress_fraction(20, 10), 1.0);
+    }
+
+    #[test]
+    fn cancelled_scans_keep_the_previous_results() {
+        assert!(should_replace_results(false));
+        assert!(!should_replace_results(true));
+    }
+
+    #[test]
+    fn stage_labels_are_human_readable() {
+        assert_eq!(stage_label(ScanStage::Sampling), "Scanning");
+        assert_eq!(stage_label(ScanStage::Pdq), "PDQ");
+        assert_eq!(stage_label(ScanStage::Ai), "AI matching");
+    }
+
+    #[test]
+    fn a_cancel_during_pdq_grouping_discards_the_payload() {
+        let cancel = AtomicBool::new(true);
+        // PDQ grouping cannot see the token, so the worker still has
+        // `cancelled = false` afterwards; the final check must catch it.
+        assert!(final_cancelled(false, Some(&cancel)));
+        assert!(!should_replace_results(final_cancelled(false, Some(&cancel))));
+        // Nothing cancelled: the payload is applied.
+        assert!(!final_cancelled(false, None));
+        assert!(should_replace_results(final_cancelled(false, None)));
+        // A phase that already stopped early stays cancelled.
+        assert!(final_cancelled(true, None));
+    }
+
+    #[test]
+    fn a_cancel_during_grouping_skips_the_partial_phase() {
+        let cancel = AtomicBool::new(true);
+        // AI/PDQ grouping cannot see the token, so `cancelled` is still false;
+        // the partial phase must not start after a Cancel.
+        assert!(!should_run_partial(true, false, Some(&cancel)));
+        // Without a Cancel the enabled partial phase runs.
+        assert!(should_run_partial(true, false, None));
+        // Disabled stays disabled, and an already-cancelled scan never starts it.
+        assert!(!should_run_partial(false, false, None));
+        assert!(!should_run_partial(true, true, None));
     }
 }

@@ -29,8 +29,17 @@ mod inner {
         session: Session,
         /// Input name, input side, normalization and output name of the model.
         spec: AiModelSpec,
-        /// `model file stem-input side`: keys cached embeddings to the model.
-        model_id: String,
+        /// File stem of the model; the cache identity adds the spec hash.
+        model_stem: String,
+    }
+
+    /// Cache identity of a model: file stem plus the first 8 hex digits of the
+    /// blake3 hash of its full spec, so any contract change gets fresh
+    /// embeddings instead of stale ones.
+    pub fn model_id_for(stem: &str, spec: &AiModelSpec) -> String {
+        let serialized = serde_json::to_string(spec).unwrap_or_default();
+        let hash = blake3::hash(serialized.as_bytes()).to_hex();
+        format!("{stem}-{}", &hash[..8])
     }
 
     impl OnnxEmbedder {
@@ -54,7 +63,7 @@ mod inner {
                 _environment: environment,
                 session,
                 spec: spec.clone(),
-                model_id: format!("{stem}-{}", spec.input_size),
+                model_stem: stem,
             })
         }
 
@@ -63,10 +72,10 @@ mod inner {
             self.spec.input_size
         }
 
-        /// Cache identity of this model: file stem plus input side, so a
-        /// different model never reuses stale embeddings.
-        pub fn model_id(&self) -> &str {
-            &self.model_id
+        /// Cache identity of this model: file stem plus a hash of the full
+        /// spec, so a different model or contract never reuses stale embeddings.
+        pub fn model_id(&self) -> String {
+            model_id_for(&self.model_stem, &self.spec)
         }
 
         /// Embeds one `size` x `size` RGB24 frame into a quantized, L2-normalized vector.
@@ -214,7 +223,7 @@ mod inner {
 }
 
 #[cfg(feature = "onnx")]
-pub use inner::{build_dense_record, find_ai_partial_clips, OnnxEmbedder};
+pub use inner::{build_dense_record, find_ai_partial_clips, model_id_for, OnnxEmbedder};
 
 #[cfg(feature = "onnx")]
 use anyhow::Context;
@@ -272,6 +281,15 @@ fn select_embedding(shape: &[i64], data: &[f32]) -> anyhow::Result<Vec<f32>> {
 mod tests {
     use super::*;
     use crate::config::AiModelSpec;
+
+    #[test]
+    fn model_id_changes_with_the_spec() {
+        let base = AiModelSpec::default();
+        let changed = AiModelSpec { mean: [0.5, 0.5, 0.5], ..AiModelSpec::default() };
+        assert_ne!(model_id_for("dinov2", &base), model_id_for("dinov2", &changed));
+        assert_eq!(model_id_for("dinov2", &base), model_id_for("dinov2", &AiModelSpec::default()));
+        assert!(model_id_for("dinov2", &base).starts_with("dinov2-"));
+    }
 
     #[test]
     fn embed_rgb_rejects_wrong_frame_size() {
@@ -363,7 +381,7 @@ mod tests {
         let spec = AiModelSpec { input_size: 384, ..AiModelSpec::default() };
         let mut embedder = OnnxEmbedder::with_spec(&model, &spec).unwrap();
         assert_eq!(embedder.input_side(), 384);
-        assert!(embedder.model_id().ends_with("-384"), "{}", embedder.model_id());
+        assert_eq!(embedder.model_id(), model_id_for("dinov2-small-int8", &spec));
 
         // A 224 frame must not be embedded (and cached) under a 384 identity.
         let rgb = vec![0u8; 224 * 224 * 3];

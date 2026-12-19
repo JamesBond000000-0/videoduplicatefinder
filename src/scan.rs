@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 
 use walkdir::WalkDir;
@@ -9,15 +11,17 @@ use walkdir::WalkDir;
 use crate::audio::fingerprint_from_pcm;
 use crate::cache::{decide, Cache, CacheDecision, CachedFile, CachedSample};
 use crate::compare::{compare_with_confirmation, derived_hash_words, duration_matches, SampleSet};
-use crate::config::{Config, FingerprintKind};
+use crate::config::{Config, FingerprintKind, FolderState};
 use crate::fingerprint::{phash, sample_positions, sample_timestamp, verify_gray_scale};
 use crate::group::{connected_components, daisy_chain_split};
 use crate::partial::{
     assign_partial_clip_groups, is_silent_fingerprint, sliding_window_compare,
     verify_partial_clip_visually, PartialMatch,
 };
+use crate::pattern::PatternSet;
 use crate::probe::{EntryKind, MediaInfo};
 use crate::sample::FrameSource;
+use crate::selection::{folder_state_of, is_under};
 
 pub const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp", "heic", "heif",
@@ -62,6 +66,70 @@ pub struct ScanOutcome {
     pub broken: Vec<BrokenMedia>,
     /// Extra paths that are hard links of a scanned entry, keyed by representative.
     pub aliases: BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// True when the scan stopped early because its cancellation token was set.
+    pub cancelled: bool,
+}
+
+/// Which pass of the pipeline a progress report belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanStage {
+    Sampling,
+    Pdq,
+    Ai,
+    Partial,
+    Comparing,
+}
+
+/// One progress report: files finished so far out of the total, and the pass
+/// they were finished in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub done: usize,
+    pub total: usize,
+    pub stage: ScanStage,
+}
+
+/// Optional hooks for a scan: a cancellation token and a progress callback.
+/// Both are shared with the worker threads, so the callback must be `Sync`.
+pub struct ScanControl<'a> {
+    pub cancel: Option<&'a AtomicBool>,
+    pub on_progress: Option<&'a (dyn Fn(ScanProgress) + Sync)>,
+}
+
+impl Default for ScanControl<'_> {
+    fn default() -> Self {
+        Self {
+            cancel: None,
+            on_progress: None,
+        }
+    }
+}
+
+/// True when the token is set; `None` means nothing can cancel.
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|token| token.load(Ordering::SeqCst))
+}
+
+/// Shared progress bookkeeping for one scan. The lock covers the increment and
+/// the callback together, so reports are observed in increasing `done` order.
+struct ProgressReporter<'a> {
+    total: usize,
+    done: Mutex<usize>,
+    on_progress: Option<&'a (dyn Fn(ScanProgress) + Sync)>,
+}
+
+impl ProgressReporter<'_> {
+    fn file_finished(&self) {
+        let mut done = self.done.lock().unwrap();
+        *done += 1;
+        if let Some(on_progress) = self.on_progress {
+            on_progress(ScanProgress {
+                done: *done,
+                total: self.total,
+                stage: ScanStage::Sampling,
+            });
+        }
+    }
 }
 
 /// One media file that samples fine but does not decode end to end.
@@ -108,56 +176,341 @@ pub fn file_kind(path: &Path, include_images: bool) -> Option<EntryKind> {
     }
 }
 
-/// Enumerates the files kept by the scan filters under `root`, sorted.
+/// Result of a walk over one or more roots: the files and directories kept by
+/// the filters, plus the entries the walk could not read.
+#[derive(Debug, Default)]
+pub struct WalkOutcome {
+    pub files: Vec<PathBuf>,
+    /// Every kept directory with its depth below its root (the root is depth 0).
+    pub dirs: Vec<(PathBuf, usize)>,
+    /// Paths the walk could not read, with the reason; never fatal.
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+/// Enumerates the files and directories kept by the walk filters under every
+/// root.
 ///
 /// Directories are pruned when hidden (unless `include_hidden_dirs`), when
-/// they are the `.duplicates` quarantine folder, deeper than `max_depth`,
-/// or matching an `excluded_dirs` pattern. Files outside the size range are
-/// dropped.
-pub fn walk_files(root: &Path, config: &Config) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let walker = WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            if entry.depth() == 0 || !entry.file_type().is_dir() {
-                return true;
+/// they are the `.duplicates` quarantine folder, deeper than `max_depth`, when
+/// matching `excluded_dirs` or `excluded_patterns`, when their inherited folder
+/// state is `Excluded`, or when on another file system and `one_file_system` is
+/// set. Files outside the size, extension or date range, read-only files when
+/// `skip_readonly` is set, and files whose owner or group is outside the
+/// allowed lists (Unix) are dropped, and file symlinks are only kept when
+/// `include_symlinks` is set. Unreadable files
+/// (`skip_unreadable`) and walk errors (permission denied, symlink loops) are
+/// collected in `skipped` instead of aborting.
+pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
+    let patterns = PatternSet::parse(&config.excluded_patterns);
+    let include_extensions: Vec<String> = config
+        .include_extensions
+        .iter()
+        .map(|extension| normalize_extension(extension))
+        .collect();
+    let exclude_extensions: Vec<String> = config
+        .exclude_extensions
+        .iter()
+        .map(|extension| normalize_extension(extension))
+        .collect();
+    let mut outcome = WalkOutcome::default();
+
+    for root in roots {
+        // A file named directly is kept as-is: the user chose it, so it
+        // bypasses the selection filters; only an explicit exclude drops it,
+        // anchored at its parent directory.
+        if root.is_file() {
+            let relative = Path::new(root.file_name().unwrap_or_default());
+            if !patterns.is_excluded(relative, false) {
+                outcome.files.push(root.clone());
             }
-            let name = entry.file_name().to_string_lossy();
-            // The quarantine folder is never scanned, hidden or not.
-            if name == ".duplicates" {
-                return false;
-            }
-            if name.starts_with('.') && !config.include_hidden_dirs {
-                return false;
-            }
-            if config.max_depth.is_some_and(|max| entry.depth() >= max) {
-                return false;
-            }
-            let path = entry.path().to_string_lossy();
-            !config
-                .excluded_dirs
-                .iter()
-                .any(|pattern| dir_matches_pattern(&path, pattern))
-        });
-    for entry in walker.flatten() {
-        if !entry.file_type().is_file() {
             continue;
         }
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        let size = metadata.len();
-        if config.min_file_size.is_some_and(|min| size < min) {
-            continue;
+        let walker = WalkDir::new(root)
+            .follow_links(config.follow_symlinks)
+            .into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 || !entry.file_type().is_dir() {
+                    return true;
+                }
+                let name = entry.file_name().to_string_lossy();
+                // The quarantine folder is never scanned, hidden or not.
+                if name == ".duplicates" {
+                    return false;
+                }
+                if name.starts_with('.') && !config.include_hidden_dirs {
+                    return false;
+                }
+                if config.max_depth.is_some_and(|max| entry.depth() >= max) {
+                    return false;
+                }
+                let path = entry.path().to_string_lossy();
+                if config
+                    .excluded_dirs
+                    .iter()
+                    .any(|pattern| dir_matches_pattern(&path, pattern))
+                {
+                    return false;
+                }
+                let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
+                if patterns.is_excluded(relative, true) {
+                    return false;
+                }
+                if folder_state_of(
+                    entry.path(),
+                    &config.folder_states,
+                    &config.reference_folders,
+                ) == FolderState::Excluded
+                {
+                    return false;
+                }
+                !config.one_file_system || same_file_system(root, entry.path())
+            });
+
+        for entry in walker {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    let path = err.path().map(Path::to_path_buf).unwrap_or_default();
+                    outcome.skipped.push((path, err.to_string()));
+                    continue;
+                }
+            };
+            if entry.file_type().is_dir() {
+                let depth = entry.depth();
+                outcome.dirs.push((entry.into_path(), depth));
+                continue;
+            }
+            let file_type = entry.file_type();
+            if !file_type.is_file() && !file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path().to_path_buf();
+            if patterns.is_excluded(path.strip_prefix(root).unwrap_or(&path), false) {
+                continue;
+            }
+            // A file symlink is kept only when asked for, and its size and
+            // timestamps come from the target. Directory links stay governed
+            // by `follow_symlinks`; a link whose target cannot be read is
+            // reported as skipped, never fatal.
+            let metadata = if file_type.is_symlink() {
+                if !config.include_symlinks {
+                    continue;
+                }
+                match std::fs::metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => metadata,
+                    Ok(_) => continue,
+                    Err(err) => {
+                        outcome.skipped.push((path, err.to_string()));
+                        continue;
+                    }
+                }
+            } else {
+                match entry.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(err) => {
+                        outcome.skipped.push((path, err.to_string()));
+                        continue;
+                    }
+                }
+            };
+            let size = metadata.len();
+            if config.min_file_size.is_some_and(|min| size < min) {
+                continue;
+            }
+            if config.max_file_size.is_some_and(|max| size > max) {
+                continue;
+            }
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(|extension| extension.to_ascii_lowercase());
+            if !include_extensions.is_empty()
+                && !extension
+                    .as_ref()
+                    .is_some_and(|extension| include_extensions.contains(extension))
+            {
+                continue;
+            }
+            if extension
+                .as_ref()
+                .is_some_and(|extension| exclude_extensions.contains(extension))
+            {
+                continue;
+            }
+            let mtime = mtime_millis(&metadata);
+            if config
+                .modified_after_millis
+                .is_some_and(|after| mtime < after)
+            {
+                continue;
+            }
+            if config
+                .modified_before_millis
+                .is_some_and(|before| mtime > before)
+            {
+                continue;
+            }
+            if permission_filtered(&metadata, config) {
+                continue;
+            }
+            if config.skip_unreadable {
+                if let Err(err) = File::open(&path) {
+                    outcome.skipped.push((path, err.to_string()));
+                    continue;
+                }
+            }
+            outcome.files.push(path);
         }
-        if config.max_file_size.is_some_and(|max| size > max) {
-            continue;
-        }
-        files.push(entry.into_path());
     }
-    files.sort();
-    files
+
+    outcome.files.sort();
+    outcome.files.dedup();
+    outcome.dirs.sort();
+    outcome.dirs.dedup();
+    outcome
+}
+
+/// Single-root compatibility wrapper over [`walk_roots`]: the kept files,
+/// sorted.
+pub fn walk_files(root: &Path, config: &Config) -> Vec<PathBuf> {
+    walk_roots(&[root.to_path_buf()], config).files
+}
+
+/// Index of the longest root containing `path`, or `None` when it is under no
+/// root. The longest root wins so a nested root is not shadowed by its parent.
+pub fn path_root_index(path: &Path, roots: &[PathBuf]) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (index, root) in roots.iter().enumerate() {
+        if is_under(path, root) {
+            let depth = root.components().count();
+            if best.is_none_or(|(_, best_depth)| depth > best_depth) {
+                best = Some((index, depth));
+            }
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Whether a pair may group while roots are isolated: both files must resolve
+/// to the same root. A file outside every root is not restricted.
+pub fn pair_allowed_by_root(a: &Path, b: &Path, roots: &[PathBuf]) -> bool {
+    match (path_root_index(a, roots), path_root_index(b, roots)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// Memoizing [`path_root_index`] for pair loops: a path's root index is
+/// resolved once instead of once per pair (pairs are O(n²)).
+pub struct RootIndexer<'a> {
+    roots: &'a [PathBuf],
+    cache: RefCell<HashMap<PathBuf, Option<usize>>>,
+}
+
+impl<'a> RootIndexer<'a> {
+    pub fn new(roots: &'a [PathBuf]) -> Self {
+        Self {
+            roots,
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Same result as [`path_root_index`], computed once per path.
+    pub fn index_of(&self, path: &Path) -> Option<usize> {
+        if let Some(&index) = self.cache.borrow().get(path) {
+            return index;
+        }
+        let index = path_root_index(path, self.roots);
+        self.cache.borrow_mut().insert(path.to_path_buf(), index);
+        index
+    }
+
+    /// Same result as [`pair_allowed_by_root`], with both indexes cached.
+    pub fn pair_allowed(&self, a: &Path, b: &Path) -> bool {
+        match (self.index_of(a), self.index_of(b)) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
+}
+
+/// Reads a path list: NUL-separated when the input contains a NUL byte
+/// (find-style output), newline-separated otherwise. Blank entries are dropped.
+pub fn read_path_list(mut reader: impl std::io::BufRead) -> Vec<PathBuf> {
+    let mut bytes = Vec::new();
+    if reader.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let separator = if bytes.contains(&0) { 0 } else { b'\n' };
+    bytes
+        .split(|byte| *byte == separator)
+        .filter_map(|entry| {
+            let text = String::from_utf8_lossy(entry);
+            let text = text.trim_end_matches('\r');
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(text))
+            }
+        })
+        .collect()
+}
+
+/// Normalizes a configured extension: lowercase, without the leading dot.
+fn normalize_extension(extension: &str) -> String {
+    extension.trim_start_matches('.').to_ascii_lowercase()
+}
+
+/// True when `path` lives on the same file system as `root`: the same device
+/// on Unix, the same drive prefix on Windows.
+fn same_file_system(root: &Path, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (root.metadata(), path.metadata()) {
+            (Ok(root), Ok(metadata)) => root.dev() == metadata.dev(),
+            _ => true,
+        }
+    }
+    #[cfg(windows)]
+    {
+        fn drive_prefix(path: &Path) -> Option<String> {
+            match path.components().next()? {
+                std::path::Component::Prefix(prefix) => {
+                    Some(prefix.as_os_str().to_string_lossy().into_owned())
+                }
+                _ => None,
+            }
+        }
+        match (drive_prefix(root), drive_prefix(path)) {
+            (Some(root), Some(path)) => root.eq_ignore_ascii_case(&path),
+            _ => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (root, path);
+        true
+    }
+}
+
+/// True when the permission filters drop this file: read-only files when
+/// `skip_readonly` is set, or an owner/group outside the allowed lists. The
+/// uid/gid lists are only evaluated on Unix, where they exist; an empty list
+/// allows every value.
+fn permission_filtered(metadata: &std::fs::Metadata, config: &Config) -> bool {
+    let readonly = config.skip_readonly && metadata.permissions().readonly();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        readonly
+            || (!config.allowed_uids.is_empty() && !config.allowed_uids.contains(&metadata.uid()))
+            || (!config.allowed_gids.is_empty() && !config.allowed_gids.contains(&metadata.gid()))
+    }
+    #[cfg(not(unix))]
+    {
+        readonly
+    }
 }
 
 /// Simple wildcard match of a directory path against an exclude pattern:
@@ -237,6 +590,77 @@ pub fn mtime_millis(metadata: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: FileTime,
+    last_access_time: FileTime,
+    last_write_time: FileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "GetFileInformationByHandle"]
+    fn get_file_information_by_handle(
+        file: *mut std::ffi::c_void,
+        information: *mut ByHandleFileInformation,
+    ) -> i32;
+}
+
+/// Stable identity of one file on disk: `dev:ino` on Unix, `volume:index` on
+/// Windows. Two paths that are the same file (a rename, a hard link) share it,
+/// so the cache can follow a file across renames. `None` when it cannot be read.
+pub fn file_identity(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let file = File::open(path).ok()?;
+        let mut information = ByHandleFileInformation::default();
+        // SAFETY: the handle is valid for the open file and the out-pointer
+        // points at a correctly sized, initialized struct.
+        let ok = unsafe {
+            get_file_information_by_handle(
+                file.as_raw_handle() as *mut std::ffi::c_void,
+                &mut information,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let index =
+            ((information.file_index_high as u64) << 32) | information.file_index_low as u64;
+        Some(format!("{}:{}", information.volume_serial_number, index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Cheap content identity: blake3 over the size plus head and tail 64 KiB.
 pub fn content_hash(path: &Path) -> std::io::Result<String> {
     const CHUNK: u64 = 64 * 1024;
@@ -258,6 +682,22 @@ pub fn content_hash(path: &Path) -> std::io::Result<String> {
         hasher.update(&tail);
     }
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Like [`content_hash`], but reuses a hash stored in the file's xattr when
+/// the stored size and mtime still match. Off Unix nothing is stored, so it
+/// is exactly [`content_hash`].
+pub fn content_hash_cached(path: &Path) -> std::io::Result<String> {
+    let metadata = std::fs::metadata(path)?;
+    let (size, mtime) = (metadata.len(), mtime_millis(&metadata));
+    if let Some((stored_size, stored_mtime, hash)) = crate::checksum::read_checksum(path) {
+        if stored_size == size && stored_mtime == mtime {
+            return Ok(hash);
+        }
+    }
+    let hash = content_hash(path)?;
+    crate::checksum::write_checksum(path, size, mtime, &hash);
+    Ok(hash)
 }
 
 fn expected_positions(kind: EntryKind, positions: &[f32]) -> Vec<f64> {
@@ -337,10 +777,27 @@ fn sample_one(
     let path_key = path.to_string_lossy().to_string();
     let expected = expected_positions(kind, positions);
 
-    // Cache lookup, with moved-file relink when the path is unknown.
+    // Cache lookup: the path first, then a rename-aware relink by file
+    // identity, then the older content-hash relink.
     let mut cached = cache.get_file(&path_key)?;
+    let identity = file_identity(path);
     if cached.is_none() {
-        if let Ok(hash) = content_hash(path) {
+        if let Some(identity) = &identity {
+            if let Some(candidate) = cache.get_file_by_identity(identity)? {
+                if !Path::new(&candidate.path).exists() {
+                    match cache.relink(&candidate.path, &path_key) {
+                        Ok(()) => cached = cache.get_file(&path_key)?,
+                        // Another worker linked the same identity first.
+                        Err(rusqlite::Error::SqliteFailure(err, _))
+                            if err.code == rusqlite::ErrorCode::ConstraintViolation => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+        }
+    }
+    if cached.is_none() {
+        if let Ok(hash) = content_hash_cached(path) {
             for candidate in cache.find_by_hash(size, &hash)? {
                 if !Path::new(&candidate.path).exists() {
                     cache.relink(&candidate.path, &path_key)?;
@@ -350,8 +807,24 @@ fn sample_one(
             }
         }
     }
+    // A cache hit backfills the identity column (rows from older databases).
+    if let (Some(identity), Some(entry)) = (&identity, cached.as_mut()) {
+        if entry.identity.as_deref() != Some(identity.as_str()) {
+            cache.set_identity(&path_key, identity)?;
+            entry.identity = Some(identity.clone());
+        }
+    }
+    // The path exists (metadata succeeded above), so a tombstone written while
+    // it was gone no longer applies; a relink can carry one over from the old
+    // path.
+    if let Some(entry) = cached.as_mut() {
+        if entry.missing {
+            cache.clear_tombstone(&path_key)?;
+            entry.missing = false;
+        }
+    }
 
-    let decision = decide(cached.as_ref(), size, mtime, || content_hash(path).ok());
+    let decision = decide(cached.as_ref(), size, mtime, || content_hash_cached(path).ok());
     let samples_compatible = match &cached {
         Some(entry) => {
             let samples = cache.get_samples(&path_key)?;
@@ -474,7 +947,7 @@ fn sample_one(
                 path: path_key.clone(),
                 size,
                 mtime,
-                content_hash: content_hash(path).ok(),
+                content_hash: content_hash_cached(path).ok(),
                 duration,
                 kind,
                 flags,
@@ -488,6 +961,8 @@ fn sample_one(
                 codec: attributes.codec.clone(),
                 fps: attributes.fps,
                 captured_millis,
+                identity: identity.clone(),
+                missing: false,
             })?;
             cache.put_samples(&path_key, &samples)?;
             let audio_fingerprint =
@@ -563,21 +1038,59 @@ fn push_scan_result(outcome: &mut ScanOutcome, path: PathBuf, result: Result<Sca
 }
 
 /// Walks `root`, reuses or refreshes cache entries, samples missing ones.
-///
-/// The walk and hard-link folding run on the calling thread. When the device
-/// and `scan_threads` allow it, the per-file work runs on worker threads, each
-/// with its own cache connection; results are merged in path order, so any
-/// thread count produces the same outcome.
 pub fn scan(
     root: &Path,
     config: &Config,
     cache: &mut Cache,
     source: &dyn FrameSource,
 ) -> anyhow::Result<ScanOutcome> {
+    scan_with_control(root, config, cache, source, &ScanControl::default())
+}
+
+/// Like [`scan`], with a cancellation token and a progress callback. Progress
+/// fires once per finished file (errors included) and `done` only grows; the
+/// cancellation token is checked before each file is taken, so in-flight files
+/// finish. [`ScanOutcome::cancelled`] records whether the token was set.
+pub fn scan_with_control(
+    root: &Path,
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+    control: &ScanControl<'_>,
+) -> anyhow::Result<ScanOutcome> {
+    scan_roots_with_control(&[root.to_path_buf()], config, cache, source, control)
+}
+
+/// Like [`scan`], over several roots: the walk covers every root and the
+/// per-file work is merged into one outcome.
+///
+/// The walk and hard-link folding run on the calling thread. When the device
+/// and `scan_threads` allow it, the per-file work runs on worker threads, each
+/// with its own cache connection; results are merged in path order, so any
+/// thread count produces the same outcome.
+pub fn scan_roots(
+    roots: &[PathBuf],
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+) -> anyhow::Result<ScanOutcome> {
+    scan_roots_with_control(roots, config, cache, source, &ScanControl::default())
+}
+
+/// [`scan_roots`] with a cancellation token and a progress callback.
+pub fn scan_roots_with_control(
+    roots: &[PathBuf],
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+    control: &ScanControl<'_>,
+) -> anyhow::Result<ScanOutcome> {
     let mut outcome = ScanOutcome::default();
     let positions = sample_positions(config.thumbnail_count);
 
-    let mut paths = walk_files(root, config);
+    let walk = walk_roots(roots, config);
+    outcome.errors.extend(walk.skipped);
+    let mut paths = walk.files;
     paths.retain(|path| file_kind(path, config.include_images).is_some());
     if config.treat_hardlinks_as_one {
         let (folded, aliases) = fold_hardlinks(paths);
@@ -585,23 +1098,42 @@ pub fn scan(
         outcome.aliases = aliases;
     }
 
-    let threads = crate::device::effective_parallelism(root, config.scan_threads).min(paths.len());
+    let device_root = roots.first().map_or(Path::new("."), PathBuf::as_path);
+    let threads =
+        crate::device::effective_parallelism(device_root, config.scan_threads).min(paths.len());
+    let reporter = ProgressReporter {
+        total: paths.len(),
+        done: Mutex::new(0),
+        on_progress: control.on_progress,
+    };
     if threads <= 1 {
         for path in paths {
+            if cancelled(control.cancel) {
+                break;
+            }
             let Some(kind) = file_kind(&path, config.include_images) else {
                 continue;
             };
             let result = scan_one(&path, kind, &positions, config, cache, source)
                 .map_err(|err| format!("{err:#}"));
             push_scan_result(&mut outcome, path, result);
+            reporter.file_finished();
         }
     } else {
-        for (path, result) in
-            scan_paths_parallel(&paths, &positions, config, cache.path(), source, threads)
-        {
+        for (path, result) in scan_paths_parallel(
+            &paths,
+            &positions,
+            config,
+            cache.path(),
+            source,
+            threads,
+            control,
+            &reporter,
+        ) {
             push_scan_result(&mut outcome, path, result);
         }
     }
+    outcome.cancelled = cancelled(control.cancel);
     outcome.entries.sort_by(|a, b| a.path.cmp(&b.path));
     outcome.broken.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(outcome)
@@ -611,7 +1143,10 @@ pub fn scan(
 type PathScanResult = (PathBuf, Result<ScannedPath, String>);
 
 /// Scans `paths` with `threads` workers that share the job queue but each own
-/// a cache connection. Returns the results sorted by path.
+/// a cache connection. Workers stop taking jobs once `control.cancel` is set
+/// and report every finished file to the progress reporter. Returns the
+/// results sorted by path.
+#[allow(clippy::too_many_arguments)]
 fn scan_paths_parallel(
     paths: &[PathBuf],
     positions: &[f32],
@@ -619,6 +1154,8 @@ fn scan_paths_parallel(
     cache_path: &Path,
     source: &dyn FrameSource,
     threads: usize,
+    control: &ScanControl<'_>,
+    reporter: &ProgressReporter<'_>,
 ) -> Vec<PathScanResult> {
     let (job_tx, job_rx) = mpsc::channel::<PathBuf>();
     let job_rx = Mutex::new(job_rx);
@@ -636,23 +1173,27 @@ fn scan_paths_parallel(
             let result_tx = result_tx.clone();
             scope.spawn(move || {
                 let next_job = || job_rx.lock().unwrap().recv().ok();
-                let mut cache = match Cache::open(cache_path) {
-                    Ok(cache) => cache,
-                    Err(err) => {
-                        while let Some(path) = next_job() {
-                            let _ = result_tx
-                                .send((path, Err(format!("could not open the cache: {err}"))));
-                        }
-                        return;
+                let mut cache = Cache::open(cache_path)
+                    .map_err(|err| format!("could not open the cache: {err}"));
+                loop {
+                    if cancelled(control.cancel) {
+                        break;
                     }
-                };
-                while let Some(path) = next_job() {
-                    let Some(kind) = file_kind(&path, config.include_images) else {
-                        continue;
+                    let Some(path) = next_job() else {
+                        break;
                     };
-                    let result = scan_one(&path, kind, positions, config, &mut cache, source)
-                        .map_err(|err| format!("{err:#}"));
+                    let result = match &mut cache {
+                        Ok(cache) => match file_kind(&path, config.include_images) {
+                            Some(kind) => {
+                                scan_one(&path, kind, positions, config, cache, source)
+                                    .map_err(|err| format!("{err:#}"))
+                            }
+                            None => continue,
+                        },
+                        Err(message) => Err(message.clone()),
+                    };
                     let _ = result_tx.send((path, result));
+                    reporter.file_finished();
                 }
             });
         }
@@ -899,6 +1440,147 @@ pub fn compare_entries_with_ai(
     groups
 }
 
+/// Cached entries a fresh scan can be matched against, plus how many rows
+/// were dropped because their fingerprint no longer matches the pipeline.
+#[derive(Debug, Default)]
+pub struct DbEntries {
+    pub entries: Vec<ScannedEntry>,
+    pub skipped_incompatible: usize,
+}
+
+/// Memory guard for database-wide matching: each cached entry holds every
+/// sampled frame, so only this many are loaded and the rest are left out.
+const DB_ENTRY_LIMIT: usize = 200_000;
+
+/// One compatible cache row, with the identity it was stored under so a file
+/// is never matched against itself through a second path (hard link, rename).
+struct DbCandidate {
+    entry: ScannedEntry,
+    identity: Option<String>,
+}
+
+/// Reads every untombstoned cache row whose samples still match the current
+/// pipeline, rebuilding the entry the scan would have produced.
+fn db_candidates(cache: &Cache, config: &Config) -> rusqlite::Result<(Vec<DbCandidate>, usize)> {
+    let positions = sample_positions(config.thumbnail_count);
+    let mut candidates = Vec::new();
+    let mut skipped_incompatible = 0usize;
+    for file in cache.list_files(None)? {
+        if file.missing {
+            continue;
+        }
+        if candidates.len() >= DB_ENTRY_LIMIT {
+            eprintln!(
+                "warning: database matching is capped at {DB_ENTRY_LIMIT} cached entries"
+            );
+            break;
+        }
+        let expected = expected_positions(file.kind, &positions);
+        let samples = cache.get_samples(&file.path)?;
+        let compatible = file.is_compatible(
+            crate::fingerprint::FINGERPRINT_ALGORITHM_GRAY_PHASH,
+            crate::fingerprint::FINGERPRINT_VERSION,
+            expected.len(),
+        ) && samples.len() == expected.len()
+            && samples
+                .iter()
+                .zip(&expected)
+                .all(|(sample, &position)| sample.position == position);
+        if !compatible {
+            skipped_incompatible += 1;
+            continue;
+        }
+        candidates.push(DbCandidate {
+            entry: ScannedEntry {
+                path: PathBuf::from(&file.path),
+                kind: file.kind,
+                duration: file.duration,
+                samples,
+                too_dark: file.flags & TOO_DARK != 0,
+                audio_fingerprint: file.audio_fingerprint,
+                size: file.size,
+                mtime: file.mtime,
+                width: file.width,
+                height: file.height,
+                bitrate: file.bitrate,
+                codec: file.codec,
+                fps: file.fps,
+                captured_millis: file.captured_millis,
+            },
+            identity: file.identity,
+        });
+    }
+    Ok((candidates, skipped_incompatible))
+}
+
+/// Every cached entry that can be matched against a fresh scan, plus the
+/// count of rows dropped as incompatible with the current fingerprint
+/// pipeline. Tombstoned rows are not returned.
+pub fn entries_from_cache(cache: &Cache, config: &Config) -> rusqlite::Result<DbEntries> {
+    let (candidates, skipped_incompatible) = db_candidates(cache, config)?;
+    Ok(DbEntries {
+        entries: candidates
+            .into_iter()
+            .map(|candidate| candidate.entry)
+            .collect(),
+        skipped_incompatible,
+    })
+}
+
+/// Groups freshly scanned entries against the rest of the cache: only pairs
+/// with at least one new side are compared, and only groups with at least one
+/// new path are returned. Cached rows that are the same file as a new entry
+/// (same path or identity) never take part, so a file is never grouped with
+/// itself.
+pub fn against_db_groups(
+    new_entries: &[ScannedEntry],
+    config: &Config,
+    cache: &Cache,
+    pair_allowed: impl Fn(&Path, &Path) -> bool,
+) -> rusqlite::Result<Vec<NearDuplicateGroup>> {
+    Ok(against_db_groups_with_stats(new_entries, config, cache, pair_allowed)?.0)
+}
+
+/// [`against_db_groups`], also returning how many cached rows were dropped
+/// because their fingerprint no longer matches the pipeline (the CLI warns).
+pub fn against_db_groups_with_stats(
+    new_entries: &[ScannedEntry],
+    config: &Config,
+    cache: &Cache,
+    pair_allowed: impl Fn(&Path, &Path) -> bool,
+) -> rusqlite::Result<(Vec<NearDuplicateGroup>, usize)> {
+    let (candidates, skipped_incompatible) = db_candidates(cache, config)?;
+    let new_paths: HashSet<&Path> = new_entries.iter().map(|entry| entry.path.as_path()).collect();
+    let new_identities: HashSet<String> = new_entries
+        .iter()
+        .filter_map(|entry| file_identity(&entry.path))
+        .collect();
+
+    let mut combined = new_entries.to_vec();
+    for candidate in candidates {
+        if new_paths.contains(candidate.entry.path.as_path()) {
+            continue;
+        }
+        if candidate
+            .identity
+            .as_ref()
+            .is_some_and(|identity| new_identities.contains(identity))
+        {
+            continue;
+        }
+        combined.push(candidate.entry);
+    }
+
+    let groups = compare_entries_with(&combined, config, |a, b| {
+        (new_paths.contains(a) || new_paths.contains(b)) && pair_allowed(a, b)
+    });
+    let groups = groups
+        .into_iter()
+        .filter(|group| group.paths.iter().any(|path| new_paths.contains(path.as_path())))
+        .collect();
+    Ok((groups, skipped_incompatible))
+}
+
 /// Finds partial clips: a shorter video whose audio fingerprint matches a
 /// window of a longer video (VDF `ScanForPartialDuplicates`).
 pub fn find_partial_clips(
@@ -1004,6 +1686,20 @@ pub fn embed_ai_frames(
     source: &dyn FrameSource,
     embedder: &mut crate::ai_onnx::OnnxEmbedder,
 ) -> anyhow::Result<(AiEmbeddings, Vec<(PathBuf, String)>)> {
+    embed_ai_frames_with_control(entries, config, cache, source, embedder, None)
+}
+
+/// Like [`embed_ai_frames`], but stops before the next entry once `cancel` is
+/// set (the entry in flight finishes). Entries embedded so far are returned.
+#[cfg(feature = "onnx")]
+pub fn embed_ai_frames_with_control(
+    entries: &[ScannedEntry],
+    config: &Config,
+    cache: &mut Cache,
+    source: &dyn FrameSource,
+    embedder: &mut crate::ai_onnx::OnnxEmbedder,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<(AiEmbeddings, Vec<(PathBuf, String)>)> {
     let positions = sample_positions(config.thumbnail_count);
     let size = embedder.input_side();
     let model_id = embedder.model_id().to_string();
@@ -1011,6 +1707,9 @@ pub fn embed_ai_frames(
     let mut errors: Vec<(PathBuf, String)> = Vec::new();
 
     for entry in entries {
+        if cancelled(cancel) {
+            break;
+        }
         if entry.kind != EntryKind::Video || entry.too_dark {
             continue;
         }
@@ -1088,6 +1787,7 @@ pub fn embed_ai_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{FolderState, FolderStateEntry};
     use crate::fingerprint::GRAY_LEN;
     use crate::probe::MediaInfo;
     use std::fs;
@@ -1175,6 +1875,30 @@ mod tests {
         let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
         file.set_times(fs::FileTimes::new().set_modified(time))
             .unwrap();
+    }
+
+    fn cached_file(path: &str) -> CachedFile {
+        CachedFile {
+            path: path.to_string(),
+            size: 0,
+            mtime: 0,
+            content_hash: None,
+            duration: 10.0,
+            kind: EntryKind::Video,
+            flags: 0,
+            audio_fingerprint: None,
+            fp_algorithm: crate::fingerprint::FINGERPRINT_ALGORITHM_GRAY_PHASH,
+            fp_version: crate::fingerprint::FINGERPRINT_VERSION,
+            thumbnail_count: 1,
+            width: None,
+            height: None,
+            bitrate: None,
+            codec: None,
+            fps: None,
+            captured_millis: None,
+            identity: None,
+            missing: false,
+        }
     }
 
     #[test]
@@ -1361,6 +2085,50 @@ mod tests {
     }
 
     #[test]
+    fn content_hash_cached_matches_content_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mp4");
+        write_file(&file, b"video-a");
+        assert_eq!(
+            content_hash_cached(&file).unwrap(),
+            content_hash(&file).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checksum_xattr_short_circuits_content_hashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mp4");
+        write_file(&file, b"video-a");
+        let meta = fs::metadata(&file).unwrap();
+        let hash = content_hash(&file).unwrap();
+        crate::checksum::write_checksum(&file, meta.len(), mtime_millis(&meta), &hash);
+        assert_eq!(content_hash_cached(&file).unwrap(), hash);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checksum_xattr_is_written_on_a_miss_and_trusted_on_a_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mp4");
+        write_file(&file, b"video-a");
+        let meta = fs::metadata(&file).unwrap();
+        let (size, mtime) = (meta.len(), mtime_millis(&meta));
+
+        let hash = content_hash_cached(&file).unwrap();
+        assert_eq!(hash, content_hash(&file).unwrap());
+        assert_eq!(
+            crate::checksum::read_checksum(&file),
+            Some((size, mtime, hash))
+        );
+
+        // A stored value matching size and mtime is trusted without hashing.
+        crate::checksum::write_checksum(&file, size, mtime, "deadbeef");
+        assert_eq!(content_hash_cached(&file).unwrap(), "deadbeef");
+    }
+
+    #[test]
     fn moved_file_is_relinked() {
         let (dir, mut cache) = temp_cache();
         let media = dir.path().join("media");
@@ -1381,6 +2149,38 @@ mod tests {
         assert_eq!(source.frame_calls.load(Ordering::SeqCst), frames, "relinked entry must keep analysis");
         assert!(cache.get_file(&moved.to_string_lossy()).unwrap().is_some());
         assert!(cache.get_file(&file.to_string_lossy()).unwrap().is_none());
+    }
+
+    #[test]
+    fn renamed_file_reuses_its_cache_through_identity() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let file = media.join("a.mp4");
+        write_file(&file, b"video-a");
+
+        let source = FakeSource::new(128);
+        scan(&media, &Config::default(), &mut cache, &source).unwrap();
+        let frames = source.frame_calls.load(Ordering::SeqCst);
+
+        let moved = media.join("renamed.mp4");
+        fs::rename(&file, &moved).unwrap();
+        let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
+
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(outcome.entries[0].path, moved);
+        assert_eq!(source.frame_calls.load(Ordering::SeqCst), frames, "identity must reuse the cached analysis");
+    }
+
+    #[test]
+    fn file_identity_is_stable_for_one_file_and_differs_for_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        assert_eq!(file_identity(&a), file_identity(&a));
+        assert_ne!(file_identity(&a), file_identity(&b));
     }
 
     #[test]
@@ -1615,6 +2415,129 @@ mod tests {
     }
 
     #[test]
+    fn against_db_groups_a_new_file_with_a_cached_twin() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let old = media.join("old.mp4");
+        write_file(&old, b"video-a");
+
+        // Seed the cache as a previous scan of `old` would.
+        let source = FakeSource::new(128);
+        scan(&media, &Config::default(), &mut cache, &source).unwrap();
+
+        // Same content at a new path, scanned into a fresh in-memory entry set.
+        let new_dir = dir.path().join("incoming");
+        fs::create_dir(&new_dir).unwrap();
+        let new_file = new_dir.join("new.mp4");
+        write_file(&new_file, b"video-a");
+        let incoming = scan(&new_dir, &Config::default(), &mut cache, &source).unwrap();
+
+        let groups = against_db_groups(&incoming.entries, &Config::default(), &cache, |_, _| true).unwrap();
+        let members: Vec<PathBuf> = groups.iter().flat_map(|g| g.paths.clone()).collect();
+        assert!(members.contains(&old));
+        assert!(members.contains(&new_file));
+    }
+
+    #[test]
+    fn against_db_skips_incompatible_cached_rows() {
+        let (_dir, cache) = temp_cache();
+        cache.upsert_file(&CachedFile { fp_algorithm: 99, fp_version: 99, ..cached_file("a.mp4") }).unwrap();
+        let db = entries_from_cache(&cache, &Config::default()).unwrap();
+        assert!(db.entries.is_empty());
+        assert_eq!(db.skipped_incompatible, 1);
+    }
+
+    #[test]
+    fn against_db_never_groups_a_scanned_file_with_itself() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        write_file(&media.join("a.mp4"), b"video-a");
+
+        let source = FakeSource::new(128);
+        let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
+        let groups = against_db_groups(&outcome.entries, &Config::default(), &cache, |_, _| true).unwrap();
+        assert!(groups.is_empty(), "a scanned file must not match itself: {groups:?}");
+    }
+
+    #[test]
+    fn entries_from_cache_skips_tombstoned_rows() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        write_file(&media.join("a.mp4"), b"video-a");
+        scan(&media, &Config::default(), &mut cache, &FakeSource::new(128)).unwrap();
+
+        let gone = dir.path().join("gone.mp4");
+        cache
+            .upsert_file(&CachedFile {
+                path: gone.to_string_lossy().to_string(),
+                ..cached_file("gone.mp4")
+            })
+            .unwrap();
+        cache.mark_missing().unwrap();
+
+        let db = entries_from_cache(&cache, &Config::default()).unwrap();
+        assert_eq!(db.entries.len(), 1);
+        assert_eq!(db.entries[0].path, media.join("a.mp4"));
+        assert_eq!(db.skipped_incompatible, 0);
+    }
+
+    #[test]
+    fn rescan_clears_the_tombstone_of_a_reappeared_file() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let path = media.join("a.mp4");
+        write_file(&path, b"video-a");
+        set_mtime(&path, 1_000);
+        let key = path.to_string_lossy().to_string();
+
+        let source = FakeSource::new(128);
+        scan(&media, &Config::default(), &mut cache, &source).unwrap();
+
+        // The file disappears, is tombstoned, then reappears unchanged.
+        fs::remove_file(&path).unwrap();
+        cache.mark_missing().unwrap();
+        assert!(cache.get_file(&key).unwrap().unwrap().missing);
+        write_file(&path, b"video-a");
+        set_mtime(&path, 1_000);
+        let probes = source.probe_calls.load(Ordering::SeqCst);
+
+        let outcome = scan(&media, &Config::default(), &mut cache, &source).unwrap();
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(
+            source.probe_calls.load(Ordering::SeqCst),
+            probes,
+            "the cached row must be reused, not resampled"
+        );
+        assert!(!cache.get_file(&key).unwrap().unwrap().missing);
+    }
+
+    #[test]
+    fn against_db_groups_with_stats_reports_incompatible_rows() {
+        let (_dir, cache) = temp_cache();
+        cache
+            .upsert_file(&CachedFile {
+                fp_algorithm: 99,
+                fp_version: 99,
+                ..cached_file("a.mp4")
+            })
+            .unwrap();
+
+        let (groups, skipped) = against_db_groups_with_stats(
+            &[entry("new.mp4", 10.0, 128)],
+            &Config::default(),
+            &cache,
+            |_, _| true,
+        )
+        .unwrap();
+        assert!(groups.is_empty());
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
     fn ai_pairs_extend_the_visual_groups() {
         let mut a = entry("a.mp4", 10.0, 0);
         let mut b = entry("b.mp4", 10.0, 255); // visually different
@@ -1745,6 +2668,238 @@ mod tests {
     }
 
     #[test]
+    fn path_lists_read_newlines_and_nul() {
+        let lines = b"C:/a.mp4\nC:/b.mp4\n";
+        assert_eq!(read_path_list(&lines[..]), vec![PathBuf::from("C:/a.mp4"), PathBuf::from("C:/b.mp4")]);
+        let nul = b"C:/a.mp4\0C:/b.mp4\0";
+        assert_eq!(read_path_list(&nul[..]), vec![PathBuf::from("C:/a.mp4"), PathBuf::from("C:/b.mp4")]);
+    }
+
+    #[test]
+    fn explicit_file_roots_bypass_walk_filters_but_not_excludes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        fs::create_dir_all(&root).unwrap();
+        let clip = root.join("clip.mp4");
+        write_file(&clip, b"x");
+        set_mtime(&clip, 1_600_000_000);
+        let note = root.join("notes.txt");
+        write_file(&note, b"y");
+
+        // A named file skips the extension, size and date filters.
+        let config = Config {
+            include_extensions: vec!["mkv".into()],
+            min_file_size: Some(1024),
+            modified_after_millis: Some(1_700_000_000_000),
+            ..Config::default()
+        };
+        assert_eq!(
+            walk_roots(&[clip.clone(), note.clone()], &config).files,
+            vec![clip.clone(), note.clone()]
+        );
+
+        // An explicit exclude still drops it.
+        let config = Config {
+            excluded_patterns: vec!["clip.mp4".into()],
+            ..Config::default()
+        };
+        assert_eq!(walk_roots(&[clip], &config).files, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn walk_roots_collects_multiple_roots_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write_file(&a.join("one.mp4"), b"1");
+        write_file(&b.join("two.mp4"), b"2");
+
+        let files = walk_roots(&[a.clone(), b.clone()], &Config::default()).files;
+        assert_eq!(files, vec![a.join("one.mp4"), b.join("two.mp4")]);
+    }
+
+    #[test]
+    fn walk_applies_date_extension_and_unreadable_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        fs::create_dir_all(&root).unwrap();
+        write_file(&root.join("old.mp4"), b"x");
+        write_file(&root.join("new.mp4"), b"y");
+        write_file(&root.join("note.txt"), b"z");
+        set_mtime(&root.join("old.mp4"), 1_600_000_000);
+        set_mtime(&root.join("new.mp4"), 1_700_000_000);
+
+        let config = Config {
+            include_extensions: vec!["mp4".into()],
+            modified_after_millis: Some(1_650_000_000_000),
+            ..Config::default()
+        };
+        let files = walk_files(&root, &config);
+        assert_eq!(files, vec![root.join("new.mp4")]);
+    }
+
+    #[test]
+    fn readonly_files_are_skipped_when_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let writable = media.join("w.mp4");
+        let readonly = media.join("r.mp4");
+        write_file(&writable, b"w");
+        write_file(&readonly, b"r");
+        let mut permissions = fs::metadata(&readonly).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&readonly, permissions.clone()).unwrap();
+
+        let files = walk_files(&media, &Config { skip_readonly: true, ..Config::default() });
+        let _ = fs::set_permissions(&readonly, permissions);
+        assert_eq!(files, vec![writable]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uid_filter_keeps_only_allowed_owners() {
+        // The current user's uid passes; an impossible one does not.
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(".").unwrap());
+        let config = Config { allowed_uids: vec![uid], ..Config::default() };
+        assert!(walk_files(Path::new("."), &config).len() > 0);
+        let config = Config { allowed_uids: vec![u32::MAX - 1], ..Config::default() };
+        assert!(walk_files(Path::new("."), &config).is_empty());
+    }
+
+    #[test]
+    fn walk_reports_directories_with_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        write_file(&root.join("sub/a.mp4"), b"a");
+
+        let outcome = walk_roots(&[root.clone()], &Config::default());
+        assert!(outcome.dirs.contains(&(root.join("sub"), 1)));
+        assert!(outcome.files.contains(&root.join("sub/a.mp4")));
+    }
+
+    #[test]
+    fn excluded_patterns_prune_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        fs::create_dir_all(root.join("cache")).unwrap();
+        write_file(&root.join("cache/a.mp4"), b"a");
+        write_file(&root.join("b.mp4"), b"b");
+
+        let config = Config { excluded_patterns: vec!["cache".into()], ..Config::default() };
+        assert_eq!(walk_files(&root, &config), vec![root.join("b.mp4")]);
+    }
+
+    #[test]
+    fn excluded_folder_states_prune_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        fs::create_dir_all(root.join("private")).unwrap();
+        write_file(&root.join("private/a.mp4"), b"a");
+        write_file(&root.join("b.mp4"), b"b");
+        let config = Config {
+            folder_states: vec![FolderStateEntry { path: root.join("private"), state: FolderState::Excluded }],
+            ..Config::default()
+        };
+        assert_eq!(walk_files(&root, &config), vec![root.join("b.mp4")]);
+    }
+
+    #[test]
+    fn walk_collects_errors_instead_of_aborting() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let root = dir.path().join("media");
+        fs::create_dir_all(&root).unwrap();
+        write_file(&root.join("a.mp4"), b"a");
+
+        let outcome = walk_roots(&[missing.clone(), root.clone()], &Config::default());
+        assert_eq!(outcome.files, vec![root.join("a.mp4")]);
+        assert_eq!(outcome.skipped.len(), 1);
+        assert_eq!(outcome.skipped[0].0, missing);
+    }
+
+    #[test]
+    fn symlinked_files_are_included_only_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let target = media.join("target.mp4");
+        write_file(&target, b"data");
+        let link = media.join("link.mp4");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        if !created {
+            eprintln!("cannot create symlinks here - skipping");
+            return;
+        }
+
+        let default_files = walk_files(&media, &Config::default());
+        assert_eq!(default_files, vec![target.clone()]);
+
+        let config = Config { include_symlinks: true, ..Config::default() };
+        let with_links = walk_files(&media, &config);
+        assert!(with_links.contains(&link));
+    }
+
+    #[test]
+    fn isolate_roots_keeps_pairs_within_one_root() {
+        let roots = vec![PathBuf::from("C:/a"), PathBuf::from("C:/b")];
+        assert!(!pair_allowed_by_root(Path::new("C:/a/x.mp4"), Path::new("C:/b/y.mp4"), &roots));
+        assert!(pair_allowed_by_root(Path::new("C:/a/x.mp4"), Path::new("C:/a/y.mp4"), &roots));
+        assert_eq!(path_root_index(Path::new("C:/a/sub/x.mp4"), &roots), Some(0));
+        assert_eq!(path_root_index(Path::new("C:/c/x.mp4"), &roots), None);
+    }
+
+    #[test]
+    fn root_index_uses_the_longest_root_and_unknown_paths_do_not_isolate() {
+        let roots = vec![PathBuf::from("C:/a"), PathBuf::from("C:/a/sub")];
+        assert_eq!(path_root_index(Path::new("C:/a/sub/x.mp4"), &roots), Some(1));
+        assert!(pair_allowed_by_root(Path::new("C:/a/x.mp4"), Path::new("C:/c/y.mp4"), &roots));
+    }
+
+    #[test]
+    fn root_indexer_memoizes_and_matches_the_uncached_semantics() {
+        let roots = vec![
+            PathBuf::from("C:/a"),
+            PathBuf::from("C:/a/sub"),
+            PathBuf::from("C:/b"),
+        ];
+        let indexer = RootIndexer::new(&roots);
+        let paths = [
+            PathBuf::from("C:/a/x.mp4"),
+            PathBuf::from("C:/a/sub/deep/y.mp4"),
+            PathBuf::from("C:/b/z.mp4"),
+            PathBuf::from("C:/c/outside.mp4"),
+        ];
+        for path in &paths {
+            let index = indexer.index_of(path);
+            assert_eq!(index, path_root_index(path, &roots));
+            // Repeated lookups return the same answer from the cache.
+            assert_eq!(indexer.index_of(path), index);
+            assert_eq!(indexer.index_of(path), index);
+        }
+        // One cache entry per distinct path: the nested root was not re-walked.
+        assert_eq!(indexer.cache.borrow().len(), paths.len());
+        assert_eq!(indexer.index_of(Path::new("C:/a/sub/deep/y.mp4")), Some(1));
+        assert_eq!(indexer.index_of(Path::new("C:/c/outside.mp4")), None);
+        for a in &paths {
+            for b in &paths {
+                assert_eq!(
+                    indexer.pair_allowed(a, b),
+                    pair_allowed_by_root(a, b, &roots),
+                    "pair {a:?} / {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn wildcard_patterns_match_full_paths_case_insensitively() {
         assert!(dir_matches_pattern("C:/media/Exports/clip", "exports*"));
         assert!(dir_matches_pattern("C:/media/sub/temp_x", "*temp*"));
@@ -1767,6 +2922,47 @@ mod tests {
         let paths = |o: &ScanOutcome| o.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
         assert_eq!(paths(&sequential), paths(&parallel));
         assert_eq!(parallel.entries.len(), 6);
+    }
+
+    #[test]
+    fn progress_reports_every_file_once() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        for i in 0..5 {
+            write_file(&media.join(format!("v{i}.mp4")), b"x");
+        }
+        let seen = std::sync::Mutex::new(Vec::new());
+        let on_progress = |progress| seen.lock().unwrap().push(progress);
+        let control = ScanControl { cancel: None, on_progress: Some(&on_progress) };
+
+        let outcome = scan_with_control(&media, &Config::default(), &mut cache, &FakeSource::new(128), &control).unwrap();
+
+        assert!(!outcome.cancelled);
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 5);
+        assert!(seen.windows(2).all(|w| w[0].done < w[1].done), "done must increase");
+        assert_eq!(seen.last().unwrap().done, 5);
+        assert!(seen.iter().all(|p| p.total == 5 && p.stage == ScanStage::Sampling));
+    }
+
+    #[test]
+    fn cancel_stops_the_scan_and_marks_it() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        for i in 0..5 {
+            write_file(&media.join(format!("v{i}.mp4")), b"x");
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let on_progress = |_| cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let control = ScanControl { cancel: Some(&cancel), on_progress: Some(&on_progress) };
+        let config = Config { scan_threads: 1, ..Config::default() };
+
+        let outcome = scan_with_control(&media, &config, &mut cache, &FakeSource::new(128), &control).unwrap();
+
+        assert!(outcome.cancelled);
+        assert!(outcome.entries.len() < 5, "cancel must stop before everything is done");
     }
 
     #[test]

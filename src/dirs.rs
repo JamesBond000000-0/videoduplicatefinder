@@ -4,11 +4,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use walkdir::WalkDir;
-
 use crate::config::Config;
 use crate::exact::full_hash;
-use crate::scan::dir_matches_pattern;
+use crate::scan::walk_roots;
 
 /// Directories whose trees hash identically.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,49 +19,14 @@ pub struct FolderGroup {
 ///
 /// A directory's digest is blake3 over its sorted children rendered as
 /// `name|is_dir|digest`: files contribute [`full_hash`], subdirectories their
-/// own digest. The walk prunes hidden directories (unless configured),
-/// `.duplicates`, excluded patterns and depth exactly like
-/// [`crate::scan::walk_files`]; symlinks are not followed. Directories nested
-/// inside another reported directory are dropped.
+/// own digest. The walk is [`crate::scan::walk_roots`], so it prunes and
+/// filters exactly like the other modes. Directories nested inside another
+/// reported directory are dropped.
 pub fn folder_digest(root: &Path, config: &Config) -> Vec<FolderGroup> {
-    let mut files: Vec<PathBuf> = Vec::new();
+    let walk = walk_roots(&[root.to_path_buf()], config);
+    let files = walk.files;
     // Every directory kept by the walk (root included) with its depth.
-    let mut dirs: Vec<(PathBuf, usize)> = Vec::new();
-    let walker = WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            if entry.depth() == 0 || !entry.file_type().is_dir() {
-                return true;
-            }
-            let name = entry.file_name().to_string_lossy();
-            // The quarantine folder is never scanned, hidden or not.
-            if name == ".duplicates" {
-                return false;
-            }
-            if name.starts_with('.') && !config.include_hidden_dirs {
-                return false;
-            }
-            if config.max_depth.is_some_and(|max| entry.depth() >= max) {
-                return false;
-            }
-            let path = entry.path().to_string_lossy();
-            !config
-                .excluded_dirs
-                .iter()
-                .any(|pattern| dir_matches_pattern(&path, pattern))
-        });
-    for entry in walker.flatten() {
-        let depth = entry.depth();
-        let is_dir = entry.file_type().is_dir();
-        let is_file = entry.file_type().is_file();
-        let path = entry.into_path();
-        if is_dir {
-            dirs.push((path, depth));
-        } else if is_file {
-            files.push(path);
-        }
-    }
+    let mut dirs = walk.dirs;
 
     let mut digests: HashMap<PathBuf, String> = HashMap::new();
     for file in &files {

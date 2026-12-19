@@ -432,8 +432,13 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
     let entries_by_path = entries_by_path(&app.entries);
     let criteria = app.quality_criteria();
     if !app.keeper_memo.is_valid(&criteria) {
-        let (effective, best) =
-            resolve_keepers(&app.groups, &app.keepers, &entries_by_path, &criteria);
+        let (effective, best) = resolve_keepers(
+            &app.groups,
+            &app.keepers,
+            &entries_by_path,
+            &criteria,
+            &app.config.originals_folders,
+        );
         app.keeper_memo.store(criteria, effective, best);
     }
     let mut rows = build_rows(app, &entries_by_path);

@@ -47,6 +47,25 @@ impl TolerancePreset {
     }
 }
 
+/// Inherited state of a folder: normal, reference (master copies) or excluded
+/// from the walk. The deepest matching ancestor wins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderState {
+    #[default]
+    Normal,
+    Reference,
+    Excluded,
+}
+
+/// One folder with its configured state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct FolderStateEntry {
+    pub path: std::path::PathBuf,
+    pub state: FolderState,
+}
+
 /// ONNX model contract: input tensor name, optional output name, input side
 /// and per-channel normalization. Defaults match the DINOv2-small export.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -150,16 +169,54 @@ pub struct Config {
     /// Folders whose files are master copies: a pair with both files inside
     /// them is never reported as a duplicate.
     pub reference_folders: Vec<std::path::PathBuf>,
+    /// Per-folder states inherited by their contents (Reference, Excluded or
+    /// Normal to override a parent). Merged with `reference_folders` at query
+    /// time; the deepest matching folder wins.
+    pub folder_states: Vec<FolderStateEntry>,
     /// Files smaller than this many bytes are skipped by the walk.
     pub min_file_size: Option<u64>,
     /// Files larger than this many bytes are skipped by the walk.
     pub max_file_size: Option<u64>,
     /// Directory patterns pruned from the walk (`*` matches any string).
     pub excluded_dirs: Vec<String>,
+    /// Gitignore-style patterns excluded from the walk, matched against each
+    /// root-relative path.
+    pub excluded_patterns: Vec<String>,
     /// Deepest path level the walk descends to; files at this depth are kept.
     pub max_depth: Option<usize>,
     /// Also descend into hidden dot-directories (the quarantine folder stays excluded).
     pub include_hidden_dirs: bool,
+    /// Follow symbolic links during the walk; loops and unreadable links are
+    /// reported as skipped entries, never fatal.
+    pub follow_symlinks: bool,
+    /// Keep symlinked files (links whose target is a regular file) in the
+    /// walk. Directory links stay governed by `follow_symlinks`.
+    pub include_symlinks: bool,
+    /// Only group files that live under the same scan root.
+    pub isolate_roots: bool,
+    /// Stay on the root's file system (device on Unix, drive on Windows).
+    pub one_file_system: bool,
+    /// Keep files modified at or after this time (ms since the Unix epoch).
+    pub modified_after_millis: Option<i64>,
+    /// Keep files modified at or before this time (ms since the Unix epoch).
+    pub modified_before_millis: Option<i64>,
+    /// Extensions kept by the walk (lowercase, without the dot); empty keeps all.
+    pub include_extensions: Vec<String>,
+    /// Extensions dropped by the walk (lowercase, without the dot).
+    pub exclude_extensions: Vec<String>,
+    /// Open every file during the walk and report the ones that fail instead
+    /// of scanning them.
+    pub skip_unreadable: bool,
+    /// Drop read-only files during the walk.
+    pub skip_readonly: bool,
+    /// Keep only files owned by these user ids; empty keeps all. Evaluated
+    /// on Unix only.
+    pub allowed_uids: Vec<u32>,
+    /// Keep only files owned by these group ids; empty keeps all. Evaluated
+    /// on Unix only.
+    pub allowed_gids: Vec<u32>,
+    /// Folders holding the only original copies (originals mode).
+    pub originals_folders: Vec<std::path::PathBuf>,
     /// Report hard links to the same file as one file instead of duplicates.
     pub treat_hardlinks_as_one: bool,
     /// Replace duplicates with hard links even when their permissions differ.
@@ -212,11 +269,26 @@ impl Default for Config {
             ai_similarity_threshold: 0.90,
             ai_model_spec: AiModelSpec::default(),
             reference_folders: Vec::new(),
+            folder_states: Vec::new(),
             min_file_size: None,
             max_file_size: None,
             excluded_dirs: Vec::new(),
+            excluded_patterns: Vec::new(),
             max_depth: None,
             include_hidden_dirs: false,
+            follow_symlinks: false,
+            include_symlinks: false,
+            isolate_roots: false,
+            one_file_system: false,
+            modified_after_millis: None,
+            modified_before_millis: None,
+            include_extensions: Vec::new(),
+            exclude_extensions: Vec::new(),
+            skip_unreadable: false,
+            skip_readonly: false,
+            allowed_uids: Vec::new(),
+            allowed_gids: Vec::new(),
+            originals_folders: Vec::new(),
             treat_hardlinks_as_one: true,
             force_hardlink: false,
             exact_include_all_files: false,
@@ -275,6 +347,41 @@ impl Config {
             .clamp(0.01, 1.0);
         ((sample_count as f32 * ratio).ceil() as usize).max(1)
     }
+}
+
+/// Parses `YYYY-MM-DD` as UTC midnight, in milliseconds since the Unix epoch.
+/// Malformed or out-of-range dates return `None`.
+pub fn parse_date_millis(text: &str) -> Option<i64> {
+    let mut parts = text.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=9999).contains(&year) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400_000)
+}
+
+/// Days since the Unix epoch for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_index = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 #[cfg(test)]
@@ -441,6 +548,44 @@ mod tests {
     }
 
     #[test]
+    fn walk_filter_fields_default_to_off_and_old_settings_still_load() {
+        let config = Config::default();
+        assert!(config.excluded_patterns.is_empty());
+        assert!(!config.follow_symlinks);
+        assert!(!config.one_file_system);
+        assert_eq!(config.modified_after_millis, None);
+        assert_eq!(config.modified_before_millis, None);
+        assert!(config.include_extensions.is_empty());
+        assert!(config.exclude_extensions.is_empty());
+        assert!(!config.skip_unreadable);
+        assert!(!config.skip_readonly);
+        assert!(config.allowed_uids.is_empty());
+        assert!(config.allowed_gids.is_empty());
+        assert!(config.originals_folders.is_empty());
+        assert!(!config.include_symlinks);
+        assert!(!config.isolate_roots);
+
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(!old.follow_symlinks);
+        assert!(!old.include_symlinks);
+        assert!(!old.isolate_roots);
+        assert!(!old.skip_readonly);
+        assert!(old.allowed_uids.is_empty());
+        assert!(old.allowed_gids.is_empty());
+        assert!(old.excluded_patterns.is_empty());
+        let partial: Config =
+            serde_json::from_str(r#"{"include_extensions": ["mp4"]}"#).unwrap();
+        assert_eq!(partial.include_extensions, vec!["mp4".to_string()]);
+        assert!(partial.exclude_extensions.is_empty());
+
+        let permissions: Config =
+            serde_json::from_str(r#"{"skip_readonly": true, "allowed_uids": [1000], "allowed_gids": [1000, 1001]}"#).unwrap();
+        assert!(permissions.skip_readonly);
+        assert_eq!(permissions.allowed_uids, vec![1000]);
+        assert_eq!(permissions.allowed_gids, vec![1000, 1001]);
+    }
+
+    #[test]
     fn verify_media_decode_defaults_off_and_old_settings_still_load() {
         assert!(!Config::default().verify_media_decode);
         let old: Config = serde_json::from_str("{}").unwrap();
@@ -487,6 +632,30 @@ mod tests {
         let old: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(old.music_tag_threshold, 0.85);
         assert_eq!(old.music_duration_tolerance_percent, 5.0);
+    }
+
+    #[test]
+    fn dates_parse_as_utc_midnight() {
+        assert_eq!(parse_date_millis("1970-01-02"), Some(86_400_000));
+        assert_eq!(parse_date_millis("2020-05-06"), Some(1_588_723_200_000));
+        assert_eq!(parse_date_millis("not a date"), None);
+        assert_eq!(parse_date_millis("2020-13-01"), None);
+    }
+
+    #[test]
+    fn folder_states_default_empty_and_old_settings_still_load() {
+        assert!(Config::default().folder_states.is_empty());
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.folder_states.is_empty());
+        let config = Config {
+            folder_states: vec![FolderStateEntry {
+                path: "C:/library".into(),
+                state: FolderState::Excluded,
+            }],
+            ..Config::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back.folder_states, config.folder_states);
     }
 
     #[test]

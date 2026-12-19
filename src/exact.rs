@@ -4,7 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
-use crate::scan::{fold_hardlinks, walk_files};
+use crate::scan::{fold_hardlinks, walk_roots};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "webm", "wmv", "m4v", "flv", "mpg", "mpeg", "ts",
@@ -102,7 +102,8 @@ pub fn find_duplicates(root: &Path) -> std::io::Result<Vec<DuplicateGroup>> {
 /// Like [`find_duplicates`], honoring the configured walk filters and
 /// folding hard links into one file.
 pub fn find_duplicates_with(root: &Path, config: &Config) -> std::io::Result<Vec<DuplicateGroup>> {
-    let mut paths: Vec<PathBuf> = walk_files(root, config)
+    let mut paths: Vec<PathBuf> = walk_roots(&[root.to_path_buf()], config)
+        .files
         .into_iter()
         .filter(|path| config.exact_include_all_files || is_video_file(path))
         .collect();

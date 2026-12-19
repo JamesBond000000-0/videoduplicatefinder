@@ -1,21 +1,44 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use videoduplicate::actions::{execute, plan, FileAction};
 use videoduplicate::cache::Cache;
-use videoduplicate::config::Config;
+use videoduplicate::config::{parse_date_millis, Config, FingerprintKind};
 use videoduplicate::exact::find_duplicates_with;
 use videoduplicate::lint::{lint, LintConfig, LintKind};
 use videoduplicate::replication::replication_report;
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    compare_entries_with_ai, find_partial_clips, mtime_millis, scan, AiEmbeddings,
-    NearDuplicateGroup, ScannedEntry,
+    against_db_groups_with_stats, compare_entries_with_ai, find_partial_clips, mtime_millis,
+    read_path_list, scan_roots, AiEmbeddings, NearDuplicateGroup, RootIndexer, ScannedEntry,
 };
-use videoduplicate::selection::select_all_but_keeper;
+use videoduplicate::selection::{is_under, pair_allowed_by_folder_state, select_all_but_keeper};
 use videoduplicate::session::SessionData;
+
+/// Note printed before a PDQ scan: PDQ groups on its own hashes, so the AI
+/// similarity pass cannot run alongside it.
+fn ai_not_used_note(config: &Config) -> Option<&'static str> {
+    if config.fingerprint == FingerprintKind::PDQ && config.enable_ai_similarity {
+        Some("AI similarity is not used with the PDQ fingerprint")
+    } else {
+        None
+    }
+}
+
+/// Parses a comma-separated list of u32 values; blank items are ignored.
+fn parse_u32_list(value: &str) -> Result<Vec<u32>, String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            part.parse::<u32>()
+                .map_err(|_| format!("invalid number: {part}"))
+        })
+        .collect()
+}
 
 /// Parses the `--action` value. `move-to` is not offered on the command line.
 fn parse_action(value: &str) -> Option<FileAction> {
@@ -110,7 +133,7 @@ fn embed_ai_embeddings(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: videoduplicate <exact|scan|compare|find|music|names|dirs|lint> <folder> [options]\n\
+        "usage: videoduplicate <exact|scan|compare|find|music|names|dirs|lint> <folder> [more folders: find, scan] [options]\n\
          \n\
          commands:\n\
            exact    byte-identical duplicates only\n\
@@ -133,6 +156,7 @@ fn usage() -> ! {
            --partial          enable partial-clip detection (audio fingerprint)\n\
            --check-broken     fully decode every file and report broken media\n\
            --no-visual-confirm  skip visual confirmation of partial clips\n\
+           --against-db       match the scanned files against every cached entry\n\
            --ai-partial       enable AI dense partial detection (needs --features onnx)\n\
            --ai-similarity    add whole-video AI similarity to grouping (needs --features onnx)\n\
            --ai-model <path>  ONNX model (default: models/dinov2-small-int8.onnx)\n\
@@ -143,19 +167,53 @@ fn usage() -> ! {
            --apply            run the planned actions (default: dry run)\n\
            --report-json <path>  write the results as a JSON report\n\
            --report-csv <path>   write the near-duplicate groups as a CSV report\n\
+           --exclude <pattern>   drop matching paths (gitignore-style, repeatable)\n\
+           --follow-links     follow symbolic links during the walk\n\
+           --include-symlinks keep symlinked files (directory links need --follow-links)\n\
+           --isolate-roots    only group files under the same scan root\n\
+           --one-file-system  stay on the root's file system\n\
+           --modified-after <YYYY-MM-DD>   keep files modified on or after that UTC date\n\
+           --modified-before <YYYY-MM-DD>  keep files modified on or before that UTC date\n\
+           --extensions <a,b>  only keep these extensions\n\
+           --exclude-extensions <a,b>  drop these extensions\n\
+           --skip-unreadable  report unreadable files instead of failing on them\n\
+           --skip-readonly    drop read-only files\n\
+           --allowed-uids <a,b>  keep only files owned by these user ids (Unix)\n\
+           --allowed-gids <a,b>  keep only files owned by these group ids (Unix)\n\
+           --files-from <path|->  add the listed files/folders as roots (- reads stdin)\n\
+           --originals <folder>  folder of original copies to protect (repeatable)\n\
          \n\
          videoduplicate show-session <file.json>   print a saved session\n\
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
          videoduplicate music <folder> [--content] [--percent N]   duplicates among music files\n\
-         videoduplicate cache <prune|clear|vacuum> [--db <path>]   maintain the cache database"
+         videoduplicate cache <prune|clear|vacuum|tombstone|list|search|ignored> [--db <path>]   maintain the cache database\n\
+          \n\
+          cache tombstone [--clear]        mark cache rows whose file is gone, or clear the marks\n\
+          cache list [--json] [--limit N]  list cached files\n\
+          cache search <text>             cached files whose path contains text\n\
+          cache ignored <list|clear>      show or clear the ignored duplicate pairs"
     );
     std::process::exit(2);
+}
+
+/// Roots a command runs on: the positional folders plus the `--files-from`
+/// entries. Only `find` and `scan` take more than one positional folder;
+/// `cache` takes subcommand words as extra positionals. Files-from roots join
+/// them for every command.
+fn build_roots(
+    positionals: &[PathBuf],
+    files_from: Vec<PathBuf>,
+    command: &str,
+) -> Result<Vec<PathBuf>, String> {
+    if !matches!(command, "find" | "scan" | "cache") && positionals.len() > 1 {
+        return Err("only find and scan accept more than one root".to_string());
+    }
+    Ok(positionals.iter().cloned().chain(files_from).collect())
 }
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| usage());
-    let root = PathBuf::from(args.next().unwrap_or_else(|| usage()));
 
     let mut db = PathBuf::from("videoduplicate.db");
     let mut ai_model = PathBuf::from("models/dinov2-small-int8.onnx");
@@ -165,6 +223,12 @@ fn main() -> ExitCode {
     let mut apply = false;
     let mut report_json: Option<PathBuf> = None;
     let mut report_csv: Option<PathBuf> = None;
+    let mut json = false;
+    let mut limit: Option<usize> = None;
+    let mut clear = false;
+    let mut against_db = false;
+    let mut positionals: Vec<PathBuf> = Vec::new();
+    let mut files_from_roots: Vec<PathBuf> = Vec::new();
     let mut config = Config::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -216,12 +280,107 @@ fn main() -> ExitCode {
             "--all-files" => config.exact_include_all_files = true,
             "--report-json" => report_json = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report-csv" => report_csv = Some(args.next().unwrap_or_else(|| usage()).into()),
-            other => {
+            "--json" => json = true,
+            "--limit" => {
+                limit = Some(
+                    args.next()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or_else(|| usage()),
+                )
+            }
+            "--clear" => clear = true,
+            "--against-db" => against_db = true,
+            "--exclude" => config
+                .excluded_patterns
+                .push(args.next().unwrap_or_else(|| usage())),
+            "--follow-links" => config.follow_symlinks = true,
+            "--include-symlinks" => config.include_symlinks = true,
+            "--isolate-roots" => config.isolate_roots = true,
+            "--one-file-system" => config.one_file_system = true,
+            "--skip-readonly" => config.skip_readonly = true,
+            "--allowed-uids" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.allowed_uids = parse_u32_list(&value).unwrap_or_else(|err| {
+                    eprintln!("invalid uid list: {err}");
+                    usage()
+                });
+            }
+            "--allowed-gids" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.allowed_gids = parse_u32_list(&value).unwrap_or_else(|err| {
+                    eprintln!("invalid gid list: {err}");
+                    usage()
+                });
+            }
+            "--modified-after" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.modified_after_millis = Some(parse_date_millis(&value).unwrap_or_else(|| {
+                    eprintln!("invalid date: {value} (expected YYYY-MM-DD)");
+                    usage()
+                }));
+            }
+            "--modified-before" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.modified_before_millis = Some(parse_date_millis(&value).unwrap_or_else(|| {
+                    eprintln!("invalid date: {value} (expected YYYY-MM-DD)");
+                    usage()
+                }));
+            }
+            "--extensions" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.include_extensions.extend(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            "--exclude-extensions" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.exclude_extensions.extend(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            "--skip-unreadable" => config.skip_unreadable = true,
+            "--files-from" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                let list = if value == "-" {
+                    read_path_list(std::io::stdin().lock())
+                } else {
+                    match std::fs::File::open(&value) {
+                        Ok(file) => read_path_list(std::io::BufReader::new(file)),
+                        Err(err) => {
+                            eprintln!("cannot read {value}: {err}");
+                            usage();
+                        }
+                    }
+                };
+                files_from_roots.extend(list);
+            }
+            "--originals" => config
+                .originals_folders
+                .push(args.next().unwrap_or_else(|| usage()).into()),
+            other if other.starts_with("--") => {
                 eprintln!("unknown option: {other}");
                 usage();
             }
+            other => positionals.push(PathBuf::from(other)),
         }
     }
+
+    let roots = match build_roots(&positionals, files_from_roots, &command) {
+        Ok(roots) => roots,
+        Err(message) => {
+            eprintln!("{message}");
+            usage();
+        }
+    };
+    let root = roots.first().cloned().unwrap_or_else(|| usage());
 
     if apply && action.is_none() {
         eprintln!("--apply needs --action");
@@ -280,7 +439,14 @@ fn main() -> ExitCode {
                         Err(err) => eprintln!("warning: cannot read {}: {err}", path.display()),
                     }
                 }
-                let action_plan = plan(&near_groups, &[], &selected, action, &facts);
+                let action_plan = plan(
+                    &near_groups,
+                    &[],
+                    &selected,
+                    action,
+                    &facts,
+                    &config.originals_folders,
+                );
                 if action_plan.actions.is_empty() {
                     println!("\nNothing to do.");
                     return ExitCode::SUCCESS;
@@ -350,6 +516,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "pdq" => {
+            // The pdq command compares PDQ hashes, whatever the config says;
+            // the note helper keys off the fingerprint.
+            config.fingerprint = FingerprintKind::PDQ;
+            if let Some(note) = ai_not_used_note(&config) {
+                println!("{note}");
+            }
             let source = CliFfmpeg::default();
             let mut cache = match Cache::open(&db) {
                 Ok(cache) => cache,
@@ -489,7 +661,12 @@ fn main() -> ExitCode {
                     }
                     println!("\n{} ({}):", kind.label(), matching.len());
                     for item in matching {
-                        println!("  {}", item.path.display());
+                        println!(
+                            "  {} - {} ({})",
+                            item.path.display(),
+                            item.detail,
+                            kind.label()
+                        );
                     }
                 }
             }
@@ -509,13 +686,76 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let action = root.to_string_lossy();
-            let result = match action.as_ref() {
+            let action = root.to_string_lossy().into_owned();
+            let sub = positionals.get(1).map(|arg| arg.to_string_lossy().into_owned());
+            let print_entries = |files: &[videoduplicate::cache::CachedFile]| {
+                for entry in files {
+                    let state = if entry.missing { "missing" } else { "ok" };
+                    println!("{state:7} {:>12} {}", entry.size, entry.path);
+                }
+                println!("{} file(s)", files.len());
+            };
+            let result = match action.as_str() {
                 "prune" => cache.prune_missing().map(|removed| {
                     println!("Removed {removed} stale entries");
                 }),
                 "clear" => cache.clear().map(|()| println!("Cleared the cache")),
                 "vacuum" => cache.vacuum().map(|()| println!("Vacuumed the cache")),
+                "tombstone" => {
+                    if clear {
+                        cache
+                            .clear_missing()
+                            .map(|restored| println!("Restored {restored} tombstoned entries"))
+                    } else {
+                        cache.mark_missing().map(|report| {
+                            println!(
+                                "Marked {} missing, restored {}, {} unreachable",
+                                report.marked, report.restored, report.unreachable
+                            )
+                        })
+                    }
+                }
+                "list" => cache.list_files(limit).map(|files| {
+                    if json {
+                        let rows: Vec<serde_json::Value> = files
+                            .iter()
+                            .map(|entry| {
+                                serde_json::json!({
+                                    "path": entry.path,
+                                    "size": entry.size,
+                                    "mtime": entry.mtime,
+                                    "kind": entry.kind.as_i64(),
+                                    "missing": entry.missing,
+                                })
+                            })
+                            .collect();
+                        println!("{}", serde_json::Value::Array(rows));
+                    } else {
+                        print_entries(&files);
+                    }
+                }),
+                "search" => match sub {
+                    Some(needle) => cache.search_files(&needle).map(|files| print_entries(&files)),
+                    None => {
+                        eprintln!("cache search needs a text argument");
+                        usage();
+                    }
+                },
+                "ignored" => match sub.as_deref() {
+                    Some("list") => cache.ignored_pairs().map(|pairs| {
+                        for (a, b) in &pairs {
+                            println!("{a}  <->  {b}");
+                        }
+                        println!("{} ignored pair(s)", pairs.len());
+                    }),
+                    Some("clear") => cache
+                        .clear_ignored_pairs()
+                        .map(|()| println!("Cleared the ignore list")),
+                    _ => {
+                        eprintln!("usage: cache ignored <list|clear>");
+                        usage();
+                    }
+                },
                 other => {
                     eprintln!("unknown cache command: {other}");
                     usage();
@@ -536,7 +776,12 @@ fn main() -> ExitCode {
                 }
             };
             let source = CliFfmpeg::default();
-            let outcome = match scan(&root, &config, &mut cache, &source) {
+            let scan_input: &[PathBuf] = if command == "compare" {
+                std::slice::from_ref(&root)
+            } else {
+                &roots
+            };
+            let outcome = match scan_roots(scan_input, &config, &mut cache, &source) {
                 Ok(outcome) => outcome,
                 Err(err) => {
                     eprintln!("Error scanning {}: {err:#}", root.display());
@@ -600,12 +845,70 @@ fn main() -> ExitCode {
                 } else {
                     None
                 };
+                // Ignored pairs (from the cache) and folder states filter
+                // every comparison, not only the --against-db pass.
+                let ignored: HashSet<(String, String)> = cache
+                    .ignored_pairs()
+                    .map(|pairs| pairs.into_iter().collect())
+                    .unwrap_or_default();
+                let root_indexer = RootIndexer::new(&roots);
+                let pair_allowed = |a: &std::path::Path, b: &std::path::Path| {
+                    let a_key = a.to_string_lossy().to_string();
+                    let b_key = b.to_string_lossy().to_string();
+                    let key = if a_key <= b_key {
+                        (a_key, b_key)
+                    } else {
+                        (b_key, a_key)
+                    };
+                    !ignored.contains(&key)
+                        && pair_allowed_by_folder_state(
+                            a,
+                            b,
+                            &config.folder_states,
+                            &config.reference_folders,
+                        )
+                        && (!config.isolate_roots || root_indexer.pair_allowed(a, b))
+                };
                 let groups = compare_entries_with_ai(
                     &outcome.entries,
                     &config,
-                    |_, _| true,
+                    &pair_allowed,
                     ai_embeddings.as_ref(),
                 );
+                // --against-db: compare the scanned files with the rest of the
+                // cache. The scan just stored its files, so cached rows that
+                // are the same file are excluded by path and identity inside
+                // `against_db_groups`; rows under a scanned root are excluded
+                // by the pair filter here.
+                let db_match = if against_db {
+                    let new_paths: HashSet<PathBuf> =
+                        outcome.entries.iter().map(|entry| entry.path.clone()).collect();
+                    match against_db_groups_with_stats(&outcome.entries, &config, &cache, |a, b| {
+                        let (a_new, b_new) = (new_paths.contains(a), new_paths.contains(b));
+                        if a_new != b_new {
+                            let cached_side = if a_new { b } else { a };
+                            if roots.iter().any(|root| is_under(cached_side, root)) {
+                                return false;
+                            }
+                        }
+                        pair_allowed(a, b)
+                    }) {
+                        Ok((db_groups, skipped_incompatible)) => {
+                            if skipped_incompatible > 0 {
+                                eprintln!(
+                                    "warning: {skipped_incompatible} cached entries were skipped (incompatible fingerprint)"
+                                );
+                            }
+                            Some((db_groups, new_paths))
+                        }
+                        Err(err) => {
+                            eprintln!("Database matching failed: {err}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 let partial_groups = if config.enable_partial_clip_detection {
                     find_partial_clips(&outcome.entries, &config, &source)
                 } else {
@@ -623,6 +926,30 @@ fn main() -> ExitCode {
                         );
                         for path in &group.paths {
                             println!("  {}", path.display());
+                        }
+                    }
+                }
+                if let Some((db_groups, new_paths)) = &db_match {
+                    // Groups already listed from the scan alone are not
+                    // repeated: only cached-side additions are new here.
+                    let extra: Vec<&NearDuplicateGroup> = db_groups
+                        .iter()
+                        .filter(|group| group.paths.iter().any(|path| !new_paths.contains(path)))
+                        .collect();
+                    if extra.is_empty() {
+                        println!("\nNo database matches in {}", root.display());
+                    } else {
+                        println!("\n{} database match group(s):", extra.len());
+                        for (index, group) in extra.iter().enumerate() {
+                            println!(
+                                "\n[db group {}] best difference {:.2}%",
+                                index + 1,
+                                group.difference * 100.0
+                            );
+                            for path in &group.paths {
+                                let badge = if new_paths.contains(path) { "" } else { " [db]" };
+                                println!("  {}{}", path.display(), badge);
+                            }
                         }
                     }
                 }
@@ -707,7 +1034,7 @@ fn main() -> ExitCode {
                 }
                 if report_json.is_some() || report_csv.is_some() {
                     let report = ReportData::capture_with_broken(
-                        &root,
+                        &roots,
                         &config,
                         &outcome.entries,
                         &groups,
@@ -741,5 +1068,43 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_note_is_shown_only_for_pdq_with_ai() {
+        let pdq_ai = Config { fingerprint: FingerprintKind::PDQ, enable_ai_similarity: true, ..Config::default() };
+        assert_eq!(ai_not_used_note(&pdq_ai), Some("AI similarity is not used with the PDQ fingerprint"));
+        let pdq = Config { fingerprint: FingerprintKind::PDQ, ..Config::default() };
+        assert_eq!(ai_not_used_note(&pdq), None);
+        let ai = Config { enable_ai_similarity: true, ..Config::default() };
+        assert_eq!(ai_not_used_note(&ai), None);
+    }
+
+    #[test]
+    fn u32_lists_parse_from_csv() {
+        assert_eq!(parse_u32_list("1000,1001").unwrap(), vec![1000, 1001]);
+        assert_eq!(parse_u32_list(" 42 ,, 7 ").unwrap(), vec![42, 7]);
+        assert_eq!(parse_u32_list("").unwrap(), Vec::<u32>::new());
+        assert!(parse_u32_list("1000,x").is_err());
+    }
+
+    #[test]
+    fn files_from_alone_supplies_the_roots() {
+        let listed = vec![PathBuf::from("a.mp4")];
+        assert_eq!(build_roots(&[], listed.clone(), "find"), Ok(listed.clone()));
+        assert_eq!(build_roots(&[], listed, "exact"), Ok(vec![PathBuf::from("a.mp4")]));
+    }
+
+    #[test]
+    fn extra_positionals_are_rejected_outside_find_scan_and_cache() {
+        let two = [PathBuf::from("a"), PathBuf::from("b")];
+        assert!(build_roots(&two, Vec::new(), "exact").is_err());
+        assert_eq!(build_roots(&two, Vec::new(), "find"), Ok(two.to_vec()));
+        assert_eq!(build_roots(&two, Vec::new(), "cache"), Ok(two.to_vec()));
     }
 }

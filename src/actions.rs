@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::quarantine::{move_file, move_to_quarantine_if_unchanged};
 use crate::scan::{mtime_millis, NearDuplicateGroup};
+use crate::selection::{is_under, is_under_any};
 
 /// What should happen to one planned file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +43,8 @@ pub struct ActionReport {
 ///
 /// Every keeper is protected - `keepers[i]`, or the group's first path when
 /// there is none - even when the same path is a duplicate in another group.
-/// Only selected, unprotected paths are planned, each path at most once.
+/// Only selected, unprotected paths are planned, each path at most once; paths
+/// under `protected_folders` (originals) are never planned.
 /// `facts` maps a path to its scanned `(size, mtime)`; unknown paths get
 /// `(0, 0)`. Actions are sorted by path.
 pub fn plan(
@@ -51,6 +53,7 @@ pub fn plan(
     selected: &HashSet<PathBuf>,
     action: FileAction,
     facts: &HashMap<PathBuf, (u64, i64)>,
+    protected_folders: &[PathBuf],
 ) -> ActionPlan {
     let protected: HashSet<PathBuf> = groups
         .iter()
@@ -68,7 +71,11 @@ pub fn plan(
     let mut actions = Vec::new();
     for group in groups {
         for path in &group.paths {
-            if !selected.contains(path) || protected.contains(path) || !seen.insert(path.clone()) {
+            if !selected.contains(path)
+                || protected.contains(path)
+                || is_under_any(path, protected_folders)
+                || !seen.insert(path.clone())
+            {
                 continue;
             }
             let (size, mtime) = facts.get(path).copied().unwrap_or((0, 0));
@@ -93,6 +100,24 @@ pub fn plan(
 /// A failure is recorded in [`ActionReport::failed`] and never stops the
 /// remaining actions.
 pub fn execute(root: &Path, plan: &ActionPlan, dry_run: bool) -> ActionReport {
+    let roots = [root.to_path_buf()];
+    execute_in_roots(&roots, plan, dry_run)
+}
+
+/// Deepest root that contains `path`, if any; a nested root wins over its
+/// parent. Matching goes through [`is_under`], so Windows paths compare
+/// case-insensitively.
+pub fn containing_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a Path> {
+    roots
+        .iter()
+        .filter(|root| is_under(path, root.as_path()))
+        .max_by_key(|root| root.components().count())
+        .map(|root| root.as_path())
+}
+
+/// Like [`execute`], but each planned path runs below the root that contains
+/// it. A quarantine path under no root is reported as failed.
+pub fn execute_in_roots(roots: &[PathBuf], plan: &ActionPlan, dry_run: bool) -> ActionReport {
     let mut report = ActionReport::default();
     for planned in &plan.actions {
         if dry_run {
@@ -100,7 +125,7 @@ pub fn execute(root: &Path, plan: &ActionPlan, dry_run: bool) -> ActionReport {
             report.reclaimed_bytes += planned.size;
             continue;
         }
-        match apply(root, planned) {
+        match apply(containing_root(roots, &planned.path), planned) {
             Ok(()) => {
                 report.done.push(planned.path.clone());
                 report.reclaimed_bytes += planned.size;
@@ -111,9 +136,12 @@ pub fn execute(root: &Path, plan: &ActionPlan, dry_run: bool) -> ActionReport {
     report
 }
 
-fn apply(root: &Path, planned: &PlannedAction) -> Result<(), String> {
+fn apply(root: Option<&Path>, planned: &PlannedAction) -> Result<(), String> {
     match &planned.action {
         FileAction::MoveToQuarantine => {
+            let root = root.ok_or_else(|| {
+                format!("{} is outside the scan roots", planned.path.display())
+            })?;
             move_to_quarantine_if_unchanged(root, &planned.path, planned.size, planned.mtime)
                 .map(|_moved| ())
                 .map_err(|err| err.to_string())
@@ -155,7 +183,7 @@ mod tests {
         let selected: HashSet<PathBuf> = ["a", "b", "c"].into_iter().map(PathBuf::from).collect();
         let facts = ["a", "b", "c"].into_iter().map(|p| (PathBuf::from(p), (10, 1))).collect();
 
-        let plan = plan(&groups, &keepers, &selected, FileAction::MoveToQuarantine, &facts);
+        let plan = plan(&groups, &keepers, &selected, FileAction::MoveToQuarantine, &facts, &[]);
         // a is a keeper, b is a keeper of the second group: only c is planned.
         assert_eq!(plan.actions.iter().map(|a| a.path.clone()).collect::<Vec<_>>(), vec![PathBuf::from("c")]);
         assert_eq!(plan.reclaimed_bytes, 10);
@@ -241,7 +269,7 @@ mod tests {
         let selected: HashSet<PathBuf> = ["a", "b"].into_iter().map(PathBuf::from).collect();
         let facts = HashMap::new();
 
-        let plan = plan(&groups, &keepers, &selected, FileAction::Delete, &facts);
+        let plan = plan(&groups, &keepers, &selected, FileAction::Delete, &facts, &[]);
 
         assert_eq!(plan.actions.len(), 1);
         assert_eq!(plan.actions[0].path, PathBuf::from("b"));
@@ -257,11 +285,37 @@ mod tests {
         let selected: HashSet<PathBuf> = ["c", "a"].into_iter().map(PathBuf::from).collect();
         let facts = HashMap::new();
 
-        let plan = plan(&groups, &keepers, &selected, FileAction::Trash, &facts);
+        let plan = plan(&groups, &keepers, &selected, FileAction::Trash, &facts, &[]);
 
         assert_eq!(plan.actions.iter().map(|a| a.path.clone()).collect::<Vec<_>>(),
                    vec![PathBuf::from("a"), PathBuf::from("c")]);
         assert!(plan.actions.iter().all(|a| a.action == FileAction::Trash));
+    }
+
+    #[test]
+    fn plan_never_touches_protected_paths() {
+        let groups = [NearDuplicateGroup { paths: vec!["backup/a".into(), "work/a".into()], difference: 0.0 }];
+        let selected: HashSet<PathBuf> = groups[0].paths.iter().cloned().collect();
+        let facts: HashMap<PathBuf, (u64, i64)> = groups[0].paths.iter().map(|p| (p.clone(), (10, 1))).collect();
+        let plan = plan(&groups, &[None], &selected, FileAction::MoveToQuarantine, &facts, &[PathBuf::from("backup")]);
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].path, PathBuf::from("work/a"));
+    }
+
+    #[test]
+    fn plan_skips_protected_paths_even_when_not_the_keeper() {
+        let groups = [group(&["work/a", "backup/a"])];
+        let selected: HashSet<PathBuf> = groups[0].paths.iter().cloned().collect();
+        let facts = HashMap::new();
+        let plan = plan(
+            &groups,
+            &[Some(PathBuf::from("work/a"))],
+            &selected,
+            FileAction::Delete,
+            &facts,
+            &[PathBuf::from("backup")],
+        );
+        assert!(plan.actions.is_empty());
     }
 
     #[test]
@@ -311,5 +365,68 @@ mod tests {
         assert_eq!(report.done, vec![existing.clone()]);
         assert!(!existing.exists());
         assert_eq!(report.reclaimed_bytes, 4);
+    }
+
+    #[test]
+    fn quarantine_uses_the_root_containing_each_path() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let second_file = second.path().join("b.mp4");
+        std::fs::write(&second_file, b"two").unwrap();
+        let meta = std::fs::metadata(&second_file).unwrap();
+        let plan = ActionPlan {
+            actions: vec![PlannedAction {
+                path: second_file.clone(),
+                action: FileAction::MoveToQuarantine,
+                size: meta.len(),
+                mtime: crate::scan::mtime_millis(&meta),
+            }],
+            reclaimed_bytes: 3,
+        };
+
+        let roots = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        let report = execute_in_roots(&roots, &plan, false);
+
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert!(
+            first.path().join(".duplicates").read_dir().is_err(),
+            "nothing may land under the first root"
+        );
+        assert_eq!(
+            std::fs::read(second.path().join(".duplicates/b.mp4")).unwrap(),
+            b"two"
+        );
+        assert!(!second_file.exists());
+    }
+
+    #[test]
+    fn quarantine_outside_every_root_is_reported_as_failed() {
+        let stray_dir = tempfile::tempdir().unwrap();
+        let root_dir = tempfile::tempdir().unwrap();
+        let stray = stray_dir.path().join("stray.mp4");
+        std::fs::write(&stray, b"data").unwrap();
+        let meta = std::fs::metadata(&stray).unwrap();
+        let plan = ActionPlan {
+            actions: vec![PlannedAction {
+                path: stray.clone(),
+                action: FileAction::MoveToQuarantine,
+                size: meta.len(),
+                mtime: crate::scan::mtime_millis(&meta),
+            }],
+            reclaimed_bytes: 4,
+        };
+
+        let roots = vec![root_dir.path().to_path_buf()];
+        let report = execute_in_roots(&roots, &plan, false);
+
+        assert!(report.done.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, stray);
+        assert!(
+            report.failed[0].1.contains("outside the scan roots"),
+            "{}",
+            report.failed[0].1
+        );
+        assert!(stray.exists());
     }
 }
