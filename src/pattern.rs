@@ -30,7 +30,10 @@ impl PatternSet {
                 segments: Vec::new(),
             };
             let mut rest = line;
-            if let Some(r) = rest.strip_prefix('!') {
+            // A leading \# or \! is a literal, not a comment or a negation.
+            if rest.starts_with(r"\#") || rest.starts_with(r"\!") {
+                rest = &rest[1..];
+            } else if let Some(r) = rest.strip_prefix('!') {
                 rule.negated = true;
                 rest = r;
             }
@@ -42,11 +45,9 @@ impl PatternSet {
                 rule.dir_only = true;
                 rest = r;
             }
-            rule.segments = rest
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect();
+            rule.segments = split_segments(rest);
+            // A rule with an interior slash is anchored to the root.
+            rule.anchored |= rule.segments.len() > 1;
             if !rule.segments.is_empty() {
                 rules.push(rule);
             }
@@ -74,6 +75,53 @@ impl PatternSet {
     }
 }
 
+/// Splits a rule body on path separators. Escapes are kept in the segment
+/// text so `wildcard_match` can treat the escaped character literally.
+fn split_segments(pattern: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut segment = String::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' => push_segment(&mut segments, &mut segment),
+            '\\' => {
+                let next = chars.peek().copied();
+                if is_escape(next) {
+                    segment.push('\\');
+                    segment.push(chars.next().unwrap());
+                } else if cfg!(windows) {
+                    // An unescaped backslash is a path separator on Windows.
+                    push_segment(&mut segments, &mut segment);
+                } else {
+                    segment.push('\\');
+                }
+            }
+            c => segment.push(c),
+        }
+    }
+    push_segment(&mut segments, &mut segment);
+    segments
+}
+
+fn push_segment(segments: &mut Vec<String>, segment: &mut String) {
+    if !segment.is_empty() {
+        segments.push(std::mem::take(segment));
+    }
+}
+
+/// Whether a backslash before `next` is an escape. On Windows only the
+/// gitignore special characters are escaped; any other backslash is a path
+/// separator. Elsewhere every backslash escapes the next character.
+fn is_escape(next: Option<char>) -> bool {
+    match next {
+        None => false,
+        #[cfg(windows)]
+        Some(c) => matches!(c, '\\' | '#' | '!' | ' ' | '*' | '?'),
+        #[cfg(not(windows))]
+        Some(_) => true,
+    }
+}
+
 fn rule_matches(rule: &PatternRule, path: &[&str]) -> bool {
     if rule.anchored {
         return segments_match(&rule.segments, path);
@@ -98,6 +146,8 @@ fn segments_match(rule: &[String], path: &[&str]) -> bool {
 }
 
 /// `*` matches any run of characters, `?` exactly one, within one segment.
+/// A backslash escapes the next pattern character, which then matches
+/// literally.
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     #[cfg(windows)]
     let (pattern, text) = (pattern.to_lowercase(), text.to_lowercase());
@@ -109,13 +159,13 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     let mut resume = 0;
 
     while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
+        if p < pattern.len() && pattern[p] == '*' {
             star = Some(p);
             resume = t;
             p += 1;
+        } else if p < pattern.len() && unit_matches(&pattern, p, text[t]) {
+            p += unit_len(&pattern, p);
+            t += 1;
         } else if let Some(s) = star {
             p = s + 1;
             resume += 1;
@@ -125,6 +175,20 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         }
     }
     pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// Number of pattern characters in the unit at `p`: two for an escape.
+fn unit_len(pattern: &[char], p: usize) -> usize {
+    if pattern[p] == '\\' && p + 1 < pattern.len() { 2 } else { 1 }
+}
+
+/// Whether the pattern unit at `p` matches `c` literally.
+fn unit_matches(pattern: &[char], p: usize, c: char) -> bool {
+    match pattern[p] {
+        '\\' if p + 1 < pattern.len() => pattern[p + 1] == c,
+        '?' => true,
+        other => other == c,
+    }
 }
 
 #[cfg(test)]
@@ -189,5 +253,39 @@ mod tests {
         let set = rules(&["clip?.mp4"]);
         assert!(set.is_excluded(Path::new("clip1.mp4"), false));
         assert!(!set.is_excluded(Path::new("clip10.mp4"), false));
+    }
+
+    #[test]
+    fn interior_slash_anchors_the_pattern() {
+        let set = rules(&["doc/frotz"]);
+        assert!(set.is_excluded(Path::new("doc/frotz"), true));
+        assert!(!set.is_excluded(Path::new("a/doc/frotz"), true));
+    }
+
+    #[test]
+    fn leading_bang_and_hash_can_be_escaped() {
+        assert!(rules(&[r"\!important"]).is_excluded(Path::new("!important"), false));
+        assert!(rules(&[r"\#temp"]).is_excluded(Path::new("#temp"), false));
+        // An unescaped '#' is still a comment and '!' still negates.
+        assert!(!rules(&["#comment"]).is_excluded(Path::new("#comment"), false));
+    }
+
+    #[test]
+    fn escaped_spaces_are_literal() {
+        assert!(rules(&[r"name\ with space"]).is_excluded(Path::new("name with space"), false));
+    }
+
+    #[test]
+    fn escaped_wildcards_are_literal() {
+        assert!(rules(&[r"a\*b"]).is_excluded(Path::new("a*b"), false));
+        assert!(!rules(&[r"a\*b"]).is_excluded(Path::new("axb"), false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backslashes_separate_segments_on_windows() {
+        let set = rules(&[r"doc\frotz"]);
+        assert!(set.is_excluded(Path::new("doc/frotz"), true));
+        assert!(!set.is_excluded(Path::new("a/doc/frotz"), true));
     }
 }
