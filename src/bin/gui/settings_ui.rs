@@ -111,6 +111,9 @@ const SECTIONS: &[Section] = &[
             ("Isolate roots", isolate_roots_row),
             ("One file system", one_file_system_row),
             ("Skip unreadable", skip_unreadable_row),
+            ("Skip read-only", skip_readonly_row),
+            ("Allowed UIDs", allowed_uids_row),
+            ("Allowed GIDs", allowed_gids_row),
         ],
     },
     Section {
@@ -871,6 +874,18 @@ fn skip_unreadable_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context
     bool_row(ui, app.scanning, "Skip unreadable", &mut app.config.skip_unreadable)
 }
 
+fn skip_readonly_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    bool_row(ui, app.scanning, "Skip read-only", &mut app.config.skip_readonly)
+}
+
+fn allowed_uids_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    csv_u32_row(ui, "Allowed UIDs", app.scanning, &mut app.config.allowed_uids)
+}
+
+fn allowed_gids_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    csv_u32_row(ui, "Allowed GIDs", app.scanning, &mut app.config.allowed_gids)
+}
+
 fn include_images_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     bool_row(ui, app.scanning, "Include images", &mut app.config.include_images)
 }
@@ -899,6 +914,44 @@ fn csv_list_row(
         if response.lost_focus() {
             if let Some(text) = draft.take() {
                 let parsed = parse_csv_list(&text);
+                if parsed != *list {
+                    *list = parsed;
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+/// A CSV text field for a list of numeric ids (UIDs/GIDs). The raw text stays
+/// in egui's temporary data while typing; leaving the field parses it with
+/// `parse_csv_list`, dropping entries that are not `u32` numbers.
+fn csv_u32_row(ui: &mut egui::Ui, label: &str, scanning: bool, list: &mut Vec<u32>) -> bool {
+    ui.label(label);
+    let id = egui::Id::new(("csv_u32_row", label));
+    let current = list
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    rescan_on_change(ui, scanning, |ui| {
+        let draft = ui.ctx().data(|data| data.get_temp::<String>(id));
+        let mut text = draft.unwrap_or_else(|| current.clone());
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text("1000, 1001")
+                .desired_width(200.0),
+        );
+        if response.changed() {
+            ui.ctx().data_mut(|data| data.insert_temp(id, text));
+        }
+        if response.lost_focus() {
+            if let Some(text) = ui.ctx().data_mut(|data| data.remove_temp::<String>(id)) {
+                let parsed: Vec<u32> = parse_csv_list(&text)
+                    .iter()
+                    .filter_map(|part| part.parse::<u32>().ok())
+                    .collect();
                 if parsed != *list {
                     *list = parsed;
                     return true;

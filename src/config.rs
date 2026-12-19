@@ -207,6 +207,14 @@ pub struct Config {
     /// Open every file during the walk and report the ones that fail instead
     /// of scanning them.
     pub skip_unreadable: bool,
+    /// Drop read-only files during the walk.
+    pub skip_readonly: bool,
+    /// Keep only files owned by these user ids; empty keeps all. Evaluated
+    /// on Unix only.
+    pub allowed_uids: Vec<u32>,
+    /// Keep only files owned by these group ids; empty keeps all. Evaluated
+    /// on Unix only.
+    pub allowed_gids: Vec<u32>,
     /// Folders holding the only original copies (originals mode).
     pub originals_folders: Vec<std::path::PathBuf>,
     /// Report hard links to the same file as one file instead of duplicates.
@@ -277,6 +285,9 @@ impl Default for Config {
             include_extensions: Vec::new(),
             exclude_extensions: Vec::new(),
             skip_unreadable: false,
+            skip_readonly: false,
+            allowed_uids: Vec::new(),
+            allowed_gids: Vec::new(),
             originals_folders: Vec::new(),
             treat_hardlinks_as_one: true,
             force_hardlink: false,
@@ -547,6 +558,9 @@ mod tests {
         assert!(config.include_extensions.is_empty());
         assert!(config.exclude_extensions.is_empty());
         assert!(!config.skip_unreadable);
+        assert!(!config.skip_readonly);
+        assert!(config.allowed_uids.is_empty());
+        assert!(config.allowed_gids.is_empty());
         assert!(config.originals_folders.is_empty());
         assert!(!config.include_symlinks);
         assert!(!config.isolate_roots);
@@ -555,11 +569,20 @@ mod tests {
         assert!(!old.follow_symlinks);
         assert!(!old.include_symlinks);
         assert!(!old.isolate_roots);
+        assert!(!old.skip_readonly);
+        assert!(old.allowed_uids.is_empty());
+        assert!(old.allowed_gids.is_empty());
         assert!(old.excluded_patterns.is_empty());
         let partial: Config =
             serde_json::from_str(r#"{"include_extensions": ["mp4"]}"#).unwrap();
         assert_eq!(partial.include_extensions, vec!["mp4".to_string()]);
         assert!(partial.exclude_extensions.is_empty());
+
+        let permissions: Config =
+            serde_json::from_str(r#"{"skip_readonly": true, "allowed_uids": [1000], "allowed_gids": [1000, 1001]}"#).unwrap();
+        assert!(permissions.skip_readonly);
+        assert_eq!(permissions.allowed_uids, vec![1000]);
+        assert_eq!(permissions.allowed_gids, vec![1000, 1001]);
     }
 
     #[test]

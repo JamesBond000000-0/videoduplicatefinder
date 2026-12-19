@@ -193,8 +193,10 @@ pub struct WalkOutcome {
 /// they are the `.duplicates` quarantine folder, deeper than `max_depth`, when
 /// matching `excluded_dirs` or `excluded_patterns`, when their inherited folder
 /// state is `Excluded`, or when on another file system and `one_file_system` is
-/// set. Files outside the size, extension or date range are dropped, and file
-/// symlinks are only kept when `include_symlinks` is set. Unreadable files
+/// set. Files outside the size, extension or date range, read-only files when
+/// `skip_readonly` is set, and files whose owner or group is outside the
+/// allowed lists (Unix) are dropped, and file symlinks are only kept when
+/// `include_symlinks` is set. Unreadable files
 /// (`skip_unreadable`) and walk errors (permission denied, symlink loops) are
 /// collected in `skipped` instead of aborting.
 pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
@@ -347,6 +349,9 @@ pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
             {
                 continue;
             }
+            if permission_filtered(&metadata, config) {
+                continue;
+            }
             if config.skip_unreadable {
                 if let Err(err) = File::open(&path) {
                     outcome.skipped.push((path, err.to_string()));
@@ -451,6 +456,25 @@ fn same_file_system(root: &Path, path: &Path) -> bool {
     {
         let _ = (root, path);
         true
+    }
+}
+
+/// True when the permission filters drop this file: read-only files when
+/// `skip_readonly` is set, or an owner/group outside the allowed lists. The
+/// uid/gid lists are only evaluated on Unix, where they exist; an empty list
+/// allows every value.
+fn permission_filtered(metadata: &std::fs::Metadata, config: &Config) -> bool {
+    let readonly = config.skip_readonly && metadata.permissions().readonly();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        readonly
+            || (!config.allowed_uids.is_empty() && !config.allowed_uids.contains(&metadata.uid()))
+            || (!config.allowed_gids.is_empty() && !config.allowed_gids.contains(&metadata.gid()))
+    }
+    #[cfg(not(unix))]
+    {
+        readonly
     }
 }
 
@@ -2679,6 +2703,35 @@ mod tests {
         };
         let files = walk_files(&root, &config);
         assert_eq!(files, vec![root.join("new.mp4")]);
+    }
+
+    #[test]
+    fn readonly_files_are_skipped_when_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let writable = media.join("w.mp4");
+        let readonly = media.join("r.mp4");
+        write_file(&writable, b"w");
+        write_file(&readonly, b"r");
+        let mut permissions = fs::metadata(&readonly).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&readonly, permissions.clone()).unwrap();
+
+        let files = walk_files(&media, &Config { skip_readonly: true, ..Config::default() });
+        let _ = fs::set_permissions(&readonly, permissions);
+        assert_eq!(files, vec![writable]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uid_filter_keeps_only_allowed_owners() {
+        // The current user's uid passes; an impossible one does not.
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(".").unwrap());
+        let config = Config { allowed_uids: vec![uid], ..Config::default() };
+        assert!(walk_files(Path::new("."), &config).len() > 0);
+        let config = Config { allowed_uids: vec![u32::MAX - 1], ..Config::default() };
+        assert!(walk_files(Path::new("."), &config).is_empty());
     }
 
     #[test]
