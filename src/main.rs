@@ -278,6 +278,7 @@ fn usage() -> ! {
          options:\n\
            --all-files        exact mode: compare every file, not only videos\n\
            --paranoid         byte-compare files that share a hash before grouping\n\
+           --same-permissions exact mode: only group files with equal permissions\n\
            --db <path>        cache database (default: videoduplicate.db)\n\
            --percent <n>      similarity threshold (default: 96; music: tag threshold, default 85)\n\
            --thumbnails <n>   samples per video (default: 1)\n\
@@ -438,6 +439,7 @@ fn main() -> ExitCode {
             "--apply" => apply = true,
             "--all-files" => config.exact_include_all_files = true,
             "--paranoid" => config.paranoid = true,
+            "--same-permissions" => config.same_permissions = true,
             "--report-json" => report_json = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report-csv" => report_csv = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report" => report = Some(args.next().unwrap_or_else(|| usage()).into()),

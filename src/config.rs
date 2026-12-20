@@ -240,6 +240,8 @@ pub struct Config {
     pub exact_include_all_files: bool,
     /// Byte-compare files that share a hash before grouping them.
     pub paranoid: bool,
+    /// Exact mode: only group files whose permissions are equal.
+    pub same_permissions: bool,
     /// Fully decode every scanned file to detect broken media (explicit cost).
     pub verify_media_decode: bool,
     /// Worker threads the scan may use; the storage device can lower it.
@@ -316,6 +318,7 @@ impl Default for Config {
             force_hardlink: false,
             exact_include_all_files: false,
             paranoid: false,
+            same_permissions: false,
             verify_media_decode: false,
             scan_threads: 4,
         }

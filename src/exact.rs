@@ -91,6 +91,48 @@ fn split_by_content(mut paths: Vec<PathBuf>) -> Vec<Vec<PathBuf>> {
     groups
 }
 
+/// Permission material compared by `same_permissions`: the readonly flag
+/// everywhere, and mode's low 9 bits, uid and gid additionally on Unix
+/// (the same material as `quarantine::permissions_equal`).
+fn permission_key(metadata: &std::fs::Metadata) -> String {
+    let readonly = metadata.permissions().readonly();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        format!(
+            "{readonly}:{:o}:{}:{}",
+            metadata.mode() & 0o777,
+            metadata.uid(),
+            metadata.gid()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        readonly.to_string()
+    }
+}
+
+/// Splits `paths` by [`permission_key`]. If any member's metadata cannot be
+/// read, the whole group is returned unsplit so no file is dropped.
+fn split_by_permissions(paths: Vec<PathBuf>) -> Vec<Vec<PathBuf>> {
+    let mut by_key: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut unreadable = false;
+    for path in &paths {
+        match path.metadata() {
+            Ok(meta) => by_key
+                .entry(permission_key(&meta))
+                .or_default()
+                .push(path.clone()),
+            Err(_) => unreadable = true,
+        }
+    }
+    if unreadable {
+        return vec![paths];
+    }
+    by_key.into_values().collect()
+}
+
 const PREHASH_CHUNK: u64 = 4096;
 const MIDHASH_CHUNK: u64 = 64 * 1024;
 
@@ -188,16 +230,25 @@ pub fn find_duplicates_with(root: &Path, config: &Config) -> std::io::Result<Vec
                     }
                 }
                 for (hash, files) in by_hash {
-                    // Opt-in last stage: a hash match must also be a byte match.
-                    let subgroups = if config.paranoid {
-                        split_by_content(files)
+                    // Opt-in permission split: identical bytes with different
+                    // permissions stay apart.
+                    let subgroups = if config.same_permissions {
+                        split_by_permissions(files)
                     } else {
                         vec![files]
                     };
-                    for mut files in subgroups {
-                        if files.len() > 1 {
-                            files.sort();
-                            groups.push(DuplicateGroup { hash: hash.clone(), files });
+                    for files in subgroups {
+                        // Opt-in last stage: a hash match must also be a byte match.
+                        let subgroups = if config.paranoid {
+                            split_by_content(files)
+                        } else {
+                            vec![files]
+                        };
+                        for mut files in subgroups {
+                            if files.len() > 1 {
+                                files.sort();
+                                groups.push(DuplicateGroup { hash: hash.clone(), files });
+                            }
                         }
                     }
                 }
@@ -254,6 +305,23 @@ mod tests {
             groups[0].files,
             vec![dir.path().join("a.mp4"), dir.path().join("b.mp4")]
         );
+    }
+
+    #[test]
+    fn same_permissions_splits_identical_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        std::fs::write(&a, b"same").unwrap();
+        std::fs::write(&b, b"same").unwrap();
+        let mut permissions = std::fs::metadata(&b).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&b, permissions).unwrap();
+
+        let loose = find_duplicates_with(dir.path(), &Config::default()).unwrap();
+        assert_eq!(loose.len(), 1);
+        let strict = find_duplicates_with(dir.path(), &Config { same_permissions: true, ..Config::default() }).unwrap();
+        assert!(strict.is_empty(), "different permissions must not group");
     }
 
     #[test]
