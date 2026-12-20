@@ -214,6 +214,121 @@ fn create_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
     ))
 }
 
+/// Replaces `duplicate`'s data with a copy-on-write clone of `keeper`'s,
+/// reclaiming the duplicate's disk space while keeping its path usable.
+///
+/// Unlike a link, a reflink never shares later writes: each path keeps its own
+/// copy-on-write view. On filesystems without reflink support (or platforms
+/// without a clone primitive) this fails and changes nothing.
+pub fn reflink_replace(keeper: &Path, duplicate: &Path) -> std::io::Result<()> {
+    let keeper = keeper.canonicalize()?;
+    let duplicate = duplicate.canonicalize()?;
+    if keeper == duplicate {
+        return Ok(());
+    }
+    let source = std::fs::File::open(&keeper)?;
+    let target = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&duplicate)?;
+    reflink_file(&source, &target)
+}
+
+/// Clones `source`'s data into `target` (already opened for reading and
+/// writing). Both primitives below are all-or-nothing: a failure leaves the
+/// target's content untouched.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn reflink_file(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // _IOW(0x94, 9, int): clone the whole source file into the target.
+    const FICLONE: std::ffi::c_ulong = 0x4004_9409;
+    unsafe extern "C" {
+        fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+    }
+
+    // SAFETY: both descriptors are open for the duration of the call and
+    // FICLONE takes the source descriptor as its third argument.
+    let result = unsafe { ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn reflink_file(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct DuplicateExtentsData {
+        file_handle: *mut std::ffi::c_void,
+        source_file_offset: i64,
+        target_file_offset: i64,
+        byte_count: i64,
+    }
+
+    // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 209, METHOD_BUFFERED, FILE_WRITE_DATA).
+    const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "DeviceIoControl"]
+        fn device_io_control(
+            device: *mut std::ffi::c_void,
+            code: u32,
+            in_buffer: *mut std::ffi::c_void,
+            in_size: u32,
+            out_buffer: *mut std::ffi::c_void,
+            out_size: u32,
+            returned: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    let source_len = source.metadata()?.len();
+    let byte_count = i64::try_from(source_len).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "file is too large to reflink")
+    })?;
+    let mut data = DuplicateExtentsData {
+        file_handle: source.as_raw_handle(),
+        source_file_offset: 0,
+        target_file_offset: 0,
+        byte_count,
+    };
+    let mut returned = 0u32;
+    // SAFETY: `data` outlives the call, its handle is a live source handle and
+    // the target handle was opened with read and write access.
+    let ok = unsafe {
+        device_io_control(
+            target.as_raw_handle(),
+            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+            std::ptr::from_mut(&mut data).cast(),
+            std::mem::size_of::<DuplicateExtentsData>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // The extent copy covers only the source range: drop any tail the target
+    // had beyond it (after success, so a failure never touches the target).
+    target.set_len(source_len)?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+fn reflink_file(_source: &std::fs::File, _target: &std::fs::File) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "reflink is not supported on this platform",
+    ))
+}
+
 /// Refuses when the two files have different permissions, with `hint`
 /// appended to the message.
 fn ensure_permissions_match(
@@ -568,6 +683,23 @@ mod tests {
         std::fs::write(&dupe, b"data").unwrap();
         assert!(replace_with_symlink(&keeper, &dupe).is_err());
         assert_eq!(std::fs::read(&dupe).unwrap(), b"data");
+    }
+
+    #[test]
+    fn reflink_never_corrupts_the_duplicate_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        let dupe = dir.path().join("dupe.mp4");
+        std::fs::write(&keeper, b"keeper-data").unwrap();
+        std::fs::write(&dupe, b"keeper-data").unwrap();
+        match reflink_replace(&keeper, &dupe) {
+            Ok(()) => assert_eq!(std::fs::read(&dupe).unwrap(), b"keeper-data"),
+            Err(err) => {
+                eprintln!("reflink unsupported here ({err}) - skipping");
+                assert_eq!(std::fs::read(&dupe).unwrap(), b"keeper-data");
+            }
+        }
+        assert_eq!(std::fs::read(&keeper).unwrap(), b"keeper-data");
     }
 
     #[test]

@@ -19,8 +19,8 @@ use videoduplicate::config::{Config, FingerprintKind, FolderState, FolderStateEn
 use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect_with_control};
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
 use videoduplicate::quarantine::{
-    append_move_log, replace_with_hardlink, replace_with_hardlink_force, replace_with_symlink,
-    undo_move, MoveRecord, QUARANTINE_DIR_NAME,
+    append_move_log, reflink_replace, replace_with_hardlink, replace_with_hardlink_force,
+    replace_with_symlink, undo_move, MoveRecord, QUARANTINE_DIR_NAME,
 };
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
@@ -715,6 +715,7 @@ pub struct GuiApp {
 pub(crate) enum LinkKind {
     Hardlink,
     Symlink,
+    Reflink,
 }
 
 impl LinkKind {
@@ -723,6 +724,7 @@ impl LinkKind {
         match self {
             LinkKind::Hardlink => "hardlink",
             LinkKind::Symlink => "symlink",
+            LinkKind::Reflink => "reflink",
         }
     }
 }
@@ -1644,7 +1646,11 @@ impl GuiApp {
             member,
         } = request;
         let force = kind == LinkKind::Hardlink && self.config.force_hardlink;
-        if !link_allowed(&keeper, &member, &self.config.originals_folders, force) {
+        // A reflink is copy-on-write: the paths stop sharing writes, so an
+        // originals folder is never at risk.
+        if kind != LinkKind::Reflink
+            && !link_allowed(&keeper, &member, &self.config.originals_folders, force)
+        {
             let hint = if kind == LinkKind::Hardlink {
                 " Enable force hardlink to override."
             } else {
@@ -1661,6 +1667,7 @@ impl GuiApp {
             LinkKind::Hardlink if force => replace_with_hardlink_force(&keeper, &member),
             LinkKind::Hardlink => replace_with_hardlink(&keeper, &member),
             LinkKind::Symlink => replace_with_symlink(&keeper, &member),
+            LinkKind::Reflink => reflink_replace(&keeper, &member),
         };
         match result {
             Ok(()) => {

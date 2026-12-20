@@ -965,7 +965,7 @@ fn group_menu(
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| member.display().to_string()),
                 );
-                for kind in [LinkKind::Hardlink, LinkKind::Symlink] {
+                for kind in [LinkKind::Hardlink, LinkKind::Symlink, LinkKind::Reflink] {
                     let button = ui.add_enabled(
                         !scanning,
                         egui::Button::new(format!("Replace with {} to keeper", kind.label())),
