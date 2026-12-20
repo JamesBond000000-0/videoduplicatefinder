@@ -89,10 +89,13 @@ pub struct ScanProgress {
     pub stage: ScanStage,
 }
 
-/// Optional hooks for a scan: a cancellation token and a progress callback.
-/// Both are shared with the worker threads, so the callback must be `Sync`.
+/// Optional hooks for a scan: a cancellation token, a pause token and a
+/// progress callback. All are shared with the worker threads, so the callback
+/// must be `Sync`.
 pub struct ScanControl<'a> {
     pub cancel: Option<&'a AtomicBool>,
+    /// While this token is set, workers wait instead of taking new work.
+    pub pause: Option<&'a AtomicBool>,
     pub on_progress: Option<&'a (dyn Fn(ScanProgress) + Sync)>,
 }
 
@@ -100,6 +103,7 @@ impl Default for ScanControl<'_> {
     fn default() -> Self {
         Self {
             cancel: None,
+            pause: None,
             on_progress: None,
         }
     }
@@ -108,6 +112,18 @@ impl Default for ScanControl<'_> {
 /// True when the token is set; `None` means nothing can cancel.
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|token| token.load(Ordering::SeqCst))
+}
+
+/// Blocks while `pause` is set, checking `cancel` every 50 ms. Returns `true`
+/// once resumed (or when there is nothing to pause on), `false` when cancelled.
+pub fn wait_while_paused(cancel: Option<&AtomicBool>, pause: Option<&AtomicBool>) -> bool {
+    while pause.is_some_and(|token| token.load(Ordering::SeqCst)) {
+        if cancelled(cancel) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    !cancelled(cancel)
 }
 
 /// Shared progress bookkeeping for one scan. The lock covers the increment and
@@ -1111,6 +1127,9 @@ pub fn scan_roots_with_control(
             if cancelled(control.cancel) {
                 break;
             }
+            if !wait_while_paused(control.cancel, control.pause) {
+                break;
+            }
             let Some(kind) = file_kind(&path, config.include_images) else {
                 continue;
             };
@@ -1177,6 +1196,9 @@ fn scan_paths_parallel(
                     .map_err(|err| format!("could not open the cache: {err}"));
                 loop {
                     if cancelled(control.cancel) {
+                        break;
+                    }
+                    if !wait_while_paused(control.cancel, control.pause) {
                         break;
                     }
                     let Some(path) = next_job() else {
@@ -2934,7 +2956,7 @@ mod tests {
         }
         let seen = std::sync::Mutex::new(Vec::new());
         let on_progress = |progress| seen.lock().unwrap().push(progress);
-        let control = ScanControl { cancel: None, on_progress: Some(&on_progress) };
+        let control = ScanControl { cancel: None, pause: None, on_progress: Some(&on_progress) };
 
         let outcome = scan_with_control(&media, &Config::default(), &mut cache, &FakeSource::new(128), &control).unwrap();
 
@@ -2956,13 +2978,35 @@ mod tests {
         }
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let on_progress = |_| cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-        let control = ScanControl { cancel: Some(&cancel), on_progress: Some(&on_progress) };
+        let control = ScanControl { cancel: Some(&cancel), pause: None, on_progress: Some(&on_progress) };
         let config = Config { scan_threads: 1, ..Config::default() };
 
         let outcome = scan_with_control(&media, &config, &mut cache, &FakeSource::new(128), &control).unwrap();
 
         assert!(outcome.cancelled);
         assert!(outcome.entries.len() < 5, "cancel must stop before everything is done");
+    }
+
+    #[test]
+    fn wait_while_paused_blocks_until_resumed() {
+        let pause = AtomicBool::new(true);
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                pause.store(false, Ordering::SeqCst);
+            });
+            let start = std::time::Instant::now();
+            assert!(wait_while_paused(Some(&cancel), Some(&pause)));
+            assert!(start.elapsed() >= std::time::Duration::from_millis(50));
+        });
+    }
+
+    #[test]
+    fn wait_while_paused_returns_false_when_cancelled() {
+        let pause = AtomicBool::new(true);
+        let cancel = AtomicBool::new(true);
+        assert!(!wait_while_paused(Some(&cancel), Some(&pause)));
     }
 
     #[test]

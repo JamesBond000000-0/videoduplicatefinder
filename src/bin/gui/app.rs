@@ -25,9 +25,9 @@ use videoduplicate::quarantine::{
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    find_partial_clips, media_facts, mtime_millis, scan_roots_with_control, RootIndexer,
-    BrokenMedia, NearDuplicateGroup, PartialClipGroup, ScanControl, ScanProgress, ScanStage,
-    ScannedEntry,
+    find_partial_clips, media_facts, mtime_millis, scan_roots_with_control, wait_while_paused,
+    RootIndexer, BrokenMedia, NearDuplicateGroup, PartialClipGroup, ScanControl, ScanProgress,
+    ScanStage, ScannedEntry,
 };
 #[cfg(feature = "onnx")]
 use videoduplicate::scan::compare_entries_with_ai;
@@ -275,12 +275,20 @@ fn compare_entries_for_gui(
     source: &CliFfmpeg,
     progress: &Sender<ScanMessage>,
     cancel: Option<&AtomicBool>,
+    pause: Option<&AtomicBool>,
 ) -> (Vec<NearDuplicateGroup>, Option<String>) {
     #[cfg(feature = "onnx")]
     {
         let (ai, failure) = if config.enable_ai_similarity {
+            if !wait_while_paused(cancel, pause) {
+                return (Vec::new(), None);
+            }
             send_stage(progress, ScanStage::Ai, 0, entries.len());
-            ai_embeddings_for(config, entries, cache, source, cancel)
+            let result = ai_embeddings_for(config, entries, cache, source, cancel);
+            if !wait_while_paused(cancel, pause) {
+                return (Vec::new(), None);
+            }
+            result
         } else {
             (None, None)
         };
@@ -662,6 +670,10 @@ pub struct GuiApp {
     scan_rx: Option<Receiver<ScanMessage>>,
     /// Token the toolbar's Cancel button sets; the scan worker checks it.
     cancel_flag: Option<Arc<AtomicBool>>,
+    /// Token the toolbar's Pause/Resume button toggles; workers wait while set.
+    pause_flag: Option<Arc<AtomicBool>>,
+    /// Whether the Pause button currently shows Resume.
+    paused: bool,
     /// Latest progress report: done, total and stage label.
     scan_progress: Option<(usize, usize, &'static str)>,
     confirm_move: bool,
@@ -822,6 +834,8 @@ impl GuiApp {
             scanning: false,
             scan_rx: None,
             cancel_flag: None,
+            pause_flag: None,
+            paused: false,
             scan_progress: None,
             confirm_move: false,
             last_moves: Vec::new(),
@@ -923,6 +937,9 @@ impl GuiApp {
         self.scan_rx = Some(rx);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
+        let pause = Arc::new(AtomicBool::new(false));
+        self.pause_flag = Some(pause.clone());
+        self.paused = false;
         self.scan_progress = None;
         self.scanning = true;
         self.status = "Scanning...".to_string();
@@ -945,6 +962,7 @@ impl GuiApp {
                 };
                 let control = ScanControl {
                     cancel: Some(cancel.as_ref()),
+                    pause: Some(pause.as_ref()),
                     on_progress: Some(&on_progress),
                 };
                 let outcome = scan_roots_with_control(&roots, &config, &mut cache, &source, &control)
@@ -983,6 +1001,13 @@ impl GuiApp {
                                 cancelled = true;
                                 break;
                             }
+                            if !wait_while_paused(
+                                Some(cancel.as_ref()),
+                                Some(pause.as_ref()),
+                            ) {
+                                cancelled = true;
+                                break;
+                            }
                             let pdq = scan_pdq_collect_with_control(
                                 root, &config, &mut cache, &source, &control,
                             )
@@ -1007,13 +1032,15 @@ impl GuiApp {
                             &source,
                             &tx,
                             Some(cancel.as_ref()),
+                            Some(pause.as_ref()),
                         );
                     }
                     if should_run_partial(
                         config.enable_partial_clip_detection,
                         cancelled,
                         Some(cancel.as_ref()),
-                    ) {
+                    ) && wait_while_paused(Some(cancel.as_ref()), Some(pause.as_ref()))
+                    {
                         send_stage(&tx, ScanStage::Partial, 0, outcome.entries.len());
                         partial_groups = find_partial_clips(&outcome.entries, &config, &source);
                     }
@@ -1040,6 +1067,8 @@ impl GuiApp {
         self.scanning = false;
         self.scan_rx = None;
         self.cancel_flag = None;
+        self.pause_flag = None;
+        self.paused = false;
         self.scan_progress = None;
     }
 
@@ -2032,6 +2061,13 @@ impl eframe::App for GuiApp {
                 if ui.button("Cancel").clicked() {
                     if let Some(cancel) = &self.cancel_flag {
                         cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+                let pause_label = if self.paused { "Resume" } else { "Pause" };
+                if ui.button(pause_label).clicked() {
+                    self.paused = !self.paused;
+                    if let Some(pause) = &self.pause_flag {
+                        pause.store(self.paused, Ordering::SeqCst);
                     }
                 }
             }

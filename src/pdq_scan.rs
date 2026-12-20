@@ -130,6 +130,10 @@ pub fn scan_pdq_collect_with_control(
             outcome.cancelled = true;
             break;
         }
+        if !crate::scan::wait_while_paused(control.cancel, control.pause) {
+            outcome.cancelled = true;
+            break;
+        }
         done += 1;
         if let Some(on_progress) = control.on_progress {
             on_progress(ScanProgress {
@@ -675,7 +679,7 @@ mod tests {
         std::fs::write(media.join("b.mp4"), b"b").unwrap();
         let mut cache = Cache::open(&dir.path().join("cache.db")).unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(true);
-        let control = ScanControl { cancel: Some(&cancel), on_progress: None };
+        let control = ScanControl { cancel: Some(&cancel), pause: None, on_progress: None };
 
         let outcome = scan_pdq_collect_with_control(&media, &Config::default(), &mut cache, &FakePdqSource::new(), &control).unwrap();
         assert!(outcome.entries.is_empty());
