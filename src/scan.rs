@@ -80,6 +80,14 @@ pub enum ScanStage {
     Comparing,
 }
 
+/// Progress of one scan root: files finished so far out of the files under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootProgress {
+    pub index: usize,
+    pub done: usize,
+    pub total: usize,
+}
+
 /// One progress report: files finished so far out of the total, and the pass
 /// they were finished in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +95,9 @@ pub struct ScanProgress {
     pub done: usize,
     pub total: usize,
     pub stage: ScanStage,
+    /// Per-root progress of the sampling pass; `None` for other stages and for
+    /// paths outside every root.
+    pub root: Option<RootProgress>,
 }
 
 /// Optional hooks for a scan: a cancellation token, a pause token and a
@@ -129,20 +140,39 @@ pub fn wait_while_paused(cancel: Option<&AtomicBool>, pause: Option<&AtomicBool>
 /// Shared progress bookkeeping for one scan. The lock covers the increment and
 /// the callback together, so reports are observed in increasing `done` order.
 struct ProgressReporter<'a> {
+    roots: &'a [PathBuf],
     total: usize,
-    done: Mutex<usize>,
+    /// Files under each root, counted once after the walk.
+    root_totals: Vec<usize>,
+    state: Mutex<ProgressState>,
     on_progress: Option<&'a (dyn Fn(ScanProgress) + Sync)>,
 }
 
+#[derive(Default)]
+struct ProgressState {
+    done: usize,
+    root_done: Vec<usize>,
+}
+
 impl ProgressReporter<'_> {
-    fn file_finished(&self) {
-        let mut done = self.done.lock().unwrap();
-        *done += 1;
+    fn file_finished(&self, path: &Path) {
+        let mut state = self.state.lock().unwrap();
+        state.done += 1;
+        let root = path_root_index(path, self.roots).map(|index| {
+            let done = &mut state.root_done[index];
+            *done += 1;
+            RootProgress {
+                index,
+                done: *done,
+                total: self.root_totals[index],
+            }
+        });
         if let Some(on_progress) = self.on_progress {
             on_progress(ScanProgress {
-                done: *done,
+                done: state.done,
                 total: self.total,
                 stage: ScanStage::Sampling,
+                root,
             });
         }
     }
@@ -1117,9 +1147,21 @@ pub fn scan_roots_with_control(
     let device_root = roots.first().map_or(Path::new("."), PathBuf::as_path);
     let threads =
         crate::device::effective_parallelism(device_root, config.scan_threads).min(paths.len());
+    // Count per root once: the progress reports only carry running counters.
+    let mut root_totals = vec![0usize; roots.len()];
+    for path in &paths {
+        if let Some(index) = path_root_index(path, roots) {
+            root_totals[index] += 1;
+        }
+    }
     let reporter = ProgressReporter {
+        roots,
         total: paths.len(),
-        done: Mutex::new(0),
+        root_totals,
+        state: Mutex::new(ProgressState {
+            done: 0,
+            root_done: vec![0; roots.len()],
+        }),
         on_progress: control.on_progress,
     };
     if threads <= 1 {
@@ -1135,8 +1177,8 @@ pub fn scan_roots_with_control(
             };
             let result = scan_one(&path, kind, &positions, config, cache, source)
                 .map_err(|err| format!("{err:#}"));
+            reporter.file_finished(&path);
             push_scan_result(&mut outcome, path, result);
-            reporter.file_finished();
         }
     } else {
         for (path, result) in scan_paths_parallel(
@@ -1214,8 +1256,8 @@ fn scan_paths_parallel(
                         },
                         Err(message) => Err(message.clone()),
                     };
+                    reporter.file_finished(&path);
                     let _ = result_tx.send((path, result));
-                    reporter.file_finished();
                 }
             });
         }
@@ -2966,6 +3008,43 @@ mod tests {
         assert!(seen.windows(2).all(|w| w[0].done < w[1].done), "done must increase");
         assert_eq!(seen.last().unwrap().done, 5);
         assert!(seen.iter().all(|p| p.total == 5 && p.stage == ScanStage::Sampling));
+    }
+
+    #[test]
+    fn root_progress_counts_each_root_separately() {
+        let (dir, mut cache) = temp_cache();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        write_file(&first.join("a.mp4"), b"a");
+        write_file(&first.join("b.mp4"), b"b");
+        write_file(&second.join("c.mp4"), b"c");
+
+        let seen = std::sync::Mutex::new(Vec::new());
+        let on_progress = |progress| seen.lock().unwrap().push(progress);
+        let control = ScanControl { cancel: None, pause: None, on_progress: Some(&on_progress) };
+
+        scan_roots_with_control(
+            &[first, second],
+            &Config::default(),
+            &mut cache,
+            &FakeSource::new(128),
+            &control,
+        )
+        .unwrap();
+
+        let seen: Vec<ScanProgress> = seen.into_inner().unwrap();
+        let final_root = |index: usize| {
+            seen.iter()
+                .filter_map(|progress| progress.root)
+                .filter(|root| root.index == index)
+                .last()
+        };
+        let first = final_root(0).expect("first root reported");
+        assert_eq!((first.done, first.total), (2, 2));
+        let second = final_root(1).expect("second root reported");
+        assert_eq!((second.done, second.total), (1, 1));
     }
 
     #[test]

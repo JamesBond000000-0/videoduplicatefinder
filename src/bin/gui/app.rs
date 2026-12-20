@@ -26,8 +26,8 @@ use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
     find_partial_clips, media_facts, mtime_millis, scan_roots_with_control, wait_while_paused,
-    RootIndexer, BrokenMedia, NearDuplicateGroup, PartialClipGroup, ScanControl, ScanProgress,
-    ScanStage, ScannedEntry,
+    RootIndexer, RootProgress, BrokenMedia, NearDuplicateGroup, PartialClipGroup, ScanControl,
+    ScanProgress, ScanStage, ScannedEntry,
 };
 #[cfg(feature = "onnx")]
 use videoduplicate::scan::compare_entries_with_ai;
@@ -64,6 +64,8 @@ enum ScanMessage {
         done: usize,
         total: usize,
         stage: &'static str,
+        /// Per-root progress, filled by the sampling pass only.
+        root: Option<RootProgress>,
     },
     Finished(Result<ScanPayload, String>),
 }
@@ -88,6 +90,37 @@ pub fn progress_fraction(done: usize, total: usize) -> f32 {
     (done as f32 / total as f32).clamp(0.0, 1.0)
 }
 
+/// One row per root that has reported progress: its folder name, the
+/// finished/total count and a small bar.
+pub(crate) fn root_progress_rows(
+    ui: &mut egui::Ui,
+    roots: &[PathBuf],
+    progress: &BTreeMap<usize, RootProgress>,
+) {
+    for (index, root) in roots.iter().enumerate() {
+        let Some(root_progress) = progress.get(&index) else {
+            continue;
+        };
+        let name = root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root.display().to_string());
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "{name} {}/{}",
+                root_progress.done, root_progress.total
+            ));
+            ui.add(
+                egui::ProgressBar::new(progress_fraction(
+                    root_progress.done,
+                    root_progress.total,
+                ))
+                .desired_width(60.0),
+            );
+        });
+    }
+}
+
 /// Whether a finished scan may replace the shown results: a cancelled scan is
 /// partial, so the previous results stay.
 pub fn should_replace_results(outcome_cancelled: bool) -> bool {
@@ -101,6 +134,7 @@ fn send_stage(tx: &Sender<ScanMessage>, stage: ScanStage, done: usize, total: us
         done,
         total,
         stage: stage_label(stage),
+        root: None,
     });
 }
 
@@ -676,6 +710,8 @@ pub struct GuiApp {
     paused: bool,
     /// Latest progress report: done, total and stage label.
     scan_progress: Option<(usize, usize, &'static str)>,
+    /// Per-root progress of the running scan, keyed by root index.
+    root_progress: BTreeMap<usize, RootProgress>,
     confirm_move: bool,
     pub(crate) last_moves: Vec<MoveRecord>,
     pub(crate) pending_link: Option<LinkRequest>,
@@ -837,6 +873,7 @@ impl GuiApp {
             pause_flag: None,
             paused: false,
             scan_progress: None,
+            root_progress: BTreeMap::new(),
             confirm_move: false,
             last_moves: Vec::new(),
             pending_link: None,
@@ -941,6 +978,7 @@ impl GuiApp {
         self.pause_flag = Some(pause.clone());
         self.paused = false;
         self.scan_progress = None;
+        self.root_progress.clear();
         self.scanning = true;
         self.status = "Scanning...".to_string();
 
@@ -958,6 +996,7 @@ impl GuiApp {
                         done: progress.done,
                         total: progress.total,
                         stage: stage_label(progress.stage),
+                        root: progress.root,
                     });
                 };
                 let control = ScanControl {
@@ -1070,6 +1109,7 @@ impl GuiApp {
         self.pause_flag = None;
         self.paused = false;
         self.scan_progress = None;
+        self.root_progress.clear();
     }
 
     /// Drains the scan worker's messages: progress updates the bar, a finished
@@ -1085,8 +1125,12 @@ impl GuiApp {
                         done,
                         total,
                         stage,
+                        root,
                     }) => {
                         self.scan_progress = Some((done, total, stage));
+                        if let Some(root) = root {
+                            self.root_progress.insert(root.index, root);
+                        }
                     }
                     Ok(ScanMessage::Finished(result)) => {
                         finished = Some(result);
@@ -2053,11 +2097,14 @@ impl eframe::App for GuiApp {
             }
             if self.scanning {
                 let (done, total, stage) = self.scan_progress.unwrap_or((0, 0, "Scanning"));
-                ui.add(
-                    egui::ProgressBar::new(progress_fraction(done, total))
-                        .desired_width(180.0)
-                        .text(format!("{stage} {done}/{total}")),
-                );
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(progress_fraction(done, total))
+                            .desired_width(180.0)
+                            .text(format!("{stage} {done}/{total}")),
+                    );
+                    root_progress_rows(ui, &self.roots, &self.root_progress);
+                });
                 if ui.button("Cancel").clicked() {
                     if let Some(cancel) = &self.cancel_flag {
                         cancel.store(true, Ordering::SeqCst);
@@ -2814,6 +2861,23 @@ mod tests {
         assert_eq!(progress_fraction(0, 0), 0.0);
         assert_eq!(progress_fraction(5, 10), 0.5);
         assert_eq!(progress_fraction(20, 10), 1.0);
+    }
+
+    #[test]
+    fn kittest_renders_one_row_per_root() {
+        use egui_kittest::kittest::Queryable;
+
+        let roots = vec![PathBuf::from("videos"), PathBuf::from("backup")];
+        let progress = BTreeMap::from([
+            (0, RootProgress { index: 0, done: 2, total: 2 }),
+            (1, RootProgress { index: 1, done: 1, total: 3 }),
+        ]);
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            root_progress_rows(ui, &roots, &progress);
+        });
+        harness.run();
+        assert!(harness.query_by_label("videos 2/2").is_some());
+        assert!(harness.query_by_label("backup 1/3").is_some());
     }
 
     #[test]

@@ -140,6 +140,7 @@ pub fn scan_pdq_collect_with_control(
                 done,
                 total,
                 stage: ScanStage::Pdq,
+                root: None,
             });
         }
         if file_kind(&path, false) != Some(EntryKind::Video) {
