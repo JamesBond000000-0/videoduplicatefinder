@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 
-use crate::config::{Config, FingerprintKind};
-use crate::fingerprint::{bit_len, downscale_gray, percentage_difference, percentage_difference_masked};
+use crate::config::{Config, FingerprintKind, ScaleFilter};
+use crate::fingerprint::{
+    bit_len, downscale_gray_with, percentage_difference, percentage_difference_masked,
+};
 
 /// Per-entry sampled data used by the comparison functions.
 #[derive(Debug, Clone, Default)]
@@ -31,8 +33,8 @@ pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32
     let difference_limit = (1.0 - config.percent / 100.0) * a.len() as f32;
     let mut diff_sum = 0.0f32;
     for (frame_a, frame_b) in a.iter().zip(b) {
-        let frame_a = downscale_to(frame_a, side);
-        let frame_b = downscale_to(frame_b, side);
+        let frame_a = downscale_to(frame_a, side, config.scale_filter);
+        let frame_b = downscale_to(frame_b, side, config.scale_filter);
         diff_sum += if config.ignore_black_pixels || config.ignore_white_pixels {
             percentage_difference_masked(
                 &frame_a,
@@ -53,10 +55,10 @@ pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32
 
 /// Downsamples a square gray frame to `side` when it is larger; frames of
 /// another size are compared as they are.
-fn downscale_to(frame: &[u8], side: usize) -> Cow<'_, [u8]> {
+fn downscale_to(frame: &[u8], side: usize, filter: ScaleFilter) -> Cow<'_, [u8]> {
     let from = (frame.len() as f64).sqrt() as usize;
     if from * from == frame.len() && from > side && from % side == 0 {
-        Cow::Owned(downscale_gray(frame, from, side))
+        Cow::Owned(downscale_gray_with(frame, from, side, filter))
     } else {
         Cow::Borrowed(frame)
     }

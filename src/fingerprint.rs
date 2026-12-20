@@ -1,3 +1,5 @@
+use crate::config::ScaleFilter;
+
 pub const GRAY_SIDE: usize = 32;
 pub const GRAY_LEN: usize = GRAY_SIDE * GRAY_SIDE;
 
@@ -384,6 +386,20 @@ pub fn bit_len(side: usize) -> u32 {
 /// When `gray` is not `from_side × from_side` bytes, or `to_side` is zero or
 /// does not divide `from_side`.
 pub fn downscale_gray(gray: &[u8], from_side: usize, to_side: usize) -> Vec<u8> {
+    downscale_gray_with(gray, from_side, to_side, ScaleFilter::Box)
+}
+
+/// Downscale of a square 8-bit gray image with the selected resampling filter.
+///
+/// # Panics
+/// When `gray` is not `from_side × from_side` bytes, or `to_side` is zero or
+/// does not divide `from_side`.
+pub fn downscale_gray_with(
+    gray: &[u8],
+    from_side: usize,
+    to_side: usize,
+    filter: ScaleFilter,
+) -> Vec<u8> {
     assert_eq!(
         gray.len(),
         from_side * from_side,
@@ -397,17 +413,50 @@ pub fn downscale_gray(gray: &[u8], from_side: usize, to_side: usize) -> Vec<u8> 
     if factor == 1 {
         return gray.to_vec();
     }
-    let block_area = (factor * factor) as u32;
     let mut out = vec![0u8; to_side * to_side];
-    for y in 0..to_side {
-        for x in 0..to_side {
-            let mut sum = 0u32;
-            for dy in 0..factor {
-                for dx in 0..factor {
-                    sum += gray[(y * factor + dy) * from_side + x * factor + dx] as u32;
+    match filter {
+        ScaleFilter::Box => {
+            let block_area = (factor * factor) as u32;
+            for y in 0..to_side {
+                for x in 0..to_side {
+                    let mut sum = 0u32;
+                    for dy in 0..factor {
+                        for dx in 0..factor {
+                            sum += gray[(y * factor + dy) * from_side + x * factor + dx] as u32;
+                        }
+                    }
+                    out[y * to_side + x] = (sum / block_area) as u8;
                 }
             }
-            out[y * to_side + x] = (sum / block_area) as u8;
+        }
+        ScaleFilter::Nearest => {
+            for y in 0..to_side {
+                for x in 0..to_side {
+                    out[y * to_side + x] =
+                        gray[(y * factor + factor / 2) * from_side + x * factor + factor / 2];
+                }
+            }
+        }
+        ScaleFilter::Triangle => {
+            let scale = factor as f32;
+            let last = (from_side - 1) as f32;
+            for y in 0..to_side {
+                let sy = ((y as f32 + 0.5) * scale - 0.5).clamp(0.0, last);
+                let y0 = sy.floor() as usize;
+                let y1 = (y0 + 1).min(from_side - 1);
+                let wy = sy - y0 as f32;
+                for x in 0..to_side {
+                    let sx = ((x as f32 + 0.5) * scale - 0.5).clamp(0.0, last);
+                    let x0 = sx.floor() as usize;
+                    let x1 = (x0 + 1).min(from_side - 1);
+                    let wx = sx - x0 as f32;
+                    let top = gray[y0 * from_side + x0] as f32 * (1.0 - wx)
+                        + gray[y0 * from_side + x1] as f32 * wx;
+                    let bottom = gray[y1 * from_side + x0] as f32 * (1.0 - wx)
+                        + gray[y1 * from_side + x1] as f32 * wx;
+                    out[y * to_side + x] = (top * (1.0 - wy) + bottom * wy) as u8;
+                }
+            }
         }
     }
     out
@@ -1013,5 +1062,36 @@ mod tests {
         assert_eq!(hash_words(&frame, FingerprintKind::AHash, side), vec![ahash(&frame)]);
         assert_eq!(hash_words(&frame, FingerprintKind::DHash, side), vec![dhash(&frame)]);
         assert_eq!(hash_words(&frame, FingerprintKind::WHash, side), vec![whash(&frame)]);
+    }
+
+    // ---- downscale filter selection ----
+
+    #[test]
+    fn scale_filters_agree_on_flat_blocks_and_differ_on_gradients() {
+        // 4x4 horizontal gradient, downscaled to 2x2 (factor 2).
+        let gradient: Vec<u8> = (0..16).map(|i| (i % 4) as u8 * 60).collect();
+        let boxed = downscale_gray_with(&gradient, 4, 2, ScaleFilter::Box);
+        let nearest = downscale_gray_with(&gradient, 4, 2, ScaleFilter::Nearest);
+        let triangle = downscale_gray_with(&gradient, 4, 2, ScaleFilter::Triangle);
+        // Box averages each 2x2 block; Nearest takes its centre pixel.
+        assert_eq!(boxed, vec![30, 150, 30, 150]);
+        assert_eq!(nearest, vec![60, 180, 60, 180]);
+        // With factor 2 a tent is the block average, so it equals Box here; the
+        // factor-3 test below separates them.
+        assert_eq!(triangle, boxed);
+        // The default path is exactly the old function.
+        assert_eq!(downscale_gray(&gradient, 4, 2), boxed);
+
+        // 6x6 -> 2x2 (factor 3): tent weights the centre more than a flat average.
+        let spiky: Vec<u8> = (0..36).map(|i| if i % 3 == 1 { 255 } else { 0 }).collect();
+        assert_ne!(
+            downscale_gray_with(&spiky, 6, 2, ScaleFilter::Triangle),
+            downscale_gray_with(&spiky, 6, 2, ScaleFilter::Box)
+        );
+    }
+
+    #[test]
+    fn hash_side_eight_is_a_64_bit_hash() {
+        assert_eq!(bit_len(8), 64);
     }
 }

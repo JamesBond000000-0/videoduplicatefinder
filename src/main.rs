@@ -7,7 +7,7 @@ use videoduplicate::actions::{
     execute, execute_in_roots, plan, plan_from_report, prune_selection, FileAction, PlannedAction,
 };
 use videoduplicate::cache::Cache;
-use videoduplicate::config::{parse_date_millis, Config, FingerprintKind, HashKind};
+use videoduplicate::config::{parse_date_millis, Config, FingerprintKind, HashKind, ScaleFilter};
 use videoduplicate::exact::{find_duplicates_with, full_hash, full_hash_with, range_hash};
 use videoduplicate::group::{filter_ignored_groups, group_ignored};
 use videoduplicate::lint::{lint, LintConfig, LintKind};
@@ -395,6 +395,7 @@ fn usage() -> ! {
            --thumbnails <n>   samples per video (default: 1)\n\
            --phash            compare by perceptual hash instead of grayscale\n\
            --combined         accept grayscale OR perceptual hash matches\n\
+           --scale-filter <name>  downscale filter for grayscale comparison: box, nearest or triangle (default: box)\n\
            --no-images        skip image files\n\
            --partial          enable partial-clip detection (audio fingerprint)\n\
            --check-broken     fully decode every file and report broken media\n\
@@ -538,6 +539,18 @@ fn main() -> ExitCode {
             }
             "--phash" => config.use_phashing = true,
             "--combined" => config.combine_grayscale_and_phash = true,
+            "--scale-filter" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.scale_filter = match value.as_str() {
+                    "box" => ScaleFilter::Box,
+                    "nearest" => ScaleFilter::Nearest,
+                    "triangle" => ScaleFilter::Triangle,
+                    _ => {
+                        eprintln!("unknown scale filter: {value}");
+                        usage()
+                    }
+                };
+            }
             "--no-images" => config.include_images = false,
             "--partial" => config.enable_partial_clip_detection = true,
             "--check-broken" => config.verify_media_decode = true,

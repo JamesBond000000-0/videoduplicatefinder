@@ -22,6 +22,19 @@ pub enum HashKind {
     Sha256,
 }
 
+/// Resampling filter used when a gray frame is downscaled for comparison.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleFilter {
+    /// Mean of each source block (the legacy behavior).
+    #[default]
+    Box,
+    /// Centre pixel of each source block.
+    Nearest,
+    /// Bilinear tent interpolation between source pixel centres.
+    Triangle,
+}
+
 impl HashKind {
     /// The name used on the command line and in saved settings.
     pub fn label(self) -> &'static str {
@@ -132,6 +145,8 @@ pub struct Config {
     /// clamped to 8/16/32 by [`Config::effective_comparison_side`]. pHash/PDQ
     /// keep their native size.
     pub comparison_side: usize,
+    /// Resampling filter used when downscaling gray frames for comparison.
+    pub scale_filter: ScaleFilter,
     /// Side of the square hash grid for aHash/dHash/wHash; clamped to 8/16/32
     /// by [`Config::effective_hash_side`]. The default 8 reproduces the legacy
     /// 64-bit hashes.
@@ -294,6 +309,7 @@ impl Default for Config {
             combine_grayscale_and_phash: false,
             fingerprint: FingerprintKind::Gray,
             comparison_side: 32,
+            scale_filter: ScaleFilter::Box,
             hash_side: 8,
             tolerance_preset: None,
             percent_duration_difference: 20.0,
