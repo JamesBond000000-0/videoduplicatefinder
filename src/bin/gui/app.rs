@@ -19,8 +19,8 @@ use videoduplicate::config::{Config, FingerprintKind, FolderState, FolderStateEn
 use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect_with_control};
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
 use videoduplicate::quarantine::{
-    append_move_log, replace_with_hardlink, replace_with_hardlink_force, undo_move, MoveRecord,
-    QUARANTINE_DIR_NAME,
+    append_move_log, replace_with_hardlink, replace_with_hardlink_force, replace_with_symlink,
+    undo_move, MoveRecord, QUARANTINE_DIR_NAME,
 };
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
@@ -666,7 +666,7 @@ pub struct GuiApp {
     scan_progress: Option<(usize, usize, &'static str)>,
     confirm_move: bool,
     pub(crate) last_moves: Vec<MoveRecord>,
-    pub(crate) pending_hardlink: Option<(PathBuf, PathBuf)>,
+    pub(crate) pending_link: Option<LinkRequest>,
     /// Action the cleanup dropdown applies to the selection.
     cleanup_action: FileAction,
     /// Plan shown in the cleanup preview window, if any.
@@ -710,8 +710,33 @@ pub struct GuiApp {
     pub(crate) compare_show_diff: bool,
 }
 
-/// Hardlink replace is refused when either side is an original, unless forced.
-fn hardlink_allowed(keeper: &Path, member: &Path, originals: &[PathBuf], force: bool) -> bool {
+/// How a duplicate is replaced with a link to its keeper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkKind {
+    Hardlink,
+    Symlink,
+}
+
+impl LinkKind {
+    /// Lowercase name used in status lines, buttons and window titles.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            LinkKind::Hardlink => "hardlink",
+            LinkKind::Symlink => "symlink",
+        }
+    }
+}
+
+/// A link replacement waiting for the user's confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinkRequest {
+    pub(crate) kind: LinkKind,
+    pub(crate) keeper: PathBuf,
+    pub(crate) member: PathBuf,
+}
+
+/// Link replacement is refused when either side is an original, unless forced.
+fn link_allowed(keeper: &Path, member: &Path, originals: &[PathBuf], force: bool) -> bool {
     force || !(is_under_any(keeper, originals) || is_under_any(member, originals))
 }
 
@@ -792,7 +817,7 @@ impl GuiApp {
             scan_progress: None,
             confirm_move: false,
             last_moves: Vec::new(),
-            pending_hardlink: None,
+            pending_link: None,
             cleanup_action: FileAction::MoveToQuarantine,
             action_preview: None,
             action_confirm: false,
@@ -1609,38 +1634,49 @@ impl GuiApp {
         }
     }
 
-    fn execute_hardlink(&mut self, keeper: &Path, member: &Path) {
-        self.pending_hardlink = None;
-        if !hardlink_allowed(
+    /// Runs a confirmed link replacement: a hardlink honors the
+    /// `force_hardlink` setting, a symlink is never forced.
+    fn execute_link(&mut self, request: LinkRequest) {
+        self.pending_link = None;
+        let LinkRequest {
+            kind,
             keeper,
             member,
-            &self.config.originals_folders,
-            self.config.force_hardlink,
-        ) {
+        } = request;
+        let force = kind == LinkKind::Hardlink && self.config.force_hardlink;
+        if !link_allowed(&keeper, &member, &self.config.originals_folders, force) {
+            let hint = if kind == LinkKind::Hardlink {
+                " Enable force hardlink to override."
+            } else {
+                ""
+            };
             self.status = format!(
-                "Refusing to replace {} with a hardlink: it is inside an originals folder. Enable force hardlink to override.",
-                member.display()
+                "Refusing to replace {} with a {}: it is inside an originals folder.{hint}",
+                member.display(),
+                kind.label()
             );
             return;
         }
-        let result = if self.config.force_hardlink {
-            replace_with_hardlink_force(keeper, member)
-        } else {
-            replace_with_hardlink(keeper, member)
+        let result = match kind {
+            LinkKind::Hardlink if force => replace_with_hardlink_force(&keeper, &member),
+            LinkKind::Hardlink => replace_with_hardlink(&keeper, &member),
+            LinkKind::Symlink => replace_with_symlink(&keeper, &member),
         };
         match result {
             Ok(()) => {
                 self.start_scan();
                 let suffix = if self.scanning { "; rescanning..." } else { "" };
                 self.status = format!(
-                    "{} is now a hardlink to {}{suffix}",
+                    "{} is now a {} to {}{suffix}",
                     member.display(),
+                    kind.label(),
                     keeper.display()
                 );
             }
             Err(err) => {
                 self.status = format!(
-                    "Hardlink replace failed for {}: {err}. Nothing was changed.",
+                    "Replace with {} failed for {}: {err}. Nothing was changed.",
+                    kind.label(),
                     member.display()
                 );
             }
@@ -2161,30 +2197,31 @@ impl eframe::App for GuiApp {
             }
         }
 
-        if let Some((keeper, member)) = self.pending_hardlink.clone() {
+        if let Some(request) = self.pending_link.clone() {
             let mut open = true;
-            egui::Window::new("Replace with hardlink?")
+            egui::Window::new(format!("Replace with {}?", request.kind.label()))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut open)
                 .show(ui.ctx(), |ui| {
                     ui.label(format!(
-                        "{} will be replaced by a hardlink to {}.",
-                        member.display(),
-                        keeper.display()
+                        "{} will be replaced by a {} to {}.",
+                        request.member.display(),
+                        request.kind.label(),
+                        request.keeper.display()
                     ));
                     ui.label("The duplicate's own copy of the data is removed. This cannot be undone here.");
                     ui.horizontal(|ui| {
                         if ui.button("Replace file").clicked() {
-                            self.execute_hardlink(&keeper, &member);
+                            self.execute_link(request.clone());
                         }
                         if ui.button("Cancel").clicked() {
-                            self.pending_hardlink = None;
+                            self.pending_link = None;
                         }
                     });
                 });
             if !open {
-                self.pending_hardlink = None;
+                self.pending_link = None;
             }
         }
 
@@ -2600,27 +2637,27 @@ mod tests {
     }
 
     #[test]
-    fn hardlink_replace_refuses_originals_unless_forced() {
+    fn link_replace_refuses_originals_unless_forced() {
         let originals = [PathBuf::from("backup")];
-        assert!(!hardlink_allowed(
+        assert!(!link_allowed(
             Path::new("backup/a.mp4"),
             Path::new("work/a.mp4"),
             &originals,
             false
         ));
-        assert!(!hardlink_allowed(
+        assert!(!link_allowed(
             Path::new("work/a.mp4"),
             Path::new("backup/a.mp4"),
             &originals,
             false
         ));
-        assert!(hardlink_allowed(
+        assert!(link_allowed(
             Path::new("work/a.mp4"),
             Path::new("work/b.mp4"),
             &originals,
             false
         ));
-        assert!(hardlink_allowed(
+        assert!(link_allowed(
             Path::new("backup/a.mp4"),
             Path::new("work/a.mp4"),
             &originals,

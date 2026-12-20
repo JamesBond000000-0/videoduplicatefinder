@@ -172,38 +172,91 @@ fn hardlink_replace(keeper: &Path, duplicate: &Path, force: bool) -> std::io::Re
     if keeper == duplicate {
         return Ok(());
     }
-    if !force
-        && !permissions_equal(
-            &std::fs::metadata(&keeper)?,
-            &std::fs::metadata(&duplicate)?,
-        )
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "{} and {} have different permissions; enable force hardlink to replace anyway",
-                keeper.display(),
-                duplicate.display()
-            ),
-        ));
+    if !force {
+        ensure_permissions_match(&keeper, &duplicate, "enable force hardlink to replace anyway")?;
     }
+    swap_in_place(&keeper, &duplicate, "vdf-link-tmp", |keeper, temp| {
+        std::fs::hard_link(keeper, temp)
+    })
+}
 
-    // Link under a temporary name first, so a failure never loses the duplicate.
+/// Replaces `duplicate` with a symbolic link to `keeper`, reclaiming the
+/// duplicate's disk space while keeping its path usable.
+///
+/// Refuses when the two files have different permissions: the replacement
+/// would silently change who can read or write the path.
+pub fn replace_with_symlink(keeper: &Path, duplicate: &Path) -> std::io::Result<()> {
+    let keeper = keeper.canonicalize()?;
+    let duplicate = duplicate.canonicalize()?;
+    if keeper == duplicate {
+        return Ok(());
+    }
+    ensure_permissions_match(&keeper, &duplicate, "refusing to replace with a symlink")?;
+    swap_in_place(&keeper, &duplicate, "vdf-symlink-tmp", create_symlink)
+}
+
+/// Creates a symbolic link to `target` at `link`.
+#[cfg(unix)]
+fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symbolic links are not supported on this platform",
+    ))
+}
+
+/// Refuses when the two files have different permissions, with `hint`
+/// appended to the message.
+fn ensure_permissions_match(
+    keeper: &Path,
+    duplicate: &Path,
+    hint: &str,
+) -> std::io::Result<()> {
+    if permissions_equal(&std::fs::metadata(keeper)?, &std::fs::metadata(duplicate)?) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "{} and {} have different permissions; {hint}",
+            keeper.display(),
+            duplicate.display()
+        ),
+    ))
+}
+
+/// Creates the replacement at a hidden temporary name next to `duplicate`
+/// with `create`, then swaps it in: a failure at any point never loses the
+/// duplicate.
+fn swap_in_place(
+    keeper: &Path,
+    duplicate: &Path,
+    temp_suffix: &str,
+    create: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let temp = duplicate.with_file_name(format!(
-        ".{}.vdf-link-tmp",
+        ".{}.{temp_suffix}",
         duplicate
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default()
     ));
     let _ = std::fs::remove_file(&temp);
-    std::fs::hard_link(&keeper, &temp)?;
-    if let Err(err) = std::fs::remove_file(&duplicate) {
+    create(keeper, &temp)?;
+    if let Err(err) = std::fs::remove_file(duplicate) {
         let _ = std::fs::remove_file(&temp);
         return Err(err);
     }
-    std::fs::rename(&temp, &duplicate)?;
-    Ok(())
+    std::fs::rename(&temp, duplicate)
 }
 
 /// True when both files carry the same permissions: the readonly flag
@@ -473,6 +526,48 @@ mod tests {
 
         assert!(replace_with_hardlink(&keeper, &duplicate).is_err());
         assert_eq!(std::fs::read(&duplicate).unwrap(), b"d", "nothing changed");
+    }
+
+    #[test]
+    fn symlink_replace_points_the_duplicate_at_the_keeper() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        let dupe = dir.path().join("dupe.mp4");
+        std::fs::write(&keeper, b"data").unwrap();
+        std::fs::write(&dupe, b"data").unwrap();
+        if let Err(err) = replace_with_symlink(&keeper, &dupe) {
+            eprintln!("cannot create symlinks here ({err}) - skipping");
+            return;
+        }
+        let meta = std::fs::symlink_metadata(&dupe).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(std::fs::read(&dupe).unwrap(), b"data");
+        assert_eq!(std::fs::read(&keeper).unwrap(), b"data");
+    }
+
+    #[test]
+    fn symlink_replace_refuses_mismatched_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        let dupe = dir.path().join("dupe.mp4");
+        std::fs::write(&keeper, b"data").unwrap();
+        std::fs::write(&dupe, b"data").unwrap();
+        let mut permissions = std::fs::metadata(&keeper).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&keeper, permissions).unwrap();
+        let err = replace_with_symlink(&keeper, &dupe).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!std::fs::symlink_metadata(&dupe).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn symlink_replace_missing_keeper_keeps_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        let dupe = dir.path().join("dupe.mp4");
+        std::fs::write(&dupe, b"data").unwrap();
+        assert!(replace_with_symlink(&keeper, &dupe).is_err());
+        assert_eq!(std::fs::read(&dupe).unwrap(), b"data");
     }
 
     #[test]
