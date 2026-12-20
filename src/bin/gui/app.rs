@@ -505,6 +505,8 @@ fn cleanup_label(action: &FileAction) -> &'static str {
         FileAction::Trash => "Recycle bin",
         FileAction::Delete => "Delete permanently",
         FileAction::MoveTo(_) => "Move to folder",
+        FileAction::CopyTo(_) => "Copy to folder",
+        FileAction::Rename => "Rename in place",
     }
 }
 

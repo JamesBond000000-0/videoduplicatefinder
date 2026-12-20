@@ -45,17 +45,25 @@ fn parse_u32_list(value: &str) -> Result<Vec<u32>, String> {
         .collect()
 }
 
-/// Parses an action word: `quarantine`, `trash`, `delete` or `move-to:<dir>`.
-/// `--action` and the `apply` subcommand share it.
+/// Parses an action word: `quarantine`, `trash`, `delete`, `rename`,
+/// `move-to:<dir>` or `copy-to:<dir>`. `--action` and the `apply` subcommand
+/// share it.
 fn parse_action(value: &str) -> Option<FileAction> {
     match value {
         "quarantine" => Some(FileAction::MoveToQuarantine),
         "trash" => Some(FileAction::Trash),
         "delete" => Some(FileAction::Delete),
+        "rename" => Some(FileAction::Rename),
         _ => value
             .strip_prefix("move-to:")
             .filter(|dir| !dir.is_empty())
-            .map(|dir| FileAction::MoveTo(PathBuf::from(dir))),
+            .map(|dir| FileAction::MoveTo(PathBuf::from(dir)))
+            .or_else(|| {
+                value
+                    .strip_prefix("copy-to:")
+                    .filter(|dir| !dir.is_empty())
+                    .map(|dir| FileAction::CopyTo(PathBuf::from(dir)))
+            }),
     }
 }
 
@@ -63,15 +71,18 @@ fn action_label(action: &FileAction) -> &'static str {
     match action {
         FileAction::MoveToQuarantine => "quarantine",
         FileAction::MoveTo(_) => "move-to",
+        FileAction::CopyTo(_) => "copy-to",
+        FileAction::Rename => "rename",
         FileAction::Trash => "trash",
         FileAction::Delete => "delete",
     }
 }
 
-/// One line of the planned-action listing; a move also shows its destination.
+/// One line of the planned-action listing; a move or copy also shows its
+/// destination.
 fn planned_action_line(planned: &PlannedAction) -> String {
     match &planned.action {
-        FileAction::MoveTo(destination) => format!(
+        FileAction::MoveTo(destination) | FileAction::CopyTo(destination) => format!(
             "  {:<10} {} -> {}  ({})",
             action_label(&planned.action),
             planned.path.display(),
@@ -303,7 +314,7 @@ fn usage() -> ! {
            --content          music mode: compare audio content as well as tags\n\
            --save-session <path>  write the results as a restorable JSON session\n\
            --keep <n>         report over/under-replicated groups at n copies\n\
-           --action <kind>    act on exact duplicates: quarantine, trash, delete or move-to:<dir>\n\
+           --action <kind>    act on exact duplicates: quarantine, trash, delete, move-to:<dir>, copy-to:<dir> or rename\n\
            --apply            run the planned actions (default: dry run)\n\
            --report-json <path>  write the results as a JSON report\n\
            --report-csv <path>   write the near-duplicate groups as a CSV report\n\
@@ -342,7 +353,7 @@ fn usage() -> ! {
          \n\
          videoduplicate show-session <file.json>   print a saved session\n\
          videoduplicate eval <report.json> --truth <truth.json> [--k <n>]   score a report\n\
-         videoduplicate apply <report.json> <quarantine|trash|delete|move-to:<dir>> [--apply] [--originals <folder>]   act on a saved report (default: dry run; groups ignored in --db are skipped)\n\
+         videoduplicate apply <report.json> <quarantine|trash|delete|move-to:<dir>|copy-to:<dir>|rename> [--apply] [--originals <folder>]   act on a saved report (default: dry run; groups ignored in --db are skipped)\n\
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
          videoduplicate music <folder> [--content] [--percent N]   duplicates among music files\n\
          videoduplicate cache <prune|clear|vacuum|tombstone|list|search|ignored|ignored-groups> [--db <path>]   maintain the cache database\n\
@@ -726,7 +737,7 @@ fn main() -> ExitCode {
                 Some(action) => action,
                 None => {
                     eprintln!(
-                        "apply needs an action: quarantine, trash, delete or move-to:<dir>"
+                        "apply needs an action: quarantine, trash, delete, move-to:<dir>, copy-to:<dir> or rename"
                     );
                     usage();
                 }
@@ -1544,11 +1555,17 @@ mod tests {
         assert_eq!(parse_action("quarantine"), Some(FileAction::MoveToQuarantine));
         assert_eq!(parse_action("trash"), Some(FileAction::Trash));
         assert_eq!(parse_action("delete"), Some(FileAction::Delete));
+        assert_eq!(parse_action("rename"), Some(FileAction::Rename));
         assert_eq!(
             parse_action("move-to:C:/out"),
             Some(FileAction::MoveTo(PathBuf::from("C:/out")))
         );
+        assert_eq!(
+            parse_action("copy-to:C:/out"),
+            Some(FileAction::CopyTo(PathBuf::from("C:/out")))
+        );
         assert_eq!(parse_action("move-to:"), None);
+        assert_eq!(parse_action("copy-to:"), None);
         assert_eq!(parse_action("nope"), None);
     }
 

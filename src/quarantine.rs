@@ -20,6 +20,14 @@ pub fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Copies `from` to `to` and flushes the copy to disk before returning. The
+/// source is left in place.
+pub fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    // Open with write access: on Windows, syncing a read-only handle fails.
+    std::fs::OpenOptions::new().write(true).open(to)?.sync_all()
+}
+
 fn is_cross_device(err: &std::io::Error) -> bool {
     if err.kind() == std::io::ErrorKind::CrossesDevices {
         return true;
@@ -36,9 +44,7 @@ fn is_cross_device(err: &std::io::Error) -> bool {
 /// On any failure the copy at `to` is removed and `from` is left untouched.
 fn copy_then_remove(from: &Path, to: &Path) -> std::io::Result<()> {
     let result = (|| {
-        std::fs::copy(from, to)?;
-        // Open with write access: on Windows, syncing a read-only handle fails.
-        std::fs::OpenOptions::new().write(true).open(to)?.sync_all()?;
+        copy_file(from, to)?;
         std::fs::remove_file(from)
     })();
     if result.is_err() {
@@ -794,6 +800,19 @@ mod tests {
         move_file(&from, &to).unwrap();
         assert!(!from.exists());
         assert_eq!(std::fs::read(&to).unwrap(), b"data");
+    }
+
+    #[test]
+    fn copy_file_keeps_the_source_and_copies_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("a.mp4");
+        let to = dir.path().join("b.mp4");
+        fs::write(&from, b"content").unwrap();
+
+        copy_file(&from, &to).unwrap();
+
+        assert_eq!(fs::read(&to).unwrap(), b"content");
+        assert_eq!(fs::read(&from).unwrap(), b"content");
     }
 
     #[test]

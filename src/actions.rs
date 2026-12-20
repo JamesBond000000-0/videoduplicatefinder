@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::quarantine::{move_file, move_to_quarantine_if_unchanged};
+use crate::quarantine::{copy_file, move_file, move_to_quarantine_if_unchanged};
 use crate::report::ReportData;
 use crate::scan::{mtime_millis, NearDuplicateGroup};
 use crate::selection::{is_under, is_under_any, select_all_but};
@@ -11,6 +11,8 @@ use crate::selection::{is_under, is_under_any, select_all_but};
 pub enum FileAction {
     MoveToQuarantine,
     MoveTo(PathBuf),
+    CopyTo(PathBuf),
+    Rename,
     Trash,
     Delete,
 }
@@ -56,7 +58,7 @@ fn collision_key(path: &Path) -> String {
 
 /// First free name for `file` in `dir`: its own name, then `" (n)"` before the
 /// extension. `taken` holds the names already reserved.
-fn unique_destination(dir: &Path, file: &Path, taken: &mut HashSet<String>) -> PathBuf {
+fn per_file_destination(dir: &Path, file: &Path, taken: &mut HashSet<String>) -> PathBuf {
     let name = file.file_name().unwrap_or(file.as_os_str());
     let stem = file.file_stem().unwrap_or(name);
     let extension = file.extension();
@@ -82,6 +84,28 @@ fn unique_destination(dir: &Path, file: &Path, taken: &mut HashSet<String>) -> P
     }
 }
 
+/// Names already used in `dir`, keyed like [`collision_key`].
+fn reserved_names(dir: &Path) -> HashSet<String> {
+    let mut taken = HashSet::new();
+    // Reserving names only reads the directory: planning (the default dry
+    // run) must not touch the filesystem.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            taken.insert(collision_key(&entry.path()));
+        }
+    }
+    taken
+}
+
+/// `path`'s folder and the names reserved in it, `path` itself included so a
+/// rename never resolves to its own source.
+fn sibling_names(path: &Path) -> (PathBuf, HashSet<String>) {
+    let parent = path.parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut taken = reserved_names(&parent);
+    taken.insert(collision_key(path));
+    (parent, taken)
+}
+
 /// Builds the plan for `groups`.
 ///
 /// Every keeper is protected - `keepers[i]`, or the group's first path when
@@ -89,9 +113,11 @@ fn unique_destination(dir: &Path, file: &Path, taken: &mut HashSet<String>) -> P
 /// Only selected, unprotected paths are planned, each path at most once; paths
 /// under `protected_folders` (originals) are never planned.
 /// `facts` maps a path to its scanned `(size, mtime)`; unknown paths get
-/// `(0, 0)`. `MoveTo(dir)` is expanded per file into `dir/<name>`, with a
-/// `" (n)"` suffix on collision; planning never creates anything, execution
-/// creates the directory. Actions are sorted by path.
+/// `(0, 0)`. `MoveTo(dir)` and `CopyTo(dir)` are expanded per file into
+/// `dir/<name>`, with a `" (n)"` suffix on collision; planning never creates
+/// anything, execution creates the directory. `Rename` reserves a free
+/// numbered name in the file's own folder and plans it as a `MoveTo` there.
+/// Actions are sorted by path.
 pub fn plan(
     groups: &[NearDuplicateGroup],
     keepers: &[Option<PathBuf>],
@@ -114,18 +140,12 @@ pub fn plan(
 
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut actions = Vec::new();
-    // move-to plans one destination per file: renaming every file onto the
-    // bare directory path would overwrite all but the last one.
-    let mut taken: HashSet<String> = HashSet::new();
-    if let FileAction::MoveTo(dir) = &action {
-        // Reserving names only reads the directory: planning (the default dry
-        // run) must not touch the filesystem. Execution creates it.
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                taken.insert(collision_key(&entry.path()));
-            }
-        }
-    }
+    // move-to and copy-to plan one destination per file: using the bare
+    // directory path for every file would overwrite all but the last one.
+    let mut taken: HashSet<String> = match &action {
+        FileAction::MoveTo(dir) | FileAction::CopyTo(dir) => reserved_names(dir),
+        _ => HashSet::new(),
+    };
     for group in groups {
         for path in &group.paths {
             if !selected.contains(path)
@@ -138,7 +158,16 @@ pub fn plan(
             let (size, mtime) = facts.get(path).copied().unwrap_or((0, 0));
             let planned_action = match &action {
                 FileAction::MoveTo(dir) => {
-                    FileAction::MoveTo(unique_destination(dir, path, &mut taken))
+                    FileAction::MoveTo(per_file_destination(dir, path, &mut taken))
+                }
+                FileAction::CopyTo(dir) => {
+                    FileAction::CopyTo(per_file_destination(dir, path, &mut taken))
+                }
+                // A rename stays in the folder: reserve a free numbered name
+                // there, against the folder's files and the source itself.
+                FileAction::Rename => {
+                    let (parent, mut names) = sibling_names(path);
+                    FileAction::MoveTo(per_file_destination(&parent, path, &mut names))
                 }
                 other => other.clone(),
             };
@@ -285,6 +314,18 @@ pub fn execute_in_roots(roots: &[PathBuf], plan: &ActionPlan, dry_run: bool) -> 
     report
 }
 
+/// Refuses a destination that appeared after planning, so an action never
+/// overwrites a file it did not reserve.
+fn ensure_destination_free(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        return Err(format!(
+            "{} appeared after planning; preview again",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn apply(root: Option<&Path>, planned: &PlannedAction) -> Result<(), String> {
     match &planned.action {
         FileAction::MoveToQuarantine => {
@@ -306,18 +347,27 @@ fn apply(root: Option<&Path>, planned: &PlannedAction) -> Result<(), String> {
             std::fs::remove_file(&planned.path).map_err(|err| err.to_string())
         }
         FileAction::MoveTo(destination) => {
-            // The destination was free when planned; refuse if something
-            // appeared there since, instead of renaming over it.
-            if destination.exists() {
-                return Err(format!(
-                    "{} appeared after planning; preview again",
-                    destination.display()
-                ));
-            }
+            ensure_destination_free(destination)?;
             if let Some(parent) = destination.parent() {
                 std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
             }
             move_file(&planned.path, destination).map_err(|err| err.to_string())
+        }
+        // A copy never removes its source, so the source is left as it is.
+        FileAction::CopyTo(destination) => {
+            ensure_destination_free(destination)?;
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            }
+            copy_file(&planned.path, destination).map_err(|err| err.to_string())
+        }
+        // Plans normally expand a rename into a concrete move; a hand-built
+        // plan resolves its free name here, right before the move.
+        FileAction::Rename => {
+            let (parent, mut taken) = sibling_names(&planned.path);
+            let destination = per_file_destination(&parent, &planned.path, &mut taken);
+            ensure_destination_free(&destination)?;
+            move_file(&planned.path, &destination).map_err(|err| err.to_string())
         }
     }
 }
@@ -788,6 +838,83 @@ mod tests {
         assert_eq!(report.failed.len(), 1, "a late destination must be refused");
         assert_eq!(std::fs::read(&destination).unwrap(), b"late");
         assert!(source.exists(), "the source stays when the move is refused");
+    }
+
+    #[test]
+    fn copy_to_keeps_the_source_and_reserves_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("one/clip.mp4");
+        let second = dir.path().join("two/clip.mp4");
+        let keeper_a = dir.path().join("one/keeper.mp4");
+        let keeper_b = dir.path().join("two/keeper.mp4");
+        for path in [&first, &second, &keeper_a, &keeper_b] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        std::fs::write(&keeper_a, b"keep").unwrap();
+        std::fs::write(&keeper_b, b"keep").unwrap();
+        let groups = [
+            NearDuplicateGroup { paths: vec![keeper_a.clone(), first.clone()], difference: 0.0 },
+            NearDuplicateGroup { paths: vec![keeper_b.clone(), second.clone()], difference: 0.0 },
+        ];
+        let keepers = [Some(keeper_a), Some(keeper_b)];
+        let selected: HashSet<PathBuf> = [first.clone(), second.clone()].into();
+        let facts: HashMap<PathBuf, (u64, i64)> = [(first.clone(), (3, 0)), (second.clone(), (3, 0))].into();
+
+        let out = dir.path().join("out");
+        let plan = plan(&groups, &keepers, &selected, FileAction::CopyTo(out.clone()), &facts, &[]);
+
+        assert!(!out.exists());
+        let report = execute(dir.path(), &plan, false);
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert!(first.exists() && second.exists(), "copy never removes the source");
+        assert_eq!(std::fs::read_to_string(out.join("clip.mp4")).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(out.join("clip (1).mp4")).unwrap(), "two");
+    }
+
+    #[test]
+    fn rename_moves_within_the_folder_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clip.mp4");
+        let keeper = dir.path().join("keeper.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::write(&keeper, b"keep").unwrap();
+        std::fs::write(dir.path().join("clip (1).mp4"), b"taken").unwrap();
+        let group = NearDuplicateGroup { paths: vec![keeper.clone(), file.clone()], difference: 0.0 };
+        let selected: HashSet<PathBuf> = [file.clone()].into();
+
+        let plan = plan(&[group], &[Some(keeper)], &selected, FileAction::Rename, &HashMap::new(), &[]);
+        let report = execute(dir.path(), &plan, false);
+
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert!(dir.path().join("clip (2).mp4").exists());
+        assert_eq!(std::fs::read(dir.path().join("clip (1).mp4")).unwrap(), b"taken");
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn hand_built_rename_avoids_existing_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clip.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::write(dir.path().join("clip (1).mp4"), b"taken").unwrap();
+        let plan = ActionPlan {
+            actions: vec![PlannedAction {
+                path: file.clone(),
+                action: FileAction::Rename,
+                size: 1,
+                mtime: 0,
+            }],
+            reclaimed_bytes: 1,
+        };
+
+        let report = execute(dir.path(), &plan, false);
+
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert!(dir.path().join("clip (2).mp4").exists());
+        assert_eq!(std::fs::read(dir.path().join("clip (1).mp4")).unwrap(), b"taken");
+        assert!(!file.exists());
     }
 
     #[test]
