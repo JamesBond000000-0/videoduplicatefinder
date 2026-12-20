@@ -15,7 +15,8 @@ use videoduplicate::report::{ReportData, ReportFormat};
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
     against_db_groups_with_stats, compare_entries_with_ai, find_partial_clips, mtime_millis,
-    read_path_list, scan_roots, AiEmbeddings, NearDuplicateGroup, RootIndexer, ScannedEntry,
+    pair_matches_constraints, read_path_list, scan_roots, AiEmbeddings, NearDuplicateGroup,
+    RootIndexer, ScannedEntry,
 };
 use videoduplicate::selection::{is_under, pair_allowed_by_folder_state, select_all_but_keeper};
 use videoduplicate::session::SessionData;
@@ -314,6 +315,10 @@ fn usage() -> ! {
            --include-symlinks keep symlinked files (directory links need --follow-links)\n\
            --exclude-hidden-files  drop hidden dot-files from the walk\n\
            --isolate-roots    only group files under the same scan root\n\
+           --same-name        only group pairs with the same file name\n\
+           --different-name   only group pairs with different file names\n\
+           --same-dirname     only group pairs from the same folder\n\
+           --mtime-window <seconds>  only group pairs modified within this many seconds\n\
            --one-file-system  stay on the root's file system\n\
            --modified-after <YYYY-MM-DD>   keep files modified on or after that UTC date\n\
            --modified-before <YYYY-MM-DD>  keep files modified on or before that UTC date\n\
@@ -508,6 +513,17 @@ fn main() -> ExitCode {
             "--include-symlinks" => config.include_symlinks = true,
             "--exclude-hidden-files" => config.exclude_hidden_files = true,
             "--isolate-roots" => config.isolate_roots = true,
+            "--same-name" => config.pair_same_name = true,
+            "--different-name" => config.pair_different_name = true,
+            "--same-dirname" => config.pair_same_dirname = true,
+            "--mtime-window" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                let seconds = value.parse::<i64>().unwrap_or_else(|_| {
+                    eprintln!("invalid seconds: {value}");
+                    usage()
+                });
+                config.pair_mtime_window_millis = Some(seconds.max(0).saturating_mul(1000));
+            }
             "--one-file-system" => config.one_file_system = true,
             "--skip-readonly" => config.skip_readonly = true,
             "--allowed-uids" => {
@@ -1228,6 +1244,7 @@ fn main() -> ExitCode {
                             &config.reference_folders,
                         )
                         && (!config.isolate_roots || root_indexer.pair_allowed(a, b))
+                        && pair_matches_constraints(a, b, &config)
                 };
                 // Groups the user marked as "not a duplicate" never come back;
                 // an entry ignores every group whose paths it contains.

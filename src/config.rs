@@ -200,6 +200,15 @@ pub struct Config {
     pub include_symlinks: bool,
     /// Only group files that live under the same scan root.
     pub isolate_roots: bool,
+    /// Only group pairs whose file names are equal.
+    pub pair_same_name: bool,
+    /// Only group pairs whose file names differ.
+    pub pair_different_name: bool,
+    /// Only group pairs that live in the same folder.
+    pub pair_same_dirname: bool,
+    /// Only group pairs whose modification times differ by at most this many
+    /// milliseconds; unreadable files impose no constraint.
+    pub pair_mtime_window_millis: Option<i64>,
     /// Stay on the root's file system (device on Unix, drive on Windows).
     pub one_file_system: bool,
     /// Keep files modified at or after this time (ms since the Unix epoch).
@@ -289,6 +298,10 @@ impl Default for Config {
             follow_symlinks: false,
             include_symlinks: false,
             isolate_roots: false,
+            pair_same_name: false,
+            pair_different_name: false,
+            pair_same_dirname: false,
+            pair_mtime_window_millis: None,
             one_file_system: false,
             modified_after_millis: None,
             modified_before_millis: None,

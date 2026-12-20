@@ -459,6 +459,62 @@ pub fn pair_allowed_by_root(a: &Path, b: &Path, roots: &[PathBuf]) -> bool {
     }
 }
 
+/// Whether a pair satisfies the configured pair constraints: same or
+/// different file name, same parent folder, and a modification-time window.
+/// Unreadable files impose no mtime constraint.
+pub fn pair_matches_constraints(a: &Path, b: &Path, config: &Config) -> bool {
+    let same_name = match (a.file_name(), b.file_name()) {
+        (Some(a_name), Some(b_name)) => same_path_text(Path::new(a_name), Path::new(b_name)),
+        (a_name, b_name) => a_name.is_none() && b_name.is_none(),
+    };
+    if config.pair_same_name && !same_name {
+        return false;
+    }
+    if config.pair_different_name && same_name {
+        return false;
+    }
+    if config.pair_same_dirname {
+        let same_dir = match (a.parent(), b.parent()) {
+            (Some(a_dir), Some(b_dir)) => same_path_text(a_dir, b_dir),
+            (a_dir, b_dir) => a_dir.is_none() && b_dir.is_none(),
+        };
+        if !same_dir {
+            return false;
+        }
+    }
+    if let Some(window) = config.pair_mtime_window_millis {
+        if let (Some(a_time), Some(b_time)) = (modified_millis(a), modified_millis(b)) {
+            if (a_time - b_time).abs() > window {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Case-insensitive path comparison on Windows, exact elsewhere.
+fn same_path_text(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Modification time in milliseconds since the Unix epoch, when readable.
+fn modified_millis(path: &Path) -> Option<i64> {
+    path.metadata()
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis() as i64)
+}
+
 /// Memoizing [`path_root_index`] for pair loops: a path's root index is
 /// resolved once instead of once per pair (pairs are O(n²)).
 pub struct RootIndexer<'a> {
@@ -3008,6 +3064,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pair_constraints_check_names_folders_and_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("x/clip.mp4");
+        let b = dir.path().join("y/clip.mp4");
+        let c = dir.path().join("x/other.mp4");
+        for path in [&a, &b, &c] { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, b"x").unwrap(); }
+        assert!(pair_matches_constraints(&a, &b, &Config { pair_same_name: true, ..Config::default() }));
+        assert!(!pair_matches_constraints(&a, &c, &Config { pair_same_name: true, ..Config::default() }));
+        assert!(pair_matches_constraints(&a, &c, &Config { pair_different_name: true, ..Config::default() }));
+        assert!(pair_matches_constraints(&a, &b, &Config { pair_same_dirname: true, ..Config::default() }) == false);
+        assert!(pair_matches_constraints(&a, &c, &Config { pair_same_dirname: true, ..Config::default() }));
+        assert!(pair_matches_constraints(&a, &b, &Config { pair_mtime_window_millis: Some(60_000), ..Config::default() }));
+        // The window rejects files modified too far apart...
+        set_mtime(&a, 1_600_000_000);
+        set_mtime(&b, 1_600_000_120);
+        assert!(!pair_matches_constraints(&a, &b, &Config { pair_mtime_window_millis: Some(60_000), ..Config::default() }));
+        // ...and unreadable files impose no mtime constraint.
+        assert!(pair_matches_constraints(&a, &dir.path().join("missing.mp4"), &Config { pair_mtime_window_millis: Some(0), ..Config::default() }));
     }
 
     #[test]
