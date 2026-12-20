@@ -44,6 +44,53 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+const COMPARE_CHUNK: usize = 64 * 1024;
+
+/// True when both files have the same length and identical bytes.
+pub fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let length = a.metadata()?.len();
+    if length != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut file_a = File::open(a)?;
+    let mut file_b = File::open(b)?;
+    let mut buf_a = vec![0u8; COMPARE_CHUNK];
+    let mut buf_b = vec![0u8; COMPARE_CHUNK];
+    let mut remaining = length;
+    while remaining > 0 {
+        let chunk = remaining.min(COMPARE_CHUNK as u64) as usize;
+        file_a.read_exact(&mut buf_a[..chunk])?;
+        file_b.read_exact(&mut buf_b[..chunk])?;
+        if buf_a[..chunk] != buf_b[..chunk] {
+            return Ok(false);
+        }
+        remaining -= chunk as u64;
+    }
+    Ok(true)
+}
+
+/// Splits `paths` into groups of byte-identical files: each group ascending,
+/// groups ordered by their first path. Unreadable files count as different.
+fn split_by_content(mut paths: Vec<PathBuf>) -> Vec<Vec<PathBuf>> {
+    paths.sort();
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let reference = paths[0].clone();
+    let mut same = vec![reference.clone()];
+    let mut rest = Vec::new();
+    for path in paths.into_iter().skip(1) {
+        if files_equal(&reference, &path).unwrap_or(false) {
+            same.push(path);
+        } else {
+            rest.push(path);
+        }
+    }
+    let mut groups = vec![same];
+    groups.extend(split_by_content(rest));
+    groups
+}
+
 const PREHASH_CHUNK: u64 = 4096;
 const MIDHASH_CHUNK: u64 = 64 * 1024;
 
@@ -140,10 +187,18 @@ pub fn find_duplicates_with(root: &Path, config: &Config) -> std::io::Result<Vec
                         by_hash.entry(hash).or_default().push(path);
                     }
                 }
-                for (hash, mut files) in by_hash {
-                    if files.len() > 1 {
-                        files.sort();
-                        groups.push(DuplicateGroup { hash, files });
+                for (hash, files) in by_hash {
+                    // Opt-in last stage: a hash match must also be a byte match.
+                    let subgroups = if config.paranoid {
+                        split_by_content(files)
+                    } else {
+                        vec![files]
+                    };
+                    for mut files in subgroups {
+                        if files.len() > 1 {
+                            files.sort();
+                            groups.push(DuplicateGroup { hash: hash.clone(), files });
+                        }
                     }
                 }
             }
@@ -184,6 +239,24 @@ mod tests {
     }
 
     #[test]
+    fn paranoid_mode_still_groups_byte_identical_videos() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.mp4"), b"same").unwrap();
+        fs::write(dir.path().join("b.mp4"), b"same").unwrap();
+        fs::write(dir.path().join("c.mp4"), b"different").unwrap();
+        fs::write(dir.path().join("d.txt"), b"same").unwrap();
+
+        let config = Config { paranoid: true, ..Config::default() };
+        let groups = find_duplicates_with(dir.path(), &config).unwrap();
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].files,
+            vec![dir.path().join("a.mp4"), dir.path().join("b.mp4")]
+        );
+    }
+
+    #[test]
     fn same_size_different_content_is_not_grouped() {
         // Identical head/tail (the prehash stage) but different middles: the
         // full hash must still keep them apart.
@@ -215,6 +288,32 @@ mod tests {
         assert!(find_duplicates_with(dir.path(), &Config::default()).unwrap().is_empty());
         let config = Config { exact_include_all_files: true, ..Config::default() };
         assert_eq!(find_duplicates_with(dir.path(), &config).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn files_equal_compares_bytes_not_just_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.bin");
+        let b = dir.path().join("b.bin");
+        let c = dir.path().join("c.bin");
+        std::fs::write(&a, b"abcd").unwrap();
+        std::fs::write(&b, b"abcd").unwrap();
+        std::fs::write(&c, b"abce").unwrap();
+        assert!(files_equal(&a, &b).unwrap());
+        assert!(!files_equal(&a, &c).unwrap());
+        assert!(files_equal(&a, &dir.path().join("missing.bin")).is_err());
+    }
+
+    #[test]
+    fn split_by_content_separates_same_size_different_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, data) in [("a", b"one"), ("b", b"one"), ("c", b"two"), ("d", b"two")] {
+            std::fs::write(dir.path().join(name), data).unwrap();
+        }
+        let paths = ["a", "b", "c", "d"].map(|n| dir.path().join(n)).to_vec();
+        let groups = split_by_content(paths);
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|group| group.len() == 2));
     }
 
     #[test]
