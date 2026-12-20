@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use videoduplicate::actions::{
@@ -8,7 +8,7 @@ use videoduplicate::actions::{
 };
 use videoduplicate::cache::Cache;
 use videoduplicate::config::{parse_date_millis, Config, FingerprintKind};
-use videoduplicate::exact::find_duplicates_with;
+use videoduplicate::exact::{find_duplicates_with, full_hash};
 use videoduplicate::group::{filter_ignored_groups, group_ignored};
 use videoduplicate::lint::{lint, LintConfig, LintKind};
 use videoduplicate::replication::replication_report;
@@ -279,6 +279,36 @@ fn embed_ai_embeddings(
     None
 }
 
+/// Minimal static completion script for a shell; `None` for unknown shells.
+fn completion_script(shell: &str) -> Option<&'static str> {
+    match shell {
+        "bash" => Some(
+            "complete -W \"exact scan compare find prune music names dirs lint pdq cache apply eval show-session equal hash complete\" videoduplicate",
+        ),
+        "zsh" => Some(
+            "_videoduplicate() { compadd exact scan compare find prune music names dirs lint pdq cache apply eval show-session equal hash complete; }\ncompdef _videoduplicate videoduplicate",
+        ),
+        "powershell" => Some(
+            "Register-ArgumentCompleter -Native -CommandName videoduplicate -ScriptBlock {\n    param($wordToComplete)\n    'exact','scan','compare','find','prune','music','names','dirs','lint','pdq','cache','apply','eval','show-session','equal','hash','complete' | Where-Object { $_ -like \"$wordToComplete*\" }\n}",
+        ),
+        _ => None,
+    }
+}
+
+/// Exit code for `equal`: 0 when both files are byte-identical, 1 when they
+/// differ or either cannot be read. Different sizes short-circuit the hash.
+fn equal_code(a: &Path, b: &Path) -> u8 {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a_meta), Ok(b_meta)) if a_meta.len() != b_meta.len() => return 1,
+        (Ok(_), Ok(_)) => {}
+        _ => return 1,
+    }
+    match (full_hash(a), full_hash(b)) {
+        (Ok(a_hash), Ok(b_hash)) if a_hash == b_hash => 0,
+        _ => 1,
+    }
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage: videoduplicate <exact|scan|compare|find|prune|music|names|dirs|lint|eval> <folder> [more folders: find, scan, prune] [options]\n\
@@ -294,6 +324,9 @@ fn usage() -> ! {
            dirs     duplicate folder trees (bottom-up digest of every file)\n\
            lint     filesystem hygiene: broken symlinks, empty files/dirs, non-stripped binaries, bad uid/gid\n\
            eval     score a saved JSON report against ground-truth groups\n\
+           equal    byte-compare two files (exit 0 when identical, 1 otherwise)\n\
+           hash     print the full content hash of one file\n\
+           complete print a shell completion script (bash, zsh or powershell)\n\
          \n\
          options:\n\
            --all-files        exact mode: compare every file, not only videos\n\
@@ -358,6 +391,9 @@ fn usage() -> ! {
          videoduplicate prune <folder> [more folders] [--partial] [--apply]   pick near-duplicates to quarantine (default: show the plan)\n\
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
          videoduplicate music <folder> [--content] [--percent N]   duplicates among music files\n\
+         videoduplicate equal <a> <b>              exit 0 when the files are identical, 1 otherwise\n\
+         videoduplicate hash <file>               print the full hash of one file\n\
+         videoduplicate complete <bash|zsh|powershell>   print a shell completion script\n\
          videoduplicate cache <prune|clear|vacuum|tombstone|list|search|ignored|ignored-groups> [--db <path>]   maintain the cache database\n\
           \n\
           cache tombstone [--clear]        mark cache rows whose file is gone, or clear the marks\n\
@@ -378,7 +414,7 @@ fn build_roots(
     files_from: Vec<PathBuf>,
     command: &str,
 ) -> Result<Vec<PathBuf>, String> {
-    if !matches!(command, "find" | "scan" | "prune" | "cache" | "apply")
+    if !matches!(command, "find" | "scan" | "prune" | "cache" | "apply" | "equal")
         && positionals.len() > 1
     {
         return Err("only find and scan accept more than one root".to_string());
@@ -650,6 +686,37 @@ fn main() -> ExitCode {
     }
 
     match command.as_str() {
+        "complete" => {
+            let shell = root.to_string_lossy();
+            match completion_script(&shell) {
+                Some(script) => println!("{script}"),
+                None => {
+                    eprintln!("complete needs a shell: bash, zsh or powershell");
+                    usage();
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "hash" => match full_hash(&root) {
+            Ok(hash) => {
+                println!("{hash}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("Cannot hash {}: {err}", root.display());
+                ExitCode::FAILURE
+            }
+        },
+        "equal" => {
+            let other = match positionals.get(1) {
+                Some(path) => path.clone(),
+                None => {
+                    eprintln!("equal needs two files");
+                    usage();
+                }
+            };
+            ExitCode::from(equal_code(&root, &other))
+        }
         "exact" => {
             let groups = match find_duplicates_with(&root, &config) {
                 Ok(groups) => groups,
@@ -1794,6 +1861,31 @@ mod tests {
         let mut reversed = groups.clone();
         ordered_groups(&mut reversed, GroupSort::Name, true, &facts);
         assert_eq!(reversed[0].paths[0], PathBuf::from("c"));
+    }
+
+    #[test]
+    fn completions_name_every_subcommand() {
+        for shell in ["bash", "zsh", "powershell"] {
+            let script = completion_script(shell).unwrap();
+            for command in ["exact", "find", "scan", "music", "names", "dirs", "lint", "pdq", "cache", "apply", "eval", "prune", "equal", "hash", "complete"] {
+                assert!(script.contains(command), "{shell} misses {command}");
+            }
+        }
+        assert_eq!(completion_script("fish"), None);
+    }
+
+    #[test]
+    fn equal_reports_identical_and_different_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        let c = dir.path().join("c.mp4");
+        std::fs::write(&a, b"same").unwrap();
+        std::fs::write(&b, b"same").unwrap();
+        std::fs::write(&c, b"diff").unwrap();
+        assert_eq!(equal_code(&a, &b), 0);
+        assert_eq!(equal_code(&a, &c), 1);
+        assert_eq!(equal_code(&a, &dir.path().join("missing")), 1);
     }
 
     #[test]
