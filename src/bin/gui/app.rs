@@ -612,6 +612,17 @@ fn spawn_thumb_worker(db: PathBuf, requests: Receiver<ThumbRequest>, out: Sender
     thread::spawn(move || crate::compare_view::run_thumb_worker(db, requests, out));
 }
 
+/// Merges a strategy's keeper picks into the explicit keepers. A group the
+/// strategy could not evaluate (`None`: no scanned member, e.g. after loading
+/// a session) keeps its existing keeper.
+fn merge_keepers(keepers: &mut HashMap<usize, PathBuf>, auto: Vec<Option<PathBuf>>) {
+    for (index, keeper) in auto.into_iter().enumerate() {
+        if let Some(keeper) = keeper {
+            keepers.insert(index, keeper);
+        }
+    }
+}
+
 /// The scanned entries indexed by path, so per-frame lookups of group members
 /// are O(1) instead of a scan of the whole result list.
 pub(crate) fn entries_by_path(entries: &[ScannedEntry]) -> HashMap<&Path, &ScannedEntry> {
@@ -2108,11 +2119,7 @@ impl GuiApp {
         let criteria = self.quality_criteria();
         let infos = member_infos(&self.entries);
         let keepers = auto_keepers(&self.groups, &infos, &criteria, strategy);
-        self.keepers = keepers
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, keeper)| keeper.map(|path| (index, path)))
-            .collect();
+        merge_keepers(&mut self.keepers, keepers);
         self.keeper_memo.invalidate();
         self.refresh_keeper_memo();
         self.selected = select_all_but(&self.groups, self.keeper_memo.effective());
@@ -3162,5 +3169,40 @@ mod tests {
         drop(harness);
         assert!(auto_apply);
         assert!(applied);
+    }
+
+    #[test]
+    fn a_strategy_without_member_info_keeps_the_existing_keepers() {
+        let groups = [NearDuplicateGroup {
+            paths: vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")],
+            difference: 0.0,
+        }];
+        // A loaded session has keepers but no entries: the strategy cannot
+        // evaluate any group.
+        let mut keepers = HashMap::from([(0, PathBuf::from("b.mp4"))]);
+        let auto = auto_keepers(
+            &groups,
+            &member_infos(&[]),
+            &QualityCriteria::default(),
+            KeepStrategy::Best,
+        );
+        assert_eq!(auto, vec![None]);
+
+        merge_keepers(&mut keepers, auto);
+
+        assert_eq!(keepers.get(&0), Some(&PathBuf::from("b.mp4")));
+        // The selection is recomputed from the surviving keeper.
+        assert_eq!(
+            select_all_but(&groups, &[keepers.get(&0).cloned()]),
+            HashSet::from([PathBuf::from("a.mp4")])
+        );
+
+        // A group the strategy can evaluate does get its keeper replaced.
+        let infos = member_infos(&[entry("a.mp4", 10), entry("b.mp4", 20)]);
+        merge_keepers(
+            &mut keepers,
+            auto_keepers(&groups, &infos, &QualityCriteria::default(), KeepStrategy::Smallest),
+        );
+        assert_eq!(keepers.get(&0), Some(&PathBuf::from("a.mp4")));
     }
 }
