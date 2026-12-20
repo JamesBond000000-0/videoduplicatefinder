@@ -201,7 +201,7 @@ fn pair_constraints_check_names_folders_and_mtime() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("x/clip.mp4");
     let b = dir.path().join("y/clip.mp4");
-    let c = dir.path().join("y/other.mp4");
+    let c = dir.path().join("x/other.mp4");
     for path in [&a, &b, &c] { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, b"x").unwrap(); }
     assert!(pair_matches_constraints(&a, &b, &Config { pair_same_name: true, ..Config::default() }));
     assert!(!pair_matches_constraints(&a, &c, &Config { pair_same_name: true, ..Config::default() }));

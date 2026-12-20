@@ -133,8 +133,8 @@ fn path_sort_key(path: &std::path::Path) -> String {
 }
 
 /// Sorts groups for display: by total size, latest mtime, first path, or the
-/// original order. `reverse` flips the comparison; paths missing from `facts`
-/// count as `(0, 0)`.
+/// original order. `reverse` flips the comparison (and the original order for
+/// the default sort); paths missing from `facts` count as `(0, 0)`.
 fn ordered_groups(
     groups: &mut [NearDuplicateGroup],
     sort: GroupSort,
@@ -165,6 +165,10 @@ fn ordered_groups(
         };
         if reverse { order.reverse() } else { order }
     });
+    // The Group comparator is always Equal, so reverse the original order.
+    if sort == GroupSort::Group && reverse {
+        groups.reverse();
+    }
 }
 
 /// Lines for one group's files; the caller prints the group header. The lines
@@ -332,13 +336,30 @@ fn touch_stamp(path: &Path) -> std::io::Result<()> {
     std::fs::write(path, b"")
 }
 
-/// Moves the stamp forward after a successful pass. A failed touch is a
-/// warning, not a scan failure: the next run just rescans more files.
-fn advance_stamp(stamp: Option<&Path>) {
+/// Moves the stamp forward after a pass. A pass that skipped files or a root
+/// keeps the old stamp (with a warning), so the next run rescans them. A
+/// failed touch is a warning, not a scan failure: the next run just rescans
+/// more files.
+fn advance_stamp(stamp: Option<&Path>, complete: bool) {
     let Some(path) = stamp else { return };
+    if !complete {
+        eprintln!(
+            "warning: scan skipped files or roots; keeping the stamp {}",
+            path.display()
+        );
+        return;
+    }
     if let Err(err) = touch_stamp(path) {
         eprintln!("warning: cannot update stamp {}: {err}", path.display());
     }
+}
+
+/// A stamp only moves after a pass that saw every root and skipped nothing:
+/// otherwise files under a temporarily missing root would be filtered out of
+/// every later run. A permanently unreadable file forces a full rescan next
+/// time, which fails safe.
+fn pass_was_complete(roots: &[PathBuf], errors: &[(PathBuf, String)]) -> bool {
+    roots.iter().all(|root| root.exists()) && errors.is_empty()
 }
 
 fn usage() -> ! {
@@ -450,7 +471,9 @@ fn build_roots(
     if !matches!(command, "find" | "scan" | "prune" | "cache" | "apply" | "equal")
         && positionals.len() > 1
     {
-        return Err("only find and scan accept more than one root".to_string());
+        return Err(
+            "only find, scan, prune, cache, apply and equal accept more than one root".to_string(),
+        );
     }
     Ok(positionals.iter().cloned().chain(files_from).collect())
 }
@@ -1028,6 +1051,7 @@ fn main() -> ExitCode {
                 pause: None,
                 on_progress: Some(&on_progress),
             };
+            let complete;
             match videoduplicate::pdq_scan::scan_pdq_collect_with_control(
                 &root,
                 &config,
@@ -1039,6 +1063,7 @@ fn main() -> ExitCode {
                     for (path, message) in &outcome.errors {
                         eprintln!("warning: PDQ scan skipped {}: {message}", path.display());
                     }
+                    complete = pass_was_complete(std::slice::from_ref(&root), &outcome.errors);
                     let entries = outcome.entries;
                     let groups = videoduplicate::pdq_scan::compare_pdq_entries(&entries, &config);
                     println!("{} media file(s) analyzed with PDQ", entries.len());
@@ -1067,8 +1092,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            // Only a completed pass moves the stamp; failures return above.
-            advance_stamp(stamp.as_deref());
+            // Only a complete pass moves the stamp; failures return above.
+            advance_stamp(stamp.as_deref(), complete);
             ExitCode::SUCCESS
         }
         "music" => {
@@ -1791,10 +1816,10 @@ fn main() -> ExitCode {
                     "warning: reports need the compare or find command; nothing written for scan"
                 );
             }
-            // Only a fully successful pass moves the stamp; failures returned
-            // above. Compare shares this arm but is not in the stamp's contract.
+            // Only a complete pass moves the stamp; failures returned above.
+            // Compare shares this arm but is not in the stamp's contract.
             if command != "compare" {
-                advance_stamp(stamp.as_deref());
+                advance_stamp(stamp.as_deref(), pass_was_complete(&roots, &outcome.errors));
             }
             ExitCode::SUCCESS
         }
@@ -1912,6 +1937,21 @@ mod tests {
     }
 
     #[test]
+    fn reverse_reverses_the_default_group_order() {
+        let groups = vec![
+            NearDuplicateGroup { paths: vec!["a".into()], difference: 0.0 },
+            NearDuplicateGroup { paths: vec!["b".into()], difference: 0.0 },
+        ];
+        let facts = HashMap::new();
+        let mut plain = groups.clone();
+        ordered_groups(&mut plain, GroupSort::Group, false, &facts);
+        assert_eq!(plain[0].paths[0], PathBuf::from("a"));
+        let mut reversed = groups;
+        ordered_groups(&mut reversed, GroupSort::Group, true, &facts);
+        assert_eq!(reversed[0].paths[0], PathBuf::from("b"));
+    }
+
+    #[test]
     fn completions_name_every_subcommand() {
         for shell in ["bash", "zsh", "powershell"] {
             let script = completion_script(shell).unwrap();
@@ -1946,6 +1986,37 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         touch_stamp(&stamp).unwrap();
         assert!(stamp_millis(&stamp).unwrap() >= first);
+    }
+
+    #[test]
+    fn stamp_does_not_advance_after_an_incomplete_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = dir.path().join("last-scan.stamp");
+        touch_stamp(&stamp).unwrap();
+        let before = stamp_millis(&stamp).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        advance_stamp(Some(&stamp), false);
+        assert_eq!(
+            stamp_millis(&stamp).unwrap(),
+            before,
+            "a pass that skipped files or roots must keep the old stamp"
+        );
+        advance_stamp(Some(&stamp), true);
+        assert!(stamp_millis(&stamp).unwrap() >= before);
+    }
+
+    #[test]
+    fn a_pass_is_complete_only_with_every_root_present_and_no_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let present = dir.path().join("clip.mp4");
+        std::fs::write(&present, b"x").unwrap();
+        let missing = dir.path().join("gone");
+        assert!(pass_was_complete(&[present.clone()], &[]));
+        assert!(!pass_was_complete(&[present.clone(), missing], &[]));
+        assert!(!pass_was_complete(
+            &[present.clone()],
+            &[(present, "unreadable".to_string())]
+        ));
     }
 
     #[test]
