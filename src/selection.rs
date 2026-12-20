@@ -1,4 +1,10 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
 use crate::config::{FolderState, FolderStateEntry};
+use crate::quality::{MediaFacts, QualityCriteria};
 use crate::scan::NearDuplicateGroup;
 
 /// Marks which files may be moved out of a group without emptying it.
@@ -193,6 +199,92 @@ pub fn select_all_but(
     selected
 }
 
+/// What is known about one group member: its file size and media facts.
+#[derive(Clone, Debug)]
+pub struct MemberInfo {
+    pub size: u64,
+    pub media: MediaFacts,
+}
+
+/// How [`auto_keepers`] picks the keeper of each group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeepStrategy {
+    Best,
+    Smallest,
+    Oldest,
+    Newest,
+}
+
+impl KeepStrategy {
+    /// Display name used by settings and the toolbar.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Best => "Best",
+            Self::Smallest => "Smallest",
+            Self::Oldest => "Oldest",
+            Self::Newest => "Newest",
+        }
+    }
+}
+
+/// Keeper chosen for each group by `strategy`, one entry per group.
+///
+/// Members missing from `members` are never candidates, so a group with no
+/// known member yields `None`. Ties go to the first member in group order, and
+/// a member without a modified time ranks last for `Oldest`/`Newest`.
+pub fn auto_keepers(
+    groups: &[NearDuplicateGroup],
+    members: &HashMap<PathBuf, MemberInfo>,
+    criteria: &QualityCriteria,
+    strategy: KeepStrategy,
+) -> Vec<Option<PathBuf>> {
+    groups
+        .iter()
+        .map(|group| {
+            let known: Vec<(usize, &MemberInfo)> = group
+                .paths
+                .iter()
+                .enumerate()
+                .filter_map(|(index, path)| Some((index, members.get(path)?)))
+                .collect();
+            let keeper = match strategy {
+                KeepStrategy::Best => {
+                    let facts: Vec<MediaFacts> =
+                        known.iter().map(|(_, info)| info.media.clone()).collect();
+                    criteria
+                        .best_index(&facts)
+                        .and_then(|best| known.get(best))
+                        .map(|&(index, _)| index)
+                }
+                KeepStrategy::Smallest => known
+                    .iter()
+                    .min_by_key(|(_, info)| info.size)
+                    .map(|&(index, _)| index),
+                KeepStrategy::Oldest | KeepStrategy::Newest => {
+                    let mut picked: Option<(usize, i64)> = None;
+                    for &(index, info) in &known {
+                        let Some(millis) = info.media.modified_millis else {
+                            continue;
+                        };
+                        let better = match picked {
+                            None => true,
+                            Some((_, current)) if strategy == KeepStrategy::Oldest => millis < current,
+                            Some((_, current)) => millis > current,
+                        };
+                        if better {
+                            picked = Some((index, millis));
+                        }
+                    }
+                    picked
+                        .map(|(index, _)| index)
+                        .or_else(|| known.first().map(|&(index, _)| index))
+                }
+            };
+            keeper.map(|index| group.paths[index].clone())
+        })
+        .collect()
+}
+
 /// Effective folder state of `path`: the deepest folder containing it wins.
 ///
 /// `states` and the runtime `reference_folders` (always Reference) are merged
@@ -249,7 +341,7 @@ pub fn pair_allowed_by_reference(
 mod tests {
     use super::*;
     use crate::quality::{MediaFacts, QualityCriteria};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
 
     fn group(paths: &[&str]) -> NearDuplicateGroup {
@@ -482,5 +574,98 @@ mod tests {
     fn reference_folders_are_merged_at_query_time() {
         let runtime = vec![PathBuf::from("C:/masters")];
         assert_eq!(folder_state_of(Path::new("C:/masters/a.mp4"), &[], &runtime), FolderState::Reference);
+    }
+
+    fn member(size: u64, width: u32, height: u32, modified: Option<i64>) -> MemberInfo {
+        MemberInfo {
+            size,
+            media: MediaFacts {
+                width: Some(width),
+                height: Some(height),
+                modified_millis: modified,
+                ..MediaFacts::default()
+            },
+        }
+    }
+
+    #[test]
+    fn auto_keepers_picks_by_strategy() {
+        let groups = [group(&["a.mp4", "b.mp4", "c.mp4"])];
+        let members = HashMap::from([
+            (PathBuf::from("a.mp4"), member(30, 1280, 720, Some(300))),
+            (PathBuf::from("b.mp4"), member(10, 1920, 1080, Some(100))),
+            (PathBuf::from("c.mp4"), member(20, 640, 480, Some(200))),
+        ]);
+        let criteria = QualityCriteria::default();
+        let keep = |strategy| auto_keepers(&groups, &members, &criteria, strategy);
+        assert_eq!(keep(KeepStrategy::Best), vec![Some(PathBuf::from("b.mp4"))], "1080p");
+        assert_eq!(keep(KeepStrategy::Smallest), vec![Some(PathBuf::from("b.mp4"))], "size 10");
+        assert_eq!(keep(KeepStrategy::Oldest), vec![Some(PathBuf::from("b.mp4"))], "mtime 100");
+        assert_eq!(keep(KeepStrategy::Newest), vec![Some(PathBuf::from("a.mp4"))], "mtime 300");
+    }
+
+    #[test]
+    fn auto_keepers_maps_best_back_to_the_group_index() {
+        // "unknown.mp4" has no info, so the best known member is the 3rd path
+        // while being index 1 of the known-only facts.
+        let groups = [group(&["unknown.mp4", "low.mp4", "high.mp4"])];
+        let members = HashMap::from([
+            (PathBuf::from("low.mp4"), member(10, 640, 480, Some(1))),
+            (PathBuf::from("high.mp4"), member(20, 1920, 1080, Some(2))),
+        ]);
+        assert_eq!(
+            auto_keepers(&groups, &members, &QualityCriteria::default(), KeepStrategy::Best),
+            vec![Some(PathBuf::from("high.mp4"))]
+        );
+    }
+
+    #[test]
+    fn auto_keepers_is_none_without_member_info() {
+        let groups = [group(&["a.mp4", "b.mp4"])];
+        let members = HashMap::new();
+        for strategy in [
+            KeepStrategy::Best,
+            KeepStrategy::Smallest,
+            KeepStrategy::Oldest,
+            KeepStrategy::Newest,
+        ] {
+            assert_eq!(
+                auto_keepers(&groups, &members, &QualityCriteria::default(), strategy),
+                vec![None]
+            );
+        }
+    }
+
+    #[test]
+    fn auto_keepers_date_strategies_rank_missing_mtime_last() {
+        let groups = [group(&["unknown.mp4", "old.mp4", "new.mp4"])];
+        let members = HashMap::from([
+            (PathBuf::from("unknown.mp4"), member(10, 640, 480, None)),
+            (PathBuf::from("old.mp4"), member(20, 640, 480, Some(100))),
+            (PathBuf::from("new.mp4"), member(30, 640, 480, Some(200))),
+        ]);
+        let criteria = QualityCriteria::default();
+        assert_eq!(
+            auto_keepers(&groups, &members, &criteria, KeepStrategy::Oldest),
+            vec![Some(PathBuf::from("old.mp4"))]
+        );
+        assert_eq!(
+            auto_keepers(&groups, &members, &criteria, KeepStrategy::Newest),
+            vec![Some(PathBuf::from("new.mp4"))]
+        );
+    }
+
+    #[test]
+    fn auto_keepers_keeps_the_first_member_on_date_ties() {
+        let groups = [group(&["a.mp4", "b.mp4"])];
+        let members = HashMap::from([
+            (PathBuf::from("a.mp4"), member(10, 640, 480, Some(100))),
+            (PathBuf::from("b.mp4"), member(20, 640, 480, Some(100))),
+        ]);
+        let criteria = QualityCriteria::default();
+        assert_eq!(
+            auto_keepers(&groups, &members, &criteria, KeepStrategy::Newest),
+            vec![Some(PathBuf::from("a.mp4"))]
+        );
     }
 }
