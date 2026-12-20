@@ -9,7 +9,7 @@ use videoduplicate::exact::find_duplicates_with;
 use videoduplicate::group::filter_ignored_groups;
 use videoduplicate::lint::{lint, LintConfig, LintKind};
 use videoduplicate::replication::replication_report;
-use videoduplicate::report::ReportData;
+use videoduplicate::report::{ReportData, ReportFormat};
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
     against_db_groups_with_stats, compare_entries_with_ai, find_partial_clips, mtime_millis,
@@ -169,6 +169,8 @@ fn usage() -> ! {
            --apply            run the planned actions (default: dry run)\n\
            --report-json <path>  write the results as a JSON report\n\
            --report-csv <path>   write the near-duplicate groups as a CSV report\n\
+           --report <path>       write the results as a report\n\
+           --format <name>       report format: text, json, csv, fdupes, summary (default: text)\n\
            --exclude <pattern>   drop matching paths (gitignore-style, repeatable)\n\
            --include <pattern>   keep only matching files (gitignore-style, repeatable)\n\
            --min-size <bytes>  drop files smaller than this\n\
@@ -230,6 +232,8 @@ fn main() -> ExitCode {
     let mut apply = false;
     let mut report_json: Option<PathBuf> = None;
     let mut report_csv: Option<PathBuf> = None;
+    let mut report: Option<PathBuf> = None;
+    let mut report_format = ReportFormat::Text;
     let mut json = false;
     let mut limit: Option<usize> = None;
     let mut clear = false;
@@ -288,6 +292,14 @@ fn main() -> ExitCode {
             "--paranoid" => config.paranoid = true,
             "--report-json" => report_json = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report-csv" => report_csv = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "--report" => report = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "--format" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                report_format = ReportFormat::parse(&value).unwrap_or_else(|| {
+                    eprintln!("unknown report format: {value}");
+                    usage()
+                });
+            }
             "--json" => json = true,
             "--limit" => {
                 limit = Some(
@@ -1088,8 +1100,8 @@ fn main() -> ExitCode {
                         println!("  extra: {}", path.display());
                     }
                 }
-                if report_json.is_some() || report_csv.is_some() {
-                    let report = ReportData::capture_with_broken(
+                if report.is_some() || report_json.is_some() || report_csv.is_some() {
+                    let report_data = ReportData::capture_with_broken(
                         &roots,
                         &config,
                         &outcome.entries,
@@ -1097,8 +1109,25 @@ fn main() -> ExitCode {
                         &partial_groups,
                         &outcome.broken,
                     );
+                    if let Some(path) = &report {
+                        match report_data.write_format(path, report_format) {
+                            Ok(()) => println!(
+                                "\n{} report saved to {}",
+                                report_format.label(),
+                                path.display()
+                            ),
+                            Err(err) => {
+                                eprintln!(
+                                    "Cannot write {} report {}: {err}",
+                                    report_format.label(),
+                                    path.display()
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
                     if let Some(path) = &report_json {
-                        match report.write_json(path) {
+                        match report_data.write_json(path) {
                             Ok(()) => println!("\nJSON report saved to {}", path.display()),
                             Err(err) => {
                                 eprintln!("Cannot write JSON report {}: {err}", path.display());
@@ -1107,7 +1136,7 @@ fn main() -> ExitCode {
                         }
                     }
                     if let Some(path) = &report_csv {
-                        match report.write_csv(path) {
+                        match report_data.write_csv(path) {
                             Ok(()) => println!("CSV report saved to {}", path.display()),
                             Err(err) => {
                                 eprintln!("Cannot write CSV report {}: {err}", path.display());
@@ -1116,7 +1145,7 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-            } else if report_json.is_some() || report_csv.is_some() {
+            } else if report.is_some() || report_json.is_some() || report_csv.is_some() {
                 eprintln!(
                     "warning: reports need the compare or find command; nothing written for scan"
                 );
