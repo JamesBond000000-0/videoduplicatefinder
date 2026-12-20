@@ -221,6 +221,15 @@ fn midhash_file(path: &Path, chunk: u64) -> std::io::Result<Option<[u8; 32]>> {
     Ok(Some(hasher.finalize().into()))
 }
 
+/// Blake3 hex of the first `length` bytes of `path`: the skip-mode identity
+/// when a stage declined to hash the file.
+fn prefix_hex(path: &Path, length: u64) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    hash_region(&mut file, &mut hasher, length)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 fn group_by_key(
     paths: Vec<PathBuf>,
     key: impl Fn(&Path) -> std::io::Result<Option<[u8; 32]>>,
@@ -268,8 +277,8 @@ pub fn find_duplicates_with(root: &Path, config: &Config) -> std::io::Result<Vec
         }
         // Second prefilter: head+tail hash, so huge non-duplicates are never
         // read in full. Unreadable files are skipped like a failed full hash.
-        for (prehash_key, candidates) in
-            group_by_key(paths, |path| prehash_file(path, prehash_chunk))
+        for candidates in
+            group_by_key(paths, |path| prehash_file(path, prehash_chunk)).into_values()
         {
             if candidates.len() < 2 {
                 continue;
@@ -284,18 +293,34 @@ pub fn find_duplicates_with(root: &Path, config: &Config) -> std::io::Result<Vec
                 let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
                 if config.skip_content_hash {
                     // Explicitly dangerous: the identity comes from the staged
-                    // hashes only, so same-size files can group without being
-                    // byte-identical. The hex keeps `&hash[..12]` callers safe.
-                    let size = candidates
-                        .first()
-                        .and_then(|path| path.metadata().ok())
-                        .map(|meta| meta.len())
-                        .unwrap_or_default();
-                    let stage_hex = midhash_key
-                        .or(prehash_key)
-                        .map(|key| blake3::Hash::from(key).to_hex().to_string())
-                        .unwrap_or_else(|| "0".repeat(64));
-                    by_hash.insert(format!("{size}-{stage_hex}"), candidates);
+                    // hashes only. A stage that declined has nothing to trust,
+                    // so hash the bytes it would have covered (the whole file
+                    // for small files) instead of degenerating to size alone.
+                    match midhash_key {
+                        Some(key) => {
+                            let size = candidates
+                                .first()
+                                .and_then(|path| path.metadata().ok())
+                                .map(|meta| meta.len())
+                                .unwrap_or_default();
+                            let hex = blake3::Hash::from(key).to_hex().to_string();
+                            by_hash.insert(format!("{size}-{hex}"), candidates);
+                        }
+                        None => {
+                            for path in candidates {
+                                let size = path
+                                    .metadata()
+                                    .map(|meta| meta.len())
+                                    .unwrap_or_default();
+                                if let Ok(hex) = prefix_hex(&path, size.min(midhash_chunk)) {
+                                    by_hash
+                                        .entry(format!("{size}-{hex}"))
+                                        .or_default()
+                                        .push(path);
+                                }
+                            }
+                        }
+                    }
                 } else {
                     for path in candidates {
                         if let Ok(hash) = hash_file_with(&path, config.exact_hash) {
@@ -502,6 +527,20 @@ mod tests {
         assert_eq!(groups[0].files.len(), 2);
         assert!(groups[0].hash.starts_with("5-"));
         assert!(groups[0].hash.len() >= 12);
+    }
+
+    #[test]
+    fn skip_content_hash_still_compares_small_files() {
+        let dir = tempfile::tempdir().unwrap();
+        // Smaller than every stage chunk, so both stage hashes decline them:
+        // the identity must compare content, not just fall back to the size.
+        std::fs::write(dir.path().join("a.mp4"), b"aa").unwrap();
+        std::fs::write(dir.path().join("b.mp4"), b"bb").unwrap();
+        std::fs::write(dir.path().join("c.mp4"), b"aa").unwrap();
+        let config = Config { skip_content_hash: true, ..Config::default() };
+        let groups = find_duplicates_with(dir.path(), &config).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].files.len(), 2, "only the identical pair groups");
     }
 
     #[test]
