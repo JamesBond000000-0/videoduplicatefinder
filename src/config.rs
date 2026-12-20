@@ -13,6 +13,25 @@ pub enum FingerprintKind {
     WHash,
 }
 
+/// Hash algorithm for exact-duplicate grouping and the `hash` command.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HashKind {
+    #[default]
+    Blake3,
+    Sha256,
+}
+
+impl HashKind {
+    /// The name used on the command line and in saved settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blake3 => "blake3",
+            Self::Sha256 => "sha256",
+        }
+    }
+}
+
 /// Named tolerance preset: applied once to a [`Config`] when selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -248,6 +267,8 @@ pub struct Config {
     pub paranoid: bool,
     /// Exact mode: only group files whose permissions are equal.
     pub same_permissions: bool,
+    /// Hash algorithm used by exact mode and the `hash` command.
+    pub exact_hash: HashKind,
     /// Fully decode every scanned file to detect broken media (explicit cost).
     pub verify_media_decode: bool,
     /// Worker threads the scan may use; the storage device can lower it.
@@ -327,6 +348,7 @@ impl Default for Config {
             exact_include_all_files: false,
             paranoid: false,
             same_permissions: false,
+            exact_hash: HashKind::Blake3,
             verify_media_decode: false,
             scan_threads: 4,
         }
@@ -691,6 +713,17 @@ mod tests {
         };
         let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(back.folder_states, config.folder_states);
+    }
+
+    #[test]
+    fn exact_hash_defaults_to_blake3_and_roundtrips() {
+        assert_eq!(Config::default().exact_hash, HashKind::Blake3);
+        // Old settings files without the key still load.
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.exact_hash, HashKind::Blake3);
+        let config = Config { exact_hash: HashKind::Sha256, ..Config::default() };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back.exact_hash, HashKind::Sha256);
     }
 
     #[test]

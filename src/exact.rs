@@ -3,7 +3,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
+use sha2::{Digest, Sha256};
+
+use crate::config::{Config, HashKind};
 use crate::scan::{fold_hardlinks, walk_roots};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
@@ -30,8 +32,51 @@ pub fn full_hash(path: &Path) -> std::io::Result<String> {
     hash_file(path)
 }
 
+/// Full-file hash of `path` with an explicit algorithm.
+pub fn full_hash_with(path: &Path, kind: HashKind) -> std::io::Result<String> {
+    hash_file_with(path, kind)
+}
+
 fn hash_file(path: &Path) -> std::io::Result<String> {
-    let mut hasher = blake3::Hasher::new();
+    hash_file_with(path, HashKind::Blake3)
+}
+
+/// One streaming hasher per algorithm, dispatched on [`HashKind`].
+enum Hasher {
+    Blake3(blake3::Hasher),
+    Sha256(Sha256),
+}
+
+impl Hasher {
+    fn new(kind: HashKind) -> Self {
+        match kind {
+            HashKind::Blake3 => Self::Blake3(blake3::Hasher::new()),
+            HashKind::Sha256 => Self::Sha256(Sha256::new()),
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Blake3(hasher) => {
+                hasher.update(data);
+            }
+            Self::Sha256(hasher) => {
+                hasher.update(data);
+            }
+        }
+    }
+
+    fn finalize_hex(self) -> String {
+        match self {
+            Self::Blake3(hasher) => hasher.finalize().to_hex().to_string(),
+            Self::Sha256(hasher) => format!("{:x}", hasher.finalize()),
+        }
+    }
+}
+
+/// Full-file hash of `path` with the selected algorithm.
+pub fn hash_file_with(path: &Path, kind: HashKind) -> std::io::Result<String> {
+    let mut hasher = Hasher::new(kind);
     let mut file = File::open(path)?;
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -41,7 +86,7 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok(hasher.finalize_hex())
 }
 
 const COMPARE_CHUNK: usize = 64 * 1024;
@@ -225,7 +270,7 @@ pub fn find_duplicates_with(root: &Path, config: &Config) -> std::io::Result<Vec
                 }
                 let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
                 for path in candidates {
-                    if let Ok(hash) = hash_file(&path) {
+                    if let Ok(hash) = hash_file_with(&path, config.exact_hash) {
                         by_hash.entry(hash).or_default().push(path);
                     }
                 }
@@ -382,6 +427,29 @@ mod tests {
         let groups = split_by_content(paths);
         assert_eq!(groups.len(), 2);
         assert!(groups.iter().all(|group| group.len() == 2));
+    }
+
+    #[test]
+    fn sha256_matches_the_nist_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("abc.bin");
+        std::fs::write(&file, b"abc").unwrap();
+        assert_eq!(
+            full_hash_with(&file, HashKind::Sha256).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_ne!(full_hash_with(&file, HashKind::Blake3).unwrap(), full_hash_with(&file, HashKind::Sha256).unwrap());
+    }
+
+    #[test]
+    fn sha256_exact_mode_still_groups_identical_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.mp4"), b"same").unwrap();
+        fs::write(dir.path().join("b.mp4"), b"same").unwrap();
+        let config = Config { exact_hash: HashKind::Sha256, ..Config::default() };
+        let groups = find_duplicates_with(dir.path(), &config).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].files.len(), 2);
     }
 
     #[test]

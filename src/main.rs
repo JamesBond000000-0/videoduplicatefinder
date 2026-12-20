@@ -7,8 +7,8 @@ use videoduplicate::actions::{
     execute, execute_in_roots, plan, plan_from_report, prune_selection, FileAction, PlannedAction,
 };
 use videoduplicate::cache::Cache;
-use videoduplicate::config::{parse_date_millis, Config, FingerprintKind};
-use videoduplicate::exact::{find_duplicates_with, full_hash};
+use videoduplicate::config::{parse_date_millis, Config, FingerprintKind, HashKind};
+use videoduplicate::exact::{find_duplicates_with, full_hash, full_hash_with};
 use videoduplicate::group::{filter_ignored_groups, group_ignored};
 use videoduplicate::lint::{lint, LintConfig, LintKind};
 use videoduplicate::replication::replication_report;
@@ -385,6 +385,7 @@ fn usage() -> ! {
            --all-files        exact mode: compare every file, not only videos\n\
            --paranoid         byte-compare files that share a hash before grouping\n\
            --same-permissions exact mode: only group files with equal permissions\n\
+           --hash <name>      hash algorithm for exact mode and the hash command: blake3 or sha256 (default: blake3)\n\
            --db <path>        cache database (default: videoduplicate.db)\n\
            --percent <n>      similarity threshold (default: 96; music: tag threshold, default 85)\n\
            --thumbnails <n>   samples per video (default: 1)\n\
@@ -558,6 +559,17 @@ fn main() -> ExitCode {
             "--all-files" => config.exact_include_all_files = true,
             "--paranoid" => config.paranoid = true,
             "--same-permissions" => config.same_permissions = true,
+            "--hash" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.exact_hash = match value.as_str() {
+                    "blake3" => HashKind::Blake3,
+                    "sha256" => HashKind::Sha256,
+                    _ => {
+                        eprintln!("unknown hash: {value}");
+                        usage()
+                    }
+                };
+            }
             "--report-json" => report_json = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report-csv" => report_csv = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report" => report = Some(args.next().unwrap_or_else(|| usage()).into()),
@@ -765,7 +777,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        "hash" => match full_hash(&root) {
+        "hash" => match full_hash_with(&root, config.exact_hash) {
             Ok(hash) => {
                 println!("{hash}");
                 ExitCode::SUCCESS
