@@ -40,7 +40,7 @@ use videoduplicate::selection::{
     MemberInfo,
 };
 use videoduplicate::session::SessionData;
-use videoduplicate::settings::{GuiSettings, LoadedSettings, SETTINGS_FILE_NAME};
+use videoduplicate::settings::{GuiSettings, LoadedSettings, SelectionPreset, SETTINGS_FILE_NAME};
 use videoduplicate::text::{count_noun, files};
 use videoduplicate::thumbnail::{thumbnail_time, ThumbKey};
 
@@ -265,6 +265,45 @@ pub(crate) fn keep_strategy_row(
     } else {
         KeepRowResponse::None
     }
+}
+
+/// What the selection-preset row asked for this frame; the caller applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresetCommand {
+    None,
+    Apply,
+    Save,
+    Delete,
+}
+
+/// Named selection presets: the preset picker, the name field and the
+/// apply/save/delete buttons. The row has no side effects; the caller applies
+/// the command, so it can be tested headlessly.
+pub(crate) fn presets_row(
+    ui: &mut egui::Ui,
+    presets: &[SelectionPreset],
+    active: &mut Option<String>,
+    name: &mut String,
+) -> PresetCommand {
+    egui::ComboBox::from_label("Preset")
+        .selected_text(active.as_deref().unwrap_or("(none)"))
+        .show_ui(ui, |ui| {
+            for preset in presets {
+                ui.selectable_value(active, Some(preset.name.clone()), preset.name.as_str());
+            }
+        });
+    ui.add(egui::TextEdit::singleline(name).hint_text("Preset name"));
+    let mut command = PresetCommand::None;
+    if ui.button("Apply preset").clicked() {
+        command = PresetCommand::Apply;
+    }
+    if ui.button("Save preset").clicked() {
+        command = PresetCommand::Save;
+    }
+    if ui.button("Delete preset").clicked() {
+        command = PresetCommand::Delete;
+    }
+    command
 }
 
 /// One ignore entry as a single line: the first two files, then how many more
@@ -868,6 +907,8 @@ pub struct GuiApp {
     /// Ignored-group entries shown by the settings manager; `None` until the
     /// section is first drawn, then reloaded after every command.
     pub(crate) ignored_groups_view: Option<Vec<Vec<String>>>,
+    /// Draft name typed into the toolbar's preset row.
+    preset_name: String,
 }
 
 /// How a duplicate is replaced with a link to its keeper.
@@ -1028,6 +1069,7 @@ impl GuiApp {
             compare_pan: HashMap::new(),
             compare_show_diff: false,
             ignored_groups_view: None,
+            preset_name: String::new(),
         }
     }
 
@@ -2136,6 +2178,15 @@ impl GuiApp {
         self.selected = select_all_but(&self.groups, self.keeper_memo.effective());
     }
 
+    /// Applies one named preset: its keeper strategy and quality criteria,
+    /// then the same keeper re-pick as the strategy row's Apply.
+    pub(crate) fn apply_selection_preset(&mut self, preset: &SelectionPreset) {
+        self.settings.keep_strategy = Some(preset.strategy);
+        self.settings.quality_order = preset.quality_order.clone();
+        self.settings.quality_disabled = preset.quality_disabled.clone();
+        self.apply_keep_strategy(preset.strategy);
+    }
+
     /// Restores the selection from before the last bulk change. Text fields
     /// keep Ctrl+Z for their own editing history.
     fn undo_selection_shortcut(&mut self, ctx: &egui::Context) {
@@ -2260,7 +2311,7 @@ impl eframe::App for GuiApp {
         // back every frame so the checkbox always shows what is displayed.
         self.dark_mode = ui.ctx().theme() == egui::Theme::Dark;
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Folder:");
             ui.add(egui::TextEdit::singleline(&mut self.root_input).desired_width(380.0));
             if ui
@@ -2327,6 +2378,66 @@ impl eframe::App for GuiApp {
             }
             if keep_changed || keep_response == KeepRowResponse::Apply {
                 self.persist_settings();
+            }
+            let mut preset_active = self.settings.active_preset.clone();
+            let preset_command = presets_row(
+                ui,
+                &self.settings.selection_presets,
+                &mut preset_active,
+                &mut self.preset_name,
+            );
+            self.settings.active_preset = preset_active;
+            match preset_command {
+                PresetCommand::None => {}
+                PresetCommand::Apply => {
+                    let active = self.settings.active_preset.clone();
+                    if let Some(preset) = self
+                        .settings
+                        .selection_presets
+                        .iter()
+                        .find(|preset| Some(&preset.name) == active.as_ref())
+                        .cloned()
+                    {
+                        self.apply_selection_preset(&preset);
+                        self.persist_settings();
+                    }
+                }
+                PresetCommand::Save => {
+                    // The name field wins when filled; otherwise the active
+                    // preset is overwritten in place.
+                    let name = if self.preset_name.trim().is_empty() {
+                        self.settings.active_preset.clone().unwrap_or_default()
+                    } else {
+                        self.preset_name.trim().to_string()
+                    };
+                    if !name.is_empty() {
+                        let preset = SelectionPreset {
+                            name: name.clone(),
+                            strategy: self.settings.keep_strategy.unwrap_or(KeepStrategy::Best),
+                            quality_order: self.settings.quality_order.clone(),
+                            quality_disabled: self.settings.quality_disabled.clone(),
+                        };
+                        match self
+                            .settings
+                            .selection_presets
+                            .iter_mut()
+                            .find(|existing| existing.name == name)
+                        {
+                            Some(existing) => *existing = preset,
+                            None => self.settings.selection_presets.push(preset),
+                        }
+                        self.settings.active_preset = Some(name);
+                        self.persist_settings();
+                    }
+                }
+                PresetCommand::Delete => {
+                    if let Some(active) = self.settings.active_preset.take() {
+                        self.settings
+                            .selection_presets
+                            .retain(|preset| preset.name != active);
+                        self.persist_settings();
+                    }
+                }
             }
             if ui.checkbox(&mut self.dark_mode, "Dark mode").changed() {
                 self.dark_mode_preference = Some(self.dark_mode);
@@ -3184,6 +3295,48 @@ mod tests {
         drop(harness);
         assert!(auto_apply);
         assert!(applied);
+    }
+
+    #[test]
+    fn kittest_clicks_preset_apply_and_save() {
+        use egui_kittest::kittest::Queryable;
+
+        let presets = vec![SelectionPreset {
+            name: "small".into(),
+            strategy: KeepStrategy::Smallest,
+            quality_order: QualityCriteria::default().order,
+            quality_disabled: Vec::new(),
+        }];
+        let mut active = Some("small".to_string());
+        let mut name = String::new();
+        let command = std::cell::Cell::new(PresetCommand::None);
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            command.set(presets_row(ui, &presets, &mut active, &mut name));
+        });
+        harness.step();
+        harness.get_by_label("Apply preset").click();
+        harness.step();
+        assert_eq!(command.get(), PresetCommand::Apply);
+        harness.get_by_label("Save preset").click();
+        harness.step();
+        assert_eq!(command.get(), PresetCommand::Save);
+    }
+
+    #[test]
+    fn applying_a_preset_sets_strategy_and_quality() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = gui_harness(dir.path().to_path_buf(), dir.path().join("cache.db"));
+        let preset = SelectionPreset {
+            name: "smallest".into(),
+            strategy: KeepStrategy::Smallest,
+            quality_order: vec![QualityCriterion::Bitrate],
+            quality_disabled: vec![QualityCriterion::Codec],
+        };
+        harness.state_mut().apply_selection_preset(&preset);
+        let app = harness.state();
+        assert_eq!(app.settings.keep_strategy, Some(KeepStrategy::Smallest));
+        assert_eq!(app.settings.quality_order, vec![QualityCriterion::Bitrate]);
+        assert_eq!(app.settings.quality_disabled, vec![QualityCriterion::Codec]);
     }
 
     #[test]
