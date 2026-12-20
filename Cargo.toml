@@ -18,6 +18,7 @@ egui_extras = { version = "0.38", optional = true, features = [] }
 
 [dev-dependencies]
 tempfile = "3"
+egui_kittest = "0.38"
 
 [features]
 onnx = ["dep:ort"]
