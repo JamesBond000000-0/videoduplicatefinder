@@ -6,6 +6,7 @@ use videoduplicate::actions::{execute, plan, FileAction};
 use videoduplicate::cache::Cache;
 use videoduplicate::config::{parse_date_millis, Config, FingerprintKind};
 use videoduplicate::exact::find_duplicates_with;
+use videoduplicate::group::filter_ignored_groups;
 use videoduplicate::lint::{lint, LintConfig, LintKind};
 use videoduplicate::replication::replication_report;
 use videoduplicate::report::ReportData;
@@ -187,12 +188,13 @@ fn usage() -> ! {
          videoduplicate show-session <file.json>   print a saved session\n\
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
          videoduplicate music <folder> [--content] [--percent N]   duplicates among music files\n\
-         videoduplicate cache <prune|clear|vacuum|tombstone|list|search|ignored> [--db <path>]   maintain the cache database\n\
+         videoduplicate cache <prune|clear|vacuum|tombstone|list|search|ignored|ignored-groups> [--db <path>]   maintain the cache database\n\
           \n\
           cache tombstone [--clear]        mark cache rows whose file is gone, or clear the marks\n\
           cache list [--json] [--limit N]  list cached files\n\
           cache search <text>             cached files whose path contains text\n\
-          cache ignored <list|clear>      show or clear the ignored duplicate pairs"
+          cache ignored <list|clear>      show or clear the ignored duplicate pairs\n\
+          cache ignored-groups <list|clear|prune>  show, clear or prune ignored duplicate groups"
     );
     std::process::exit(2);
 }
@@ -758,6 +760,24 @@ fn main() -> ExitCode {
                         usage();
                     }
                 },
+                "ignored-groups" => match sub.as_deref() {
+                    Some("list") => cache.ignored_groups().map(|groups| {
+                        for paths in &groups {
+                            println!("{}", paths.join("  <->  "));
+                        }
+                        println!("{} ignored group(s)", groups.len());
+                    }),
+                    Some("clear") => cache
+                        .clear_ignored_groups()
+                        .map(|()| println!("Cleared the ignored groups")),
+                    Some("prune") => cache
+                        .prune_ignored_groups()
+                        .map(|removed| println!("Removed {removed} ignored group(s)")),
+                    _ => {
+                        eprintln!("usage: cache ignored-groups <list|clear|prune>");
+                        usage();
+                    }
+                },
                 other => {
                     eprintln!("unknown cache command: {other}");
                     usage();
@@ -871,11 +891,17 @@ fn main() -> ExitCode {
                         )
                         && (!config.isolate_roots || root_indexer.pair_allowed(a, b))
                 };
-                let groups = compare_entries_with_ai(
-                    &outcome.entries,
-                    &config,
-                    &pair_allowed,
-                    ai_embeddings.as_ref(),
+                // Groups the user marked as "not a duplicate" never come back;
+                // an entry ignores every group whose paths it contains.
+                let ignored_groups = cache.ignored_groups().unwrap_or_default();
+                let groups = filter_ignored_groups(
+                    compare_entries_with_ai(
+                        &outcome.entries,
+                        &config,
+                        &pair_allowed,
+                        ai_embeddings.as_ref(),
+                    ),
+                    &ignored_groups,
                 );
                 // --against-db: compare the scanned files with the rest of the
                 // cache. The scan just stored its files, so cached rows that
@@ -901,7 +927,7 @@ fn main() -> ExitCode {
                                     "warning: {skipped_incompatible} cached entries were skipped (incompatible fingerprint)"
                                 );
                             }
-                            Some((db_groups, new_paths))
+                            Some((filter_ignored_groups(db_groups, &ignored_groups), new_paths))
                         }
                         Err(err) => {
                             eprintln!("Database matching failed: {err}");

@@ -1,4 +1,7 @@
 use std::collections::VecDeque;
+use std::path::PathBuf;
+
+use crate::scan::NearDuplicateGroup;
 
 /// Outcome of validating one duplicate group.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +248,40 @@ pub fn daisy_chain_split(
     result
 }
 
+/// Windows paths compare case-insensitively; elsewhere keep the exact text.
+fn normalized(text: &str) -> String {
+    #[cfg(windows)]
+    {
+        text.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text.to_string()
+    }
+}
+
+/// True when one ignore entry contains every path of the group: ignoring a
+/// group also hides the groups that later shrink out of it.
+pub fn group_ignored(paths: &[PathBuf], ignored: &[Vec<String>]) -> bool {
+    let group: Vec<String> = paths
+        .iter()
+        .map(|path| normalized(&path.to_string_lossy()))
+        .collect();
+    ignored.iter().any(|entry| {
+        let entry: Vec<String> = entry.iter().map(|path| normalized(path)).collect();
+        group.iter().all(|path| entry.contains(path))
+    })
+}
+
+/// Drops the groups covered by an ignore entry.
+pub fn filter_ignored_groups(
+    mut groups: Vec<NearDuplicateGroup>,
+    ignored: &[Vec<String>],
+) -> Vec<NearDuplicateGroup> {
+    groups.retain(|group| !group_ignored(&group.paths, ignored));
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,6 +508,17 @@ mod tests {
         assert!(!result.skipped);
         assert!(!result.changed);
         assert_eq!(result.groups, vec![vec![0]]);
+    }
+
+    // ---- ignored groups ----
+
+    #[test]
+    fn a_group_is_ignored_only_when_one_entry_contains_all_its_paths() {
+        let ignored = vec![vec!["a".to_string(), "b".to_string()]];
+        assert!(group_ignored(&[PathBuf::from("a"), PathBuf::from("b")], &ignored));
+        assert!(group_ignored(&[PathBuf::from("a")], &ignored));
+        assert!(!group_ignored(&[PathBuf::from("a"), PathBuf::from("c")], &ignored));
+        assert!(!group_ignored(&[PathBuf::from("a")], &[]));
     }
 
     // ---- connected components ----

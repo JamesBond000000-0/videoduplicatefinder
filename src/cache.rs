@@ -208,6 +208,9 @@ CREATE TABLE IF NOT EXISTS ignored_pairs(
     path_b TEXT NOT NULL,
     PRIMARY KEY(path_a, path_b)
 );
+CREATE TABLE IF NOT EXISTS ignored_groups(
+    paths TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS pdq_samples(
     path TEXT NOT NULL,
     position REAL NOT NULL,
@@ -757,6 +760,60 @@ impl Cache {
     pub fn clear_ignored_pairs(&self) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM ignored_pairs", [])?;
         Ok(())
+    }
+
+    /// Remembers a whole group as "not duplicates". Paths are stored sorted,
+    /// so any later group that is a subset of this entry is ignored too.
+    pub fn ignore_group(&self, paths: &[String]) -> rusqlite::Result<()> {
+        let mut paths = paths.to_vec();
+        paths.sort();
+        let text = serde_json::to_string(&paths).expect("a string list always serializes");
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ignored_groups(paths) VALUES (?1)",
+            [text],
+        )?;
+        Ok(())
+    }
+
+    /// All ignored groups, each stored sorted.
+    pub fn ignored_groups(&self) -> rusqlite::Result<Vec<Vec<String>>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT paths FROM ignored_groups ORDER BY paths")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut groups = Vec::new();
+        for row in rows {
+            let text = row?;
+            if let Ok(paths) = serde_json::from_str::<Vec<String>>(&text) {
+                groups.push(paths);
+            }
+        }
+        Ok(groups)
+    }
+
+    pub fn clear_ignored_groups(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM ignored_groups", [])?;
+        Ok(())
+    }
+
+    /// Deletes ignore entries that mention a file no longer on disk; returns
+    /// the number of entries removed.
+    pub fn prune_ignored_groups(&self) -> rusqlite::Result<usize> {
+        let mut stmt = self.conn.prepare("SELECT paths FROM ignored_groups")?;
+        let rows: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        let mut removed = 0usize;
+        for text in rows {
+            let paths: Vec<String> = serde_json::from_str(&text).unwrap_or_default();
+            if paths.iter().any(|path| !Path::new(path).exists()) {
+                self.conn
+                    .execute("DELETE FROM ignored_groups WHERE paths = ?1", [&text])?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Deletes cache entries whose file no longer exists; returns the count.
@@ -1348,6 +1405,32 @@ mod tests {
         cache.clear_ignored_pairs().unwrap();
         assert!(!cache.is_pair_ignored("a.mp4", "b.mp4").unwrap());
         assert!(cache.ignored_pairs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ignored_groups_roundtrip_and_prune() {
+        let (dir, cache) = temp_cache();
+        cache.ignore_group(&["b".to_string(), "a".to_string()]).unwrap();
+        assert_eq!(
+            cache.ignored_groups().unwrap(),
+            vec![vec!["a".to_string(), "b".to_string()]]
+        );
+        cache.clear_ignored_groups().unwrap();
+        assert!(cache.ignored_groups().unwrap().is_empty());
+
+        let present_a = dir.path().join("present-a.mp4");
+        let present_b = dir.path().join("present-b.mp4");
+        std::fs::write(&present_a, b"x").unwrap();
+        std::fs::write(&present_b, b"y").unwrap();
+        let kept = vec![
+            present_a.to_string_lossy().to_string(),
+            present_b.to_string_lossy().to_string(),
+        ];
+        let gone_key = dir.path().join("gone.mp4").to_string_lossy().to_string();
+        cache.ignore_group(&kept).unwrap();
+        cache.ignore_group(&[gone_key]).unwrap();
+        assert_eq!(cache.prune_ignored_groups().unwrap(), 1);
+        assert_eq!(cache.ignored_groups().unwrap(), vec![kept]);
     }
 
     #[test]

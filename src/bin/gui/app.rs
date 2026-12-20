@@ -16,6 +16,7 @@ use crate::state::SelectionUndoStack;
 use videoduplicate::actions::{self, ActionPlan, FileAction};
 use videoduplicate::cache::Cache;
 use videoduplicate::config::{Config, FingerprintKind, FolderState, FolderStateEntry};
+use videoduplicate::group::filter_ignored_groups;
 use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect_with_control};
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
 use videoduplicate::quarantine::{
@@ -1074,6 +1075,10 @@ impl GuiApp {
                             Some(pause.as_ref()),
                         );
                     }
+                    // Group-level ignores cover groups that shrank since they
+                    // were ignored: drop any group inside one ignore entry.
+                    groups =
+                        filter_ignored_groups(groups, &cache.ignored_groups().unwrap_or_default());
                     if should_run_partial(
                         config.enable_partial_clip_detection,
                         cancelled,
@@ -1792,18 +1797,10 @@ impl GuiApp {
             .iter()
             .map(|path| path.to_string_lossy().to_string())
             .collect();
-        let mut pairs = Vec::new();
-        for i in 0..paths.len() {
-            for j in i + 1..paths.len() {
-                pairs.push((paths[i].clone(), paths[j].clone()));
-            }
-        }
         match Cache::open(&self.db) {
             Ok(cache) => {
-                for (a, b) in &pairs {
-                    let _ = cache.ignore_pair(a, b);
-                }
-                self.status = format!("Ignored {}", count_noun(pairs.len(), "pair", "pairs"));
+                let _ = cache.ignore_group(&paths);
+                self.status = format!("Ignored {}", count_noun(paths.len(), "file", "files"));
                 self.start_scan();
             }
             Err(err) => {
