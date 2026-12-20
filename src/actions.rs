@@ -40,6 +40,48 @@ pub struct ActionReport {
     pub reclaimed_bytes: u64,
 }
 
+/// Key used to detect destination-name collisions: Windows paths compare
+/// case-insensitively, so the key is case-folded there.
+fn collision_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        text.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text.into_owned()
+    }
+}
+
+/// First free name for `file` in `dir`: its own name, then `" (n)"` before the
+/// extension. `taken` holds the names already reserved.
+fn unique_destination(dir: &Path, file: &Path, taken: &mut HashSet<String>) -> PathBuf {
+    let name = file.file_name().unwrap_or(file.as_os_str());
+    let stem = file.file_stem().unwrap_or(name);
+    let extension = file.extension();
+    let mut index = 0u32;
+    loop {
+        let candidate_name = if index == 0 {
+            name.to_os_string()
+        } else if let Some(extension) = extension {
+            let mut candidate = stem.to_os_string();
+            candidate.push(format!(" ({index})."));
+            candidate.push(extension);
+            candidate
+        } else {
+            let mut candidate = stem.to_os_string();
+            candidate.push(format!(" ({index})"));
+            candidate
+        };
+        let candidate = dir.join(candidate_name);
+        if taken.insert(collision_key(&candidate)) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
 /// Builds the plan for `groups`.
 ///
 /// Every keeper is protected - `keepers[i]`, or the group's first path when
@@ -47,7 +89,9 @@ pub struct ActionReport {
 /// Only selected, unprotected paths are planned, each path at most once; paths
 /// under `protected_folders` (originals) are never planned.
 /// `facts` maps a path to its scanned `(size, mtime)`; unknown paths get
-/// `(0, 0)`. Actions are sorted by path.
+/// `(0, 0)`. `MoveTo(dir)` is expanded per file into `dir/<name>` (with a
+/// `" (n)"` suffix on collision) and `dir` is created. Actions are sorted by
+/// path.
 pub fn plan(
     groups: &[NearDuplicateGroup],
     keepers: &[Option<PathBuf>],
@@ -70,6 +114,19 @@ pub fn plan(
 
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut actions = Vec::new();
+    // move-to plans one destination per file: renaming every file onto the
+    // bare directory path would overwrite all but the last one.
+    let mut taken: HashSet<String> = HashSet::new();
+    if let FileAction::MoveTo(dir) = &action {
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            eprintln!("warning: cannot create {}: {err}", dir.display());
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                taken.insert(collision_key(&entry.path()));
+            }
+        }
+    }
     for group in groups {
         for path in &group.paths {
             if !selected.contains(path)
@@ -80,9 +137,15 @@ pub fn plan(
                 continue;
             }
             let (size, mtime) = facts.get(path).copied().unwrap_or((0, 0));
+            let planned_action = match &action {
+                FileAction::MoveTo(dir) => {
+                    FileAction::MoveTo(unique_destination(dir, path, &mut taken))
+                }
+                other => other.clone(),
+            };
             actions.push(PlannedAction {
                 path: path.clone(),
-                action: action.clone(),
+                action: planned_action,
                 size,
                 mtime,
             });
@@ -105,40 +168,90 @@ pub fn execute(root: &Path, plan: &ActionPlan, dry_run: bool) -> ActionReport {
     execute_in_roots(&roots, plan, dry_run)
 }
 
+/// Whether a path is still there: known from `facts`, or asked from the disk
+/// when metadata could not be read. An unreadable path counts as present, so
+/// it is never treated as a missing keeper.
+fn still_exists(path: &Path, facts: &HashMap<PathBuf, (u64, i64)>) -> bool {
+    facts.contains_key(path) || path.try_exists().unwrap_or(true)
+}
+
 /// Builds the plan for a saved report: every member except each group's
-/// keeper, with the report's originals folders protected.
+/// keeper, with the report's originals folders and `extra_protected_folders`
+/// protected.
 ///
-/// The keeper of a group is its saved `SessionGroup::keeper` when it is still
-/// a member, otherwise the first (sorted) path. `facts` maps a path to its
-/// current `(size, mtime)`, used to re-verify each file before a destructive
-/// action.
+/// The report is the safety baseline: a member whose current `(size, mtime)`
+/// in `facts` differs from its saved entry is skipped with a warning, as is a
+/// member that is gone. The keeper of a group is its saved
+/// `SessionGroup::keeper` while that still exists, otherwise the first member
+/// that does; a group with no member left on disk is dropped. `facts` maps a
+/// path to its current `(size, mtime)`, used to re-verify each file before a
+/// destructive action.
 pub fn plan_from_report(
     report: &ReportData,
     action: FileAction,
     facts: &HashMap<PathBuf, (u64, i64)>,
+    extra_protected_folders: &[PathBuf],
 ) -> ActionPlan {
-    let groups = report.near_groups();
-    let keepers: Vec<Option<PathBuf>> = report
-        .groups
+    // Size and mtime each member had when the report was saved.
+    let saved_facts: HashMap<&str, (u64, i64)> = report
+        .entries
         .iter()
-        .zip(&groups)
-        .map(|(saved, group)| {
-            saved
-                .keeper
-                .as_ref()
-                .map(PathBuf::from)
-                .filter(|keeper| group.paths.contains(keeper))
-        })
+        .map(|entry| (entry.path.as_str(), (entry.size, entry.mtime)))
         .collect();
+    let mut groups = Vec::new();
+    let mut keepers = Vec::new();
+    for (saved, group) in report.groups.iter().zip(report.near_groups()) {
+        // Never protect a path that is gone: the group would then be emptied.
+        let keeper = saved
+            .keeper
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|keeper| group.paths.contains(keeper) && still_exists(keeper, facts))
+            .or_else(|| {
+                group
+                    .paths
+                    .iter()
+                    .find(|path| still_exists(path, facts))
+                    .cloned()
+            });
+        let Some(keeper) = keeper else { continue };
+        let mut paths = Vec::new();
+        for path in &group.paths {
+            let Some(current) = facts.get(path) else {
+                eprintln!("warning: cannot re-verify {}; skipping it", path.display());
+                continue;
+            };
+            if path != &keeper
+                && saved_facts
+                    .get(path.to_string_lossy().as_ref())
+                    .is_some_and(|baseline| baseline != current)
+            {
+                eprintln!(
+                    "warning: {} changed since the report was saved; skipping it",
+                    path.display()
+                );
+                continue;
+            }
+            paths.push(path.clone());
+        }
+        if paths.len() < 2 {
+            continue;
+        }
+        groups.push(NearDuplicateGroup {
+            paths,
+            difference: group.difference,
+        });
+        keepers.push(Some(keeper));
+    }
     let selected = select_all_but(&groups, &keepers);
-    plan(
-        &groups,
-        &keepers,
-        &selected,
-        action,
-        facts,
-        &report.config.originals_folders,
-    )
+    let protected: Vec<PathBuf> = report
+        .config
+        .originals_folders
+        .iter()
+        .chain(extra_protected_folders)
+        .cloned()
+        .collect();
+    plan(&groups, &keepers, &selected, action, facts, &protected)
 }
 
 /// Deepest root that contains `path`, if any; a nested root wins over its
@@ -213,6 +326,36 @@ mod tests {
 
     fn group(paths: &[&str]) -> NearDuplicateGroup {
         NearDuplicateGroup { paths: paths.iter().map(PathBuf::from).collect(), difference: 0.0 }
+    }
+
+    fn scanned_entry(path: &std::path::Path) -> crate::scan::ScannedEntry {
+        let meta = std::fs::metadata(path).unwrap();
+        crate::scan::ScannedEntry {
+            path: path.to_path_buf(),
+            kind: crate::probe::EntryKind::Video,
+            duration: 1.0,
+            samples: Vec::new(),
+            too_dark: false,
+            audio_fingerprint: None,
+            size: meta.len(),
+            mtime: crate::scan::mtime_millis(&meta),
+            width: None,
+            height: None,
+            bitrate: None,
+            codec: None,
+            fps: None,
+            captured_millis: None,
+        }
+    }
+
+    fn facts_of(paths: &[&std::path::Path]) -> HashMap<PathBuf, (u64, i64)> {
+        paths
+            .iter()
+            .map(|path| {
+                let meta = std::fs::metadata(path).unwrap();
+                (path.to_path_buf(), (meta.len(), crate::scan::mtime_millis(&meta)))
+            })
+            .collect()
     }
 
     #[test]
@@ -381,7 +524,7 @@ mod tests {
             })
             .collect();
 
-        let plan = plan_from_report(&report, FileAction::Delete, &facts);
+        let plan = plan_from_report(&report, FileAction::Delete, &facts, &[]);
 
         let planned: Vec<PathBuf> = plan.actions.iter().map(|action| action.path.clone()).collect();
         assert_eq!(planned, vec![a.clone(), c.clone()]);
@@ -407,12 +550,86 @@ mod tests {
         let facts: HashMap<PathBuf, (u64, i64)> =
             report_paths.iter().map(|path| (PathBuf::from(path), (10, 1))).collect();
 
-        let plan = plan_from_report(&report, FileAction::Delete, &facts);
+        let plan = plan_from_report(&report, FileAction::Delete, &facts, &[]);
 
         let planned: Vec<PathBuf> = plan.actions.iter().map(|action| action.path.clone()).collect();
         // work/a is the keeper and backup/a is an original: only work/b runs.
         assert_eq!(planned, vec![PathBuf::from("work/b.mp4")]);
         assert_eq!(plan.reclaimed_bytes, 10);
+    }
+
+    #[test]
+    fn report_plan_skips_a_file_changed_since_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        let c = dir.path().join("c.mp4");
+        for path in [&a, &b, &c] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let entries: Vec<_> = [&a, &b, &c].into_iter().map(|path| scanned_entry(path)).collect();
+        let group = NearDuplicateGroup {
+            paths: vec![a.clone(), b.clone(), c.clone()],
+            difference: 0.0,
+        };
+        let mut report =
+            ReportData::capture(dir.path(), &Config::default(), &entries, &[group], &[]);
+        report.groups[0].keeper = Some(b.to_string_lossy().into_owned());
+        // a is edited after the report was saved.
+        std::fs::write(&a, b"changed data").unwrap();
+        let facts = facts_of(&[&a, &b, &c]);
+
+        let plan = plan_from_report(&report, FileAction::Delete, &facts, &[]);
+
+        let planned: Vec<PathBuf> = plan.actions.iter().map(|action| action.path.clone()).collect();
+        assert_eq!(planned, vec![c.clone()], "a changed file must not be planned");
+    }
+
+    #[test]
+    fn report_plan_falls_back_when_the_saved_keeper_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        let c = dir.path().join("c.mp4");
+        for path in [&a, &b, &c] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let entries: Vec<_> = [&a, &b, &c].into_iter().map(|path| scanned_entry(path)).collect();
+        let group = NearDuplicateGroup {
+            paths: vec![a.clone(), b.clone(), c.clone()],
+            difference: 0.0,
+        };
+        let mut report =
+            ReportData::capture(dir.path(), &Config::default(), &entries, &[group], &[]);
+        report.groups[0].keeper = Some(b.to_string_lossy().into_owned());
+        std::fs::remove_file(&b).unwrap();
+        let facts = facts_of(&[&a, &c]);
+
+        let plan = plan_from_report(&report, FileAction::Delete, &facts, &[]);
+
+        let planned: Vec<PathBuf> = plan.actions.iter().map(|action| action.path.clone()).collect();
+        // The keeper falls back to the first existing member: the group is not emptied.
+        assert_eq!(planned, vec![c.clone()]);
+    }
+
+    #[test]
+    fn report_plan_protects_folders_passed_by_the_cli() {
+        let report_paths = ["backup/a.mp4", "work/a.mp4", "work/b.mp4"];
+        let group = NearDuplicateGroup {
+            paths: report_paths.iter().map(PathBuf::from).collect(),
+            difference: 0.0,
+        };
+        let mut report =
+            ReportData::capture(Path::new("C:/media"), &Config::default(), &[], &[group], &[]);
+        report.groups[0].keeper = Some("work/a.mp4".into());
+        let facts: HashMap<PathBuf, (u64, i64)> =
+            report_paths.iter().map(|path| (PathBuf::from(path), (10, 1))).collect();
+
+        let plan =
+            plan_from_report(&report, FileAction::Delete, &facts, &[PathBuf::from("backup")]);
+
+        let planned: Vec<PathBuf> = plan.actions.iter().map(|action| action.path.clone()).collect();
+        assert_eq!(planned, vec![PathBuf::from("work/b.mp4")]);
     }
 
     #[test]
@@ -437,6 +654,91 @@ mod tests {
         assert!(!file.exists());
         assert_eq!(std::fs::read(&destination).unwrap(), b"data");
         assert_eq!(report.reclaimed_bytes, 4);
+    }
+
+    #[test]
+    fn move_to_keeps_every_file_when_names_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first/clip.mp4");
+        let second = dir.path().join("second/clip.mp4");
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        std::fs::write(&keeper, b"keep").unwrap();
+        let group = NearDuplicateGroup {
+            paths: vec![first.clone(), second.clone(), keeper.clone()],
+            difference: 0.0,
+        };
+        let selected: HashSet<PathBuf> = [first.clone(), second.clone()].into_iter().collect();
+        let destination = dir.path().join("out");
+
+        let plan = plan(
+            &[group],
+            &[Some(keeper)],
+            &selected,
+            FileAction::MoveTo(destination.clone()),
+            &HashMap::new(),
+            &[],
+        );
+
+        assert!(destination.is_dir(), "planning creates the destination directory");
+        assert_eq!(plan.actions.len(), 2);
+        let destinations: Vec<PathBuf> = plan
+            .actions
+            .iter()
+            .map(|planned| match &planned.action {
+                FileAction::MoveTo(destination) => destination.clone(),
+                other => panic!("unexpected action: {other:?}"),
+            })
+            .collect();
+        assert_ne!(destinations[0], destinations[1]);
+
+        let dry = execute(dir.path(), &plan, true);
+        assert_eq!(dry.done.len(), 2);
+        assert!(first.exists() && second.exists());
+        let applied = execute(dir.path(), &plan, false);
+        assert!(applied.failed.is_empty(), "failed: {:?}", applied.failed);
+        assert!(!first.exists() && !second.exists());
+        let mut contents: Vec<Vec<u8>> = std::fs::read_dir(&destination)
+            .unwrap()
+            .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(contents, vec![b"one".to_vec(), b"two".to_vec()]);
+    }
+
+    #[test]
+    fn move_to_does_not_overwrite_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("clip.mp4"), b"existing").unwrap();
+        let source = dir.path().join("clip.mp4");
+        std::fs::write(&source, b"new").unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        std::fs::write(&keeper, b"keep").unwrap();
+        let group = NearDuplicateGroup {
+            paths: vec![keeper.clone(), source.clone()],
+            difference: 0.0,
+        };
+        let selected: HashSet<PathBuf> = [source].into_iter().collect();
+
+        let plan = plan(
+            &[group],
+            &[Some(keeper)],
+            &selected,
+            FileAction::MoveTo(out.clone()),
+            &HashMap::new(),
+            &[],
+        );
+
+        assert_eq!(plan.actions[0].action, FileAction::MoveTo(out.join("clip (1).mp4")));
+        let report = execute(dir.path(), &plan, false);
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert_eq!(std::fs::read(out.join("clip.mp4")).unwrap(), b"existing");
+        assert_eq!(std::fs::read(out.join("clip (1).mp4")).unwrap(), b"new");
     }
 
     #[test]

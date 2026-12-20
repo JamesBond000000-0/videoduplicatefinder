@@ -1,7 +1,7 @@
 //! Ranking and set metrics for evaluating duplicate detection against ground truth.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::scan::NearDuplicateGroup;
 
@@ -86,6 +86,20 @@ pub fn ndcg_at_k_ideal(ranked_relevance: &[u32], k: usize, total_relevant: usize
     }
 }
 
+/// One comparable form of a path: `/` separators on every platform and, on
+/// Windows, lowercase - paths there compare case-insensitively.
+fn normalize_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let text = text.to_lowercase();
+    PathBuf::from(text)
+}
+
+/// A group as a set of normalized paths.
+fn normalize_group(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+    paths.iter().map(|path| normalize_path(path)).collect()
+}
+
 /// Jaccard similarity of two sets of duplicate groups.
 ///
 /// Only groups that are exactly equal count as intersecting. Returns `0.0`
@@ -100,11 +114,11 @@ pub fn jaccard(detected: &BTreeSet<BTreeSet<PathBuf>>, truth: &BTreeSet<BTreeSet
     }
 }
 
-/// Converts near-duplicate groups into a set of path sets for comparison.
+/// Converts near-duplicate groups into a set of normalized path sets.
 pub fn group_set(groups: &[NearDuplicateGroup]) -> BTreeSet<BTreeSet<PathBuf>> {
     groups
         .iter()
-        .map(|group| group.paths.iter().cloned().collect())
+        .map(|group| normalize_group(&group.paths))
         .collect()
 }
 
@@ -136,7 +150,7 @@ pub fn evaluate(
     });
     let relevances: Vec<bool> = ranked
         .iter()
-        .map(|group| truth.contains(&group.paths.iter().cloned().collect::<BTreeSet<PathBuf>>()))
+        .map(|group| truth.contains(&normalize_group(&group.paths)))
         .collect();
     let grades: Vec<u32> = relevances
         .iter()
@@ -152,12 +166,13 @@ pub fn evaluate(
 }
 
 /// Parses ground truth from a JSON array of path arrays, one inner array per
-/// duplicate group. Duplicate paths inside a group collapse into a set.
+/// duplicate group. Duplicate paths inside a group collapse into a set and
+/// every path is normalized with [`normalize_path`].
 pub fn parse_truth(json: &str) -> Result<BTreeSet<BTreeSet<PathBuf>>, serde_json::Error> {
     let groups: Vec<Vec<PathBuf>> = serde_json::from_str(json)?;
     Ok(groups
         .into_iter()
-        .map(|group| group.into_iter().collect())
+        .map(|group| group.iter().map(|path| normalize_path(path)).collect())
         .collect())
 }
 
@@ -210,6 +225,27 @@ mod tests {
             PathBuf::from("b.mp4")
         ])));
         assert!(parse_truth("not json").is_err());
+    }
+
+    #[test]
+    fn paths_match_across_separators_and_windows_case() {
+        let truth = parse_truth(r#"[["C:\\Media\\A.mp4","C:/media/b.mp4"]]"#).unwrap();
+        // Mixed case only matches on Windows, where paths compare
+        // case-insensitively.
+        let detected_paths = if cfg!(windows) {
+            vec![PathBuf::from("c:/media/a.mp4"), PathBuf::from(r"C:\MEDIA\B.mp4")]
+        } else {
+            vec![PathBuf::from("C:/Media/A.mp4"), PathBuf::from("C:/media/b.mp4")]
+        };
+        let detected = [NearDuplicateGroup {
+            paths: detected_paths,
+            difference: 0.0,
+        }];
+
+        let scores = evaluate(&detected, &truth, 10);
+
+        assert_eq!(scores.jaccard, 1.0);
+        assert!((scores.average_precision - 1.0).abs() < 1e-6);
     }
 
     #[test]

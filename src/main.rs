@@ -2,11 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use videoduplicate::actions::{execute, execute_in_roots, plan, plan_from_report, FileAction};
+use videoduplicate::actions::{
+    execute, execute_in_roots, plan, plan_from_report, FileAction, PlannedAction,
+};
 use videoduplicate::cache::Cache;
 use videoduplicate::config::{parse_date_millis, Config, FingerprintKind};
 use videoduplicate::exact::find_duplicates_with;
-use videoduplicate::group::filter_ignored_groups;
+use videoduplicate::group::{filter_ignored_groups, group_ignored};
 use videoduplicate::lint::{lint, LintConfig, LintKind};
 use videoduplicate::replication::replication_report;
 use videoduplicate::report::{ReportData, ReportFormat};
@@ -62,6 +64,38 @@ fn action_label(action: &FileAction) -> &'static str {
         FileAction::Trash => "trash",
         FileAction::Delete => "delete",
     }
+}
+
+/// One line of the planned-action listing; a move also shows its destination.
+fn planned_action_line(planned: &PlannedAction) -> String {
+    match &planned.action {
+        FileAction::MoveTo(destination) => format!(
+            "  {:<10} {} -> {}  ({})",
+            action_label(&planned.action),
+            planned.path.display(),
+            destination.display(),
+            format_bytes(planned.size)
+        ),
+        _ => format!(
+            "  {:<10} {}  ({})",
+            action_label(&planned.action),
+            planned.path.display(),
+            format_bytes(planned.size)
+        ),
+    }
+}
+
+/// Ignored groups from the `--db` cache. A missing database file means none;
+/// it is not created here. An existing database that cannot be read is an
+/// error, so `apply` never silently ignores its ignore list.
+fn load_ignored_groups(db: &std::path::Path) -> Result<Vec<Vec<String>>, String> {
+    if !db.exists() {
+        return Ok(Vec::new());
+    }
+    let cache = Cache::open(db).map_err(|err| format!("cannot open cache: {err}"))?;
+    cache
+        .ignored_groups()
+        .map_err(|err| format!("cannot read ignored groups: {err}"))
 }
 
 /// Human-readable byte size, e.g. `1.5 MiB`.
@@ -200,7 +234,7 @@ fn usage() -> ! {
          \n\
          videoduplicate show-session <file.json>   print a saved session\n\
          videoduplicate eval <report.json> --truth <truth.json> [--k <n>]   score a report\n\
-         videoduplicate apply <report.json> <quarantine|trash|delete|move-to:<dir>> [--apply]   act on a saved report (default: dry run)\n\
+         videoduplicate apply <report.json> <quarantine|trash|delete|move-to:<dir>> [--apply] [--originals <folder>]   act on a saved report (default: dry run; groups ignored in --db are skipped)\n\
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
          videoduplicate music <folder> [--content] [--percent N]   duplicates among music files\n\
          videoduplicate cache <prune|clear|vacuum|tombstone|list|search|ignored|ignored-groups> [--db <path>]   maintain the cache database\n\
@@ -520,12 +554,7 @@ fn main() -> ExitCode {
                     println!("\nPlanned actions (dry run, use --apply to run):");
                 }
                 for planned in &action_plan.actions {
-                    println!(
-                        "  {:<10} {}  ({})",
-                        action_label(&planned.action),
-                        planned.path.display(),
-                        format_bytes(planned.size)
-                    );
+                    println!("{}", planned_action_line(planned));
                 }
                 let report = execute(&root, &action_plan, !apply);
                 for (path, error) in &report.failed {
@@ -561,15 +590,27 @@ fn main() -> ExitCode {
                     usage();
                 }
             };
-            let saved = match ReportData::read_json(&root) {
+            let mut saved = match ReportData::read_json(&root) {
                 Ok(saved) => saved,
                 Err(err) => {
                     eprintln!("Cannot read report {}: {err}", root.display());
                     return ExitCode::FAILURE;
                 }
             };
-            // Re-verify against the files on disk right now, exactly like the
-            // exact-duplicates flow above.
+            // Groups the user marked as "not a duplicate" never come back.
+            let ignored = match load_ignored_groups(&db) {
+                Ok(ignored) => ignored,
+                Err(err) => {
+                    eprintln!("Cannot read ignored groups from {}: {err}", db.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            saved.groups.retain(|group| {
+                let paths: Vec<PathBuf> = group.paths.iter().map(PathBuf::from).collect();
+                !group_ignored(&paths, &ignored)
+            });
+            // Re-verify against the files on disk right now; plan_from_report
+            // compares them with the size and mtime saved in the report.
             let mut facts: HashMap<PathBuf, (u64, i64)> = HashMap::new();
             for path in saved.near_groups().iter().flat_map(|group| &group.paths) {
                 match std::fs::metadata(path) {
@@ -579,7 +620,8 @@ fn main() -> ExitCode {
                     Err(err) => eprintln!("warning: cannot read {}: {err}", path.display()),
                 }
             }
-            let action_plan = plan_from_report(&saved, action, &facts);
+            let action_plan =
+                plan_from_report(&saved, action, &facts, &config.originals_folders);
             if action_plan.actions.is_empty() {
                 println!("Nothing to do.");
                 return ExitCode::SUCCESS;
@@ -608,12 +650,7 @@ fn main() -> ExitCode {
                 println!("\nPlanned actions (dry run, use --apply to run):");
             }
             for planned in &action_plan.actions {
-                println!(
-                    "  {:<10} {}  ({})",
-                    action_label(&planned.action),
-                    planned.path.display(),
-                    format_bytes(planned.size)
-                );
+                println!("{}", planned_action_line(planned));
             }
             let outcome = execute_in_roots(&action_roots, &action_plan, !apply);
             for (path, error) in &outcome.failed {
@@ -1342,6 +1379,39 @@ mod tests {
         let listed = vec![PathBuf::from("a.mp4")];
         assert_eq!(build_roots(&[], listed.clone(), "find"), Ok(listed.clone()));
         assert_eq!(build_roots(&[], listed, "exact"), Ok(vec![PathBuf::from("a.mp4")]));
+    }
+
+    #[test]
+    fn ignored_groups_load_only_from_an_existing_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.db");
+        assert!(load_ignored_groups(&db).unwrap().is_empty());
+        assert!(!db.exists(), "a missing cache must not be created");
+        {
+            let cache = Cache::open(&db).unwrap();
+            cache
+                .ignore_group(&["b".to_string(), "a".to_string()])
+                .unwrap();
+        }
+        assert_eq!(
+            load_ignored_groups(&db).unwrap(),
+            vec![vec!["a".to_string(), "b".to_string()]]
+        );
+        let broken = dir.path().join("broken.db");
+        std::fs::write(&broken, b"not a database").unwrap();
+        assert!(load_ignored_groups(&broken).is_err());
+    }
+
+    #[test]
+    fn planned_move_lines_show_the_destination() {
+        let planned = PlannedAction {
+            path: PathBuf::from("in/a.mp4"),
+            action: FileAction::MoveTo(PathBuf::from("out/a.mp4")),
+            size: 4,
+            mtime: 0,
+        };
+        let line = planned_action_line(&planned);
+        assert!(line.contains("in/a.mp4 -> out/a.mp4"), "{line}");
     }
 
     #[test]
