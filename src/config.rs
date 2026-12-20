@@ -182,6 +182,9 @@ pub struct Config {
     /// Gitignore-style patterns excluded from the walk, matched against each
     /// root-relative path.
     pub excluded_patterns: Vec<String>,
+    /// Gitignore-style patterns that keep only matching files in the walk,
+    /// matched against each root-relative path; empty keeps every file.
+    pub included_patterns: Vec<String>,
     /// Deepest path level the walk descends to; files at this depth are kept.
     pub max_depth: Option<usize>,
     /// Also descend into hidden dot-directories (the quarantine folder stays excluded).
@@ -276,6 +279,7 @@ impl Default for Config {
             max_file_size: None,
             excluded_dirs: Vec::new(),
             excluded_patterns: Vec::new(),
+            included_patterns: Vec::new(),
             max_depth: None,
             include_hidden_dirs: false,
             follow_symlinks: false,

@@ -105,6 +105,7 @@ const SECTIONS: &[Section] = &[
             ("Modified before", modified_before_row),
             ("Excluded folders", excluded_folders_row),
             ("Excluded patterns", excluded_patterns_row),
+            ("Included patterns", included_patterns_row),
             ("Maximum depth", max_depth_row),
             ("Include hidden folders", include_hidden_folders_row),
             ("Follow symlinks", follow_symlinks_row),
@@ -842,6 +843,11 @@ fn excluded_folders_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Contex
 fn excluded_patterns_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     ui.label("Excluded patterns");
     rescan_on_change(ui, app.scanning, |ui| string_list(ui, &mut app.config.excluded_patterns))
+}
+
+fn included_patterns_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Included patterns");
+    rescan_on_change(ui, app.scanning, |ui| string_list(ui, &mut app.config.included_patterns))
 }
 
 fn max_depth_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {

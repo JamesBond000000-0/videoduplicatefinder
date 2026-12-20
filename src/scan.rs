@@ -240,7 +240,8 @@ pub struct WalkOutcome {
 /// they are the `.duplicates` quarantine folder, deeper than `max_depth`, when
 /// matching `excluded_dirs` or `excluded_patterns`, when their inherited folder
 /// state is `Excluded`, or when on another file system and `one_file_system` is
-/// set. Files outside the size, extension or date range, read-only files when
+/// set. Files outside the size, extension or date range, files not matching
+/// `included_patterns` (when set), read-only files when
 /// `skip_readonly` is set, and files whose owner or group is outside the
 /// allowed lists (Unix) are dropped, and file symlinks are only kept when
 /// `include_symlinks` is set. Unreadable files
@@ -248,6 +249,7 @@ pub struct WalkOutcome {
 /// collected in `skipped` instead of aborting.
 pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
     let patterns = PatternSet::parse(&config.excluded_patterns);
+    let included = PatternSet::parse(&config.included_patterns);
     let include_extensions: Vec<String> = config
         .include_extensions
         .iter()
@@ -393,6 +395,13 @@ pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
             if config
                 .modified_before_millis
                 .is_some_and(|before| mtime > before)
+            {
+                continue;
+            }
+            // Inclusion only filters files, never directories: a matching file
+            // may live under a directory whose own name does not match.
+            if !included.is_empty()
+                && !included.is_excluded(path.strip_prefix(root).unwrap_or(&path), false)
             {
                 continue;
             }
@@ -2843,6 +2852,28 @@ mod tests {
         let outcome = walk_roots(&[root.clone()], &Config::default());
         assert!(outcome.dirs.contains(&(root.join("sub"), 1)));
         assert!(outcome.files.contains(&root.join("sub/a.mp4")));
+    }
+
+    #[test]
+    fn included_patterns_keep_only_matching_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        fs::create_dir_all(root.join("keep")).unwrap();
+        fs::create_dir_all(root.join("drop")).unwrap();
+        write_file(&root.join("keep/a.mp4"), b"a");
+        write_file(&root.join("keep/b.txt"), b"b");
+        write_file(&root.join("drop/c.mp4"), b"c");
+
+        let config = Config {
+            included_patterns: vec!["*.mp4".into()],
+            ..Config::default()
+        };
+        let files = walk_files(&root, &config);
+        assert_eq!(files, vec![root.join("drop/c.mp4"), root.join("keep/a.mp4")]);
+
+        // An explicitly named file root bypasses the selection filters.
+        let note = root.join("keep/b.txt");
+        assert_eq!(walk_roots(&[note.clone()], &config).files, vec![note]);
     }
 
     #[test]

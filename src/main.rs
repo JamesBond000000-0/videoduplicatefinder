@@ -170,6 +170,10 @@ fn usage() -> ! {
            --report-json <path>  write the results as a JSON report\n\
            --report-csv <path>   write the near-duplicate groups as a CSV report\n\
            --exclude <pattern>   drop matching paths (gitignore-style, repeatable)\n\
+           --include <pattern>   keep only matching files (gitignore-style, repeatable)\n\
+           --min-size <bytes>  drop files smaller than this\n\
+           --max-size <bytes>  drop files larger than this\n\
+           --max-depth <n>     do not descend deeper than n levels\n\
            --follow-links     follow symbolic links during the walk\n\
            --include-symlinks keep symlinked files (directory links need --follow-links)\n\
            --isolate-roots    only group files under the same scan root\n\
@@ -297,6 +301,30 @@ fn main() -> ExitCode {
             "--exclude" => config
                 .excluded_patterns
                 .push(args.next().unwrap_or_else(|| usage())),
+            "--include" => config
+                .included_patterns
+                .push(args.next().unwrap_or_else(|| usage())),
+            "--min-size" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.min_file_size = Some(value.parse::<u64>().unwrap_or_else(|_| {
+                    eprintln!("invalid size: {value}");
+                    usage()
+                }));
+            }
+            "--max-size" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.max_file_size = Some(value.parse::<u64>().unwrap_or_else(|_| {
+                    eprintln!("invalid size: {value}");
+                    usage()
+                }));
+            }
+            "--max-depth" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.max_depth = Some(value.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("invalid depth: {value}");
+                    usage()
+                }));
+            }
             "--follow-links" => config.follow_symlinks = true,
             "--include-symlinks" => config.include_symlinks = true,
             "--isolate-roots" => config.isolate_roots = true,
