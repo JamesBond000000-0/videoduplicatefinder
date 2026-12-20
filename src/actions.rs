@@ -89,9 +89,9 @@ fn unique_destination(dir: &Path, file: &Path, taken: &mut HashSet<String>) -> P
 /// Only selected, unprotected paths are planned, each path at most once; paths
 /// under `protected_folders` (originals) are never planned.
 /// `facts` maps a path to its scanned `(size, mtime)`; unknown paths get
-/// `(0, 0)`. `MoveTo(dir)` is expanded per file into `dir/<name>` (with a
-/// `" (n)"` suffix on collision) and `dir` is created. Actions are sorted by
-/// path.
+/// `(0, 0)`. `MoveTo(dir)` is expanded per file into `dir/<name>`, with a
+/// `" (n)"` suffix on collision; planning never creates anything, execution
+/// creates the directory. Actions are sorted by path.
 pub fn plan(
     groups: &[NearDuplicateGroup],
     keepers: &[Option<PathBuf>],
@@ -118,9 +118,8 @@ pub fn plan(
     // bare directory path would overwrite all but the last one.
     let mut taken: HashSet<String> = HashSet::new();
     if let FileAction::MoveTo(dir) = &action {
-        if let Err(err) = std::fs::create_dir_all(dir) {
-            eprintln!("warning: cannot create {}: {err}", dir.display());
-        }
+        // Reserving names only reads the directory: planning (the default dry
+        // run) must not touch the filesystem. Execution creates it.
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 taken.insert(collision_key(&entry.path()));
@@ -683,7 +682,10 @@ mod tests {
             &[],
         );
 
-        assert!(destination.is_dir(), "planning creates the destination directory");
+        assert!(
+            !destination.exists(),
+            "planning must not create the destination directory"
+        );
         assert_eq!(plan.actions.len(), 2);
         let destinations: Vec<PathBuf> = plan
             .actions
@@ -697,9 +699,14 @@ mod tests {
 
         let dry = execute(dir.path(), &plan, true);
         assert_eq!(dry.done.len(), 2);
+        assert!(
+            !destination.exists(),
+            "a dry run must not create the destination directory"
+        );
         assert!(first.exists() && second.exists());
         let applied = execute(dir.path(), &plan, false);
         assert!(applied.failed.is_empty(), "failed: {:?}", applied.failed);
+        assert!(destination.is_dir(), "applying creates the destination directory");
         assert!(!first.exists() && !second.exists());
         let mut contents: Vec<Vec<u8>> = std::fs::read_dir(&destination)
             .unwrap()
