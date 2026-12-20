@@ -309,6 +309,38 @@ fn equal_code(a: &Path, b: &Path) -> u8 {
     }
 }
 
+/// Epoch milliseconds of a file's last modification; `None` when the file
+/// (or its mtime) cannot be read.
+fn stamp_millis(path: &Path) -> Option<i64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_millis() as i64)
+}
+
+/// Creates the stamp file, moving its mtime to now. Truncating an already
+/// empty file does not move its mtime on Windows, so an existing stamp is
+/// removed and recreated instead.
+fn touch_stamp(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    std::fs::write(path, b"")
+}
+
+/// Moves the stamp forward after a successful pass. A failed touch is a
+/// warning, not a scan failure: the next run just rescans more files.
+fn advance_stamp(stamp: Option<&Path>) {
+    let Some(path) = stamp else { return };
+    if let Err(err) = touch_stamp(path) {
+        eprintln!("warning: cannot update stamp {}: {err}", path.display());
+    }
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage: videoduplicate <exact|scan|compare|find|prune|music|names|dirs|lint|eval> <folder> [more folders: find, scan, prune] [options]\n\
@@ -374,6 +406,7 @@ fn usage() -> ! {
            --same-dirname     only group pairs from the same folder\n\
            --mtime-window <seconds>  only group pairs modified within this many seconds\n\
            --one-file-system  stay on the root's file system\n\
+           --stamp <file>     incremental scan: keep files newer than the stamp file, then update it\n\
            --modified-after <YYYY-MM-DD>   keep files modified on or after that UTC date\n\
            --modified-before <YYYY-MM-DD>  keep files modified on or before that UTC date\n\
            --extensions <a,b>  only keep these extensions\n\
@@ -446,6 +479,7 @@ fn main() -> ExitCode {
     let mut limit: Option<usize> = None;
     let mut clear = false;
     let mut against_db = false;
+    let mut stamp: Option<PathBuf> = None;
     let mut positionals: Vec<PathBuf> = Vec::new();
     let mut files_from_roots: Vec<PathBuf> = Vec::new();
     let mut config = Config::default();
@@ -608,6 +642,7 @@ fn main() -> ExitCode {
                     usage()
                 }));
             }
+            "--stamp" => stamp = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--modified-before" => {
                 let value = args.next().unwrap_or_else(|| usage());
                 config.modified_before_millis = Some(parse_date_millis(&value).unwrap_or_else(|| {
@@ -683,6 +718,12 @@ fn main() -> ExitCode {
             "warning: --ai-similarity needs a build with --features onnx; ignoring it"
         );
         config.enable_ai_similarity = false;
+    }
+
+    // An incremental-scan stamp is a modified-after bound; an explicit
+    // --modified-after still applies while the stamp does not exist.
+    if let Some(path) = &stamp {
+        config.modified_after_millis = stamp_millis(path).or(config.modified_after_millis);
     }
 
     match command.as_str() {
@@ -1026,6 +1067,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            // Only a completed pass moves the stamp; failures return above.
+            advance_stamp(stamp.as_deref());
             ExitCode::SUCCESS
         }
         "music" => {
@@ -1748,6 +1791,11 @@ fn main() -> ExitCode {
                     "warning: reports need the compare or find command; nothing written for scan"
                 );
             }
+            // Only a fully successful pass moves the stamp; failures returned
+            // above. Compare shares this arm but is not in the stamp's contract.
+            if command != "compare" {
+                advance_stamp(stamp.as_deref());
+            }
             ExitCode::SUCCESS
         }
         _ => usage(),
@@ -1886,6 +1934,18 @@ mod tests {
         assert_eq!(equal_code(&a, &b), 0);
         assert_eq!(equal_code(&a, &c), 1);
         assert_eq!(equal_code(&a, &dir.path().join("missing")), 1);
+    }
+
+    #[test]
+    fn stamp_reads_its_mtime_and_touches_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = dir.path().join("last-scan.stamp");
+        assert_eq!(stamp_millis(&stamp), None);
+        touch_stamp(&stamp).unwrap();
+        let first = stamp_millis(&stamp).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        touch_stamp(&stamp).unwrap();
+        assert!(stamp_millis(&stamp).unwrap() >= first);
     }
 
     #[test]
