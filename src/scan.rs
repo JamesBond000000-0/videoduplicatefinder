@@ -100,6 +100,65 @@ pub struct ScanProgress {
     pub root: Option<RootProgress>,
 }
 
+impl ScanStage {
+    /// Human-readable label of the pass, shown in progress output.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sampling => "Scanning",
+            Self::Pdq => "PDQ",
+            Self::Ai => "AI matching",
+            Self::Partial => "Partial matching",
+            Self::Comparing => "Comparing",
+        }
+    }
+}
+
+/// One progress line: `done/total label eta Ns`. The ETA extrapolates from the
+/// average time per finished file; it is 0 before any file finishes and once
+/// everything is done.
+pub fn progress_line(progress: ScanProgress, elapsed: std::time::Duration) -> String {
+    let eta = if progress.done == 0 || progress.done >= progress.total {
+        0
+    } else {
+        let per_file = elapsed.as_secs_f64() / progress.done as f64;
+        (per_file * (progress.total - progress.done) as f64).round() as u64
+    };
+    format!(
+        "{}/{} {} eta {}s",
+        progress.done,
+        progress.total,
+        progress.stage.label(),
+        eta
+    )
+}
+
+/// Writes progress lines to stderr while a scan runs, when it is a terminal.
+/// One line is overwritten in place (`\r`) and a final newline ends the last
+/// one; a disabled instance writes nothing.
+pub struct TerminalProgress {
+    start: std::time::Instant,
+    enabled: bool,
+}
+
+impl TerminalProgress {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            enabled,
+        }
+    }
+
+    pub fn update(&mut self, progress: ScanProgress) {
+        if !self.enabled {
+            return;
+        }
+        eprint!("\r{}", progress_line(progress, self.start.elapsed()));
+        if progress.done == progress.total {
+            eprintln!();
+        }
+    }
+}
+
 /// Optional hooks for a scan: a cancellation token, a pause token and a
 /// progress callback. All are shared with the worker threads, so the callback
 /// must be `Sync`.
@@ -3133,6 +3192,19 @@ mod tests {
         assert!(seen.windows(2).all(|w| w[0].done < w[1].done), "done must increase");
         assert_eq!(seen.last().unwrap().done, 5);
         assert!(seen.iter().all(|p| p.total == 5 && p.stage == ScanStage::Sampling));
+    }
+
+    #[test]
+    fn progress_line_shows_counts_stage_and_eta() {
+        let line = progress_line(
+            ScanProgress { done: 50, total: 100, stage: ScanStage::Sampling, root: None },
+            std::time::Duration::from_secs(10),
+        );
+        assert!(line.contains("50/100"));
+        assert!(line.contains("Scanning"));
+        assert!(line.contains("eta 10s"), "{line}");
+        let empty = progress_line(ScanProgress { done: 0, total: 0, stage: ScanStage::Pdq, root: None }, std::time::Duration::ZERO);
+        assert!(empty.contains("0/0"));
     }
 
     #[test]

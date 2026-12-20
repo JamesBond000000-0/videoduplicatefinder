@@ -74,13 +74,7 @@ enum ScanMessage {
 
 /// Human-readable label of a scan pass, shown in the progress bar.
 pub fn stage_label(stage: ScanStage) -> &'static str {
-    match stage {
-        ScanStage::Sampling => "Scanning",
-        ScanStage::Pdq => "PDQ",
-        ScanStage::Ai => "AI matching",
-        ScanStage::Partial => "Partial matching",
-        ScanStage::Comparing => "Comparing",
-    }
+    stage.label()
 }
 
 /// Progress bar fill for `done` out of `total`, clamped to `0..=1`; an empty

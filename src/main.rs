@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -15,8 +16,8 @@ use videoduplicate::report::{ReportData, ReportFormat};
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
     against_db_groups_with_stats, compare_entries_with_ai, find_partial_clips, mtime_millis,
-    pair_matches_constraints, read_path_list, scan_roots, AiEmbeddings, NearDuplicateGroup,
-    RootIndexer, ScannedEntry,
+    pair_matches_constraints, read_path_list, scan_roots_with_control, AiEmbeddings,
+    NearDuplicateGroup, RootIndexer, ScanControl, ScanProgress, ScannedEntry, TerminalProgress,
 };
 use videoduplicate::selection::{is_under, pair_allowed_by_folder_state, select_all_but_keeper};
 use videoduplicate::session::SessionData;
@@ -202,6 +203,13 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+/// Progress writer for a scanning pass: draws on stderr only when it is a
+/// terminal, so piped output stays clean. Shared through a mutex because the
+/// scan callback must be `Sync` and runs on worker threads.
+fn terminal_progress() -> std::sync::Mutex<TerminalProgress> {
+    std::sync::Mutex::new(TerminalProgress::new(std::io::stderr().is_terminal()))
 }
 
 /// Loads the ONNX embedder shared by both AI passes, honoring
@@ -890,7 +898,20 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match videoduplicate::pdq_scan::scan_pdq_collect(&root, &config, &mut cache, &source) {
+            let progress = terminal_progress();
+            let on_progress = |report: ScanProgress| progress.lock().unwrap().update(report);
+            let control = ScanControl {
+                cancel: None,
+                pause: None,
+                on_progress: Some(&on_progress),
+            };
+            match videoduplicate::pdq_scan::scan_pdq_collect_with_control(
+                &root,
+                &config,
+                &mut cache,
+                &source,
+                &control,
+            ) {
                 Ok(outcome) => {
                     for (path, message) in &outcome.errors {
                         eprintln!("warning: PDQ scan skipped {}: {message}", path.display());
@@ -1159,7 +1180,20 @@ fn main() -> ExitCode {
             } else {
                 &roots
             };
-            let outcome = match scan_roots(scan_input, &config, &mut cache, &source) {
+            let progress = terminal_progress();
+            let on_progress = |report: ScanProgress| progress.lock().unwrap().update(report);
+            let control = ScanControl {
+                cancel: None,
+                pause: None,
+                on_progress: Some(&on_progress),
+            };
+            let outcome = match scan_roots_with_control(
+                scan_input,
+                &config,
+                &mut cache,
+                &source,
+                &control,
+            ) {
                 Ok(outcome) => outcome,
                 Err(err) => {
                     eprintln!("Error scanning {}: {err:#}", root.display());
