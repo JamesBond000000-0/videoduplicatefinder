@@ -700,14 +700,28 @@ impl Cache {
             "UPDATE files SET path = ?2, missing = 0 WHERE path = ?1",
             rusqlite::params![from, to],
         )?;
-        tx.execute(
-            "UPDATE samples SET path = ?2 WHERE path = ?1",
-            rusqlite::params![from, to],
-        )?;
-        tx.execute(
-            "UPDATE ai_embeddings SET path = ?2 WHERE path = ?1",
-            rusqlite::params![from, to],
-        )?;
+        // Dependent tables may already hold rows for `to` under the same key;
+        // move first, keep the destination's rows, then drop the old path.
+        for (columns, table) in [
+            ("path, position, gray, phash", "samples"),
+            ("path, model_id, size, mtime, position, embedding", "ai_embeddings"),
+            ("path, position, rotation, hash", "pdq_samples"),
+            (
+                "path, size, mtime, content_hash, duration, algorithm, version, thumbnail_count",
+                "pdq_files",
+            ),
+            ("path, size, mtime, content_hash, duration, tags, audio_fp", "music_files"),
+            ("path, mtime, size, at_seconds, width, height, rgba", "thumbnails"),
+        ] {
+            let moved = columns.replacen("path", "?2", 1);
+            tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO {table}({columns}) SELECT {moved} FROM {table} WHERE path = ?1"
+                ),
+                rusqlite::params![from, to],
+            )?;
+            tx.execute(&format!("DELETE FROM {table} WHERE path = ?1"), [from])?;
+        }
         tx.commit()
     }
 
@@ -1212,6 +1226,51 @@ mod tests {
         assert_eq!(cache.get_file("old.mp4").unwrap(), None);
         assert_eq!(cache.get_file("new.mp4").unwrap().unwrap().size, 10);
         assert_eq!(cache.get_samples("new.mp4").unwrap(), vec![sample(0.5, 7, 42)]);
+    }
+
+    #[test]
+    fn relink_moves_every_analysis_table() {
+        let (_dir, mut cache) = temp_cache();
+        let old = "C:/media/old.mp4";
+        let new = "C:/media/new.mp4";
+        cache.upsert_file(&file(old, 10, 20, Some("h"))).unwrap();
+        cache.put_samples(old, &[sample(0.5, 1, 7)]).unwrap();
+        cache.put_ai_embeddings(old, "model", 1, 2, &[(0.5, vec![1i8, 2])]).unwrap();
+        cache.upsert_pdq_file(&PdqFileState {
+            path: old.into(), size: 1, mtime: 2, content_hash: None,
+            duration: 3.0, algorithm: 1, version: 1, thumbnail_count: 1,
+        }).unwrap();
+        cache.put_pdq_samples(old, &[(0.5, [1; 4])]).unwrap();
+        cache.upsert_music_file(&music_state(old)).unwrap();
+        let key = ThumbKey { path: old.into(), mtime: 2, size: 1, at_seconds_millis: 500 };
+        cache.put_thumbnail(&key, &CachedThumbnail { width: 1, height: 1, rgba: vec![0; 4] }).unwrap();
+
+        cache.relink(old, new).unwrap();
+
+        assert!(cache.get_file(old).unwrap().is_none());
+        assert_eq!(cache.get_samples(new).unwrap(), vec![sample(0.5, 1, 7)]);
+        assert_eq!(cache.get_ai_embeddings(new, "model", 1, 2).unwrap().len(), 1);
+        assert!(cache.get_pdq_file(new).unwrap().is_some());
+        assert_eq!(cache.get_pdq_samples(new).unwrap().len(), 1);
+        assert!(cache.get_music_file(new).unwrap().is_some());
+        assert!(cache.get_thumbnail(&ThumbKey { path: new.into(), ..key }).unwrap().is_some());
+    }
+
+    #[test]
+    fn relink_keeps_destination_rows_on_key_conflict() {
+        let (_dir, mut cache) = temp_cache();
+        cache.put_samples("old.mp4", &[sample(0.5, 1, 7), sample(0.25, 2, 8)]).unwrap();
+        cache.put_samples("new.mp4", &[sample(0.5, 3, 9)]).unwrap();
+
+        cache.relink("old.mp4", "new.mp4").unwrap();
+
+        // The destination's row for the shared position survives; the old
+        // path's unique row moves over.
+        assert_eq!(
+            cache.get_samples("new.mp4").unwrap(),
+            vec![sample(0.25, 2, 8), sample(0.5, 3, 9)]
+        );
+        assert!(cache.get_samples("old.mp4").unwrap().is_empty());
     }
 
     #[test]
