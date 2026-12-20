@@ -8,6 +8,7 @@ use videoduplicate::config::{parse_date_millis, FingerprintKind, FolderState, To
 #[cfg(feature = "onnx")]
 use videoduplicate::config::AiModelSpec;
 use videoduplicate::quality::{move_criterion, set_criterion_enabled};
+use videoduplicate::selection::KeepStrategy;
 use videoduplicate::settings::{
     add_folder_state_entry, draft_text, format_date_millis, parse_csv_list,
     remove_folder_state_entry,
@@ -173,7 +174,10 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Quality",
-        rows: &[("Quality order", quality_order_row)],
+        rows: &[
+            ("Quality order", quality_order_row),
+            ("Keep strategy", keep_strategy_setting_row),
+        ],
     },
     Section {
         title: "Actions",
@@ -1572,6 +1576,26 @@ fn quality_order_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) 
         app.keeper_memo.invalidate();
     }
     changed
+}
+
+/// Keeper strategy and auto-apply, mirrored from the toolbar row: a change is
+/// persisted by the caller, Apply re-picks the keepers and selection.
+fn keep_strategy_setting_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let current = app.settings.keep_strategy.unwrap_or(KeepStrategy::Best);
+    let mut strategy = current;
+    let mut auto_apply = app.settings.auto_apply_keep;
+    let response = crate::app::keep_strategy_row(ui, &mut strategy, &mut auto_apply);
+    let changed = strategy != current || auto_apply != app.settings.auto_apply_keep;
+    if changed {
+        app.settings.keep_strategy = Some(strategy);
+        app.settings.auto_apply_keep = auto_apply;
+    }
+    let apply = response == crate::app::KeepRowResponse::Apply;
+    if apply {
+        app.settings.keep_strategy = Some(strategy);
+        app.apply_keep_strategy(strategy);
+    }
+    changed || apply
 }
 
 fn rescan_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, FolderState, FolderStateEntry};
 use crate::quality::{QualityCriteria, QualityCriterion};
+use crate::selection::KeepStrategy;
 
 /// File name of the GUI settings file, next to `videoduplicate.db`.
 pub const SETTINGS_FILE_NAME: &str = "videoduplicate_gui.json";
@@ -131,6 +132,10 @@ pub struct GuiSettings {
     pub dupes_only: bool,
     pub thumbnail_position_percent: f32,
     pub thumbnail_cache_limit: usize,
+    /// Keeper strategy picked in the toolbar; `None` until the user picks one.
+    pub keep_strategy: Option<KeepStrategy>,
+    /// Re-apply the keeper strategy after every scan.
+    pub auto_apply_keep: bool,
 }
 
 impl Default for GuiSettings {
@@ -154,6 +159,8 @@ impl Default for GuiSettings {
             dupes_only: false,
             thumbnail_position_percent: 0.0,
             thumbnail_cache_limit: 256,
+            keep_strategy: None,
+            auto_apply_keep: false,
         }
     }
 }
@@ -418,6 +425,23 @@ mod tests {
     }
 
     #[test]
+    fn keep_strategy_fields_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            keep_strategy: Some(KeepStrategy::Newest),
+            auto_apply_keep: true,
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.keep_strategy, Some(KeepStrategy::Newest));
+        assert!(loaded.settings.auto_apply_keep);
+        assert_eq!(loaded.settings, settings);
+    }
+
+    #[test]
     fn save_stamps_the_current_schema_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SETTINGS_FILE_NAME);
@@ -492,6 +516,8 @@ mod tests {
         assert!(loaded.settings.compact_rows);
         assert_eq!(loaded.settings.version, SETTINGS_VERSION);
         assert_eq!(loaded.settings.config, Config::default());
+        assert_eq!(loaded.settings.keep_strategy, None);
+        assert!(!loaded.settings.auto_apply_keep);
     }
 
     #[test]

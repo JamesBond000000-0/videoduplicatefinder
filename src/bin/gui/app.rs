@@ -35,8 +35,9 @@ use videoduplicate::scan::compare_entries_with_ai;
 #[cfg(not(feature = "onnx"))]
 use videoduplicate::scan::compare_entries_with;
 use videoduplicate::selection::{
-    effective_keeper_protected, folder_state_of, is_under_any, movable_paths_protected,
-    pair_allowed_by_folder_state, select_all_but,
+    auto_keepers, effective_keeper_protected, folder_state_of, is_under_any,
+    movable_paths_protected, pair_allowed_by_folder_state, select_all_but, KeepStrategy,
+    MemberInfo,
 };
 use videoduplicate::session::SessionData;
 use videoduplicate::settings::{GuiSettings, LoadedSettings, SETTINGS_FILE_NAME};
@@ -235,6 +236,41 @@ pub(crate) enum IgnoredGroupsCommand {
     None,
     Clear,
     Prune,
+}
+
+/// What the keeper-strategy row asked for this frame; the caller applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeepRowResponse {
+    None,
+    Apply,
+}
+
+/// Keeper strategy picker, the auto-apply toggle and the Apply button. The row
+/// has no side effects: the caller applies the strategy, so it can be tested
+/// headlessly.
+pub(crate) fn keep_strategy_row(
+    ui: &mut egui::Ui,
+    strategy: &mut KeepStrategy,
+    auto_apply: &mut bool,
+) -> KeepRowResponse {
+    egui::ComboBox::from_label("Keep")
+        .selected_text(strategy.label())
+        .show_ui(ui, |ui| {
+            for option in [
+                KeepStrategy::Best,
+                KeepStrategy::Smallest,
+                KeepStrategy::Oldest,
+                KeepStrategy::Newest,
+            ] {
+                ui.selectable_value(strategy, option, option.label());
+            }
+        });
+    ui.checkbox(auto_apply, "Auto-apply");
+    if ui.button("Apply").clicked() {
+        KeepRowResponse::Apply
+    } else {
+        KeepRowResponse::None
+    }
 }
 
 /// One ignore entry as a single line: the first two files, then how many more
@@ -582,6 +618,22 @@ pub(crate) fn entries_by_path(entries: &[ScannedEntry]) -> HashMap<&Path, &Scann
     entries
         .iter()
         .map(|entry| (entry.path.as_path(), entry))
+        .collect()
+}
+
+/// What [`auto_keepers`] needs about every scanned entry, keyed by path.
+fn member_infos(entries: &[ScannedEntry]) -> HashMap<PathBuf, MemberInfo> {
+    entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.path.clone(),
+                MemberInfo {
+                    size: entry.size,
+                    media: media_facts(entry),
+                },
+            )
+        })
         .collect()
 }
 
@@ -1263,6 +1315,13 @@ impl GuiApp {
         });
         self.clamp_focused_group();
         self.keeper_memo.invalidate();
+        // Fresh results get the chosen keeper strategy applied right away when
+        // auto-apply is on; this only re-selects, it never rescans.
+        if self.settings.auto_apply_keep {
+            if let Some(strategy) = self.settings.keep_strategy {
+                self.apply_keep_strategy(strategy);
+            }
+        }
     }
 
     /// Starts the thumbnail worker on first use; one thread serves the app
@@ -2041,6 +2100,24 @@ impl GuiApp {
         self.selection_undo.push(&self.selected);
     }
 
+    /// Re-picks every group's keeper with `strategy` and selects everything
+    /// else. The selection change is undoable with Ctrl+Z.
+    pub(crate) fn apply_keep_strategy(&mut self, strategy: KeepStrategy) {
+        self.refresh_keeper_memo();
+        self.snapshot_selection();
+        let criteria = self.quality_criteria();
+        let infos = member_infos(&self.entries);
+        let keepers = auto_keepers(&self.groups, &infos, &criteria, strategy);
+        self.keepers = keepers
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, keeper)| keeper.map(|path| (index, path)))
+            .collect();
+        self.keeper_memo.invalidate();
+        self.refresh_keeper_memo();
+        self.selected = select_all_but(&self.groups, self.keeper_memo.effective());
+    }
+
     /// Restores the selection from before the last bulk change. Text fields
     /// keep Ctrl+Z for their own editing history.
     fn undo_selection_shortcut(&mut self, ctx: &egui::Context) {
@@ -2214,6 +2291,23 @@ impl eframe::App for GuiApp {
                 self.profile = chosen;
                 self.profile.apply(&mut self.config);
                 self.start_scan();
+                self.persist_settings();
+            }
+            let current_strategy = self.settings.keep_strategy.unwrap_or(KeepStrategy::Best);
+            let mut strategy = current_strategy;
+            let mut auto_apply = self.settings.auto_apply_keep;
+            let keep_response = keep_strategy_row(ui, &mut strategy, &mut auto_apply);
+            let keep_changed =
+                strategy != current_strategy || auto_apply != self.settings.auto_apply_keep;
+            if keep_changed {
+                self.settings.keep_strategy = Some(strategy);
+                self.settings.auto_apply_keep = auto_apply;
+            }
+            if keep_response == KeepRowResponse::Apply {
+                self.settings.keep_strategy = Some(strategy);
+                self.apply_keep_strategy(strategy);
+            }
+            if keep_changed || keep_response == KeepRowResponse::Apply {
                 self.persist_settings();
             }
             if ui.checkbox(&mut self.dark_mode, "Dark mode").changed() {
@@ -3031,5 +3125,42 @@ mod tests {
         harness.get_by_label("Prune missing").click();
         harness.step();
         assert_eq!(command.get(), IgnoredGroupsCommand::Prune);
+    }
+
+    #[test]
+    fn member_infos_collect_size_and_media_facts() {
+        let mut high = entry("high.mp4", 20);
+        high.width = Some(1920);
+        high.height = Some(1080);
+        let entries = vec![entry("low.mp4", 10), high];
+
+        let infos = member_infos(&entries);
+
+        assert_eq!(infos[Path::new("low.mp4")].size, 10);
+        assert_eq!(infos[Path::new("high.mp4")].size, 20);
+        assert_eq!(infos[Path::new("high.mp4")].media.width, Some(1920));
+        assert_eq!(infos[Path::new("high.mp4")].media.modified_millis, Some(1));
+    }
+
+    #[test]
+    fn kittest_clicks_apply_and_auto_apply() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut strategy = KeepStrategy::Best;
+        let mut auto_apply = false;
+        let mut applied = false;
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            applied = keep_strategy_row(ui, &mut strategy, &mut auto_apply) == KeepRowResponse::Apply;
+        });
+        harness.run();
+        // One step processes the queued click events; a full run would settle
+        // extra frames afterwards, each returning a fresh `None`.
+        harness.get_by_label("Auto-apply").click();
+        harness.step();
+        harness.get_by_label("Apply").click();
+        harness.step();
+        drop(harness);
+        assert!(auto_apply);
+        assert!(applied);
     }
 }
