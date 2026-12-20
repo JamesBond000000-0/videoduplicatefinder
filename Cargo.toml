@@ -18,7 +18,10 @@ egui_extras = { version = "0.38", optional = true, features = [] }
 
 [dev-dependencies]
 tempfile = "3"
-egui_kittest = "0.38"
+# eframe feature of egui_kittest needs a renderer feature to compile even
+# without the gui feature; tests link the same eframe version.
+eframe = { version = "0.38.1", features = ["glow"] }
+egui_kittest = { version = "0.38", features = ["eframe"] }
 
 [features]
 onnx = ["dep:ort"]

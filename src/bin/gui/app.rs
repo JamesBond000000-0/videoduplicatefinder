@@ -925,6 +925,19 @@ impl GuiApp {
         let db = std::env::current_dir()
             .unwrap_or_default()
             .join("videoduplicate.db");
+        let mut app = Self::new_with_db(root, db, ctx);
+        app.start_scan();
+        app
+    }
+
+    /// Test-only constructor: an explicit database path and no initial scan, so
+    /// a harness can drive the whole app from a tempdir.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(root: PathBuf, db: PathBuf, ctx: &egui::Context) -> Self {
+        Self::new_with_db(Some(root), db, ctx)
+    }
+
+    fn new_with_db(root: Option<PathBuf>, db: PathBuf, ctx: &egui::Context) -> Self {
         let settings_path = db.with_file_name(SETTINGS_FILE_NAME);
         let LoadedSettings {
             settings,
@@ -951,7 +964,7 @@ impl GuiApp {
                 egui::Theme::Light
             });
         }
-        let mut app = Self {
+        Self {
             root,
             roots,
             root_input,
@@ -1016,9 +1029,7 @@ impl GuiApp {
             compare_pan: HashMap::new(),
             compare_show_diff: false,
             ignored_groups_view: None,
-        };
-        app.start_scan();
-        app
+        }
     }
 
     /// Copies the live UI state back into the settings file, keeping the
@@ -2539,6 +2550,7 @@ impl eframe::App for GuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::kittest::Queryable;
     use videoduplicate::config::TolerancePreset;
     use videoduplicate::pdq::PdqHash;
     use videoduplicate::pdq_scan::{compare_pdq_entries, PdqEntry};
@@ -3204,5 +3216,121 @@ mod tests {
             auto_keepers(&groups, &infos, &QualityCriteria::default(), KeepStrategy::Smallest),
         );
         assert_eq!(keepers.get(&0), Some(&PathBuf::from("a.mp4")));
+    }
+
+    // ---- whole-app flows driven through egui_kittest ----
+
+    /// Generates one short synthetic video with ffmpeg in `dir`.
+    fn generated_video(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "testsrc=size=160x120:rate=10", "-t", "1",
+            ])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg must be installed and on PATH");
+        assert!(status.success(), "ffmpeg failed to generate {name}");
+        path
+    }
+
+    /// The real GuiApp in a headless harness, backed by a tempdir database and
+    /// no initial scan.
+    fn gui_harness(root: PathBuf, db: PathBuf) -> egui_kittest::Harness<'static, GuiApp> {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .allow_missing_glyphs()
+            // The app still has unlabeled inputs (folder fields, some combos):
+            // naming every widget is a separate accessibility pass, not this flow test.
+            .with_accessibility_check(false)
+            .build_eframe(|cc| GuiApp::new_for_test(root, db, &cc.egui_ctx));
+        harness.run_steps(2);
+        harness
+    }
+
+    /// Steps the app until `done`, sleeping so the scan worker can run.
+    fn run_until(
+        harness: &mut egui_kittest::Harness<GuiApp>,
+        mut done: impl FnMut(&GuiApp) -> bool,
+    ) -> bool {
+        for _ in 0..600 {
+            if done(harness.state()) {
+                return true;
+            }
+            harness.step();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        done(harness.state())
+    }
+
+    /// Two byte-identical generated videos in a fresh tempdir.
+    fn two_identical_videos() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        generated_video(&media, "a.mp4");
+        std::fs::copy(media.join("a.mp4"), media.join("b.mp4")).unwrap();
+        (dir, media)
+    }
+
+    #[test]
+    fn flow_scan_then_apply_keep_strategy_selects_all_but_the_keeper() {
+        let (dir, media) = two_identical_videos();
+        let mut harness = gui_harness(media, dir.path().join("cache.db"));
+
+        harness.get_by_label("Scan").click();
+        assert!(
+            run_until(&mut harness, |app| !app.scanning && !app.groups.is_empty()),
+            "the scan did not finish with one group"
+        );
+        harness.run_steps(2);
+
+        harness.get_by_label("Apply").click();
+        harness.run_steps(2);
+
+        let app = harness.state();
+        assert_eq!(app.groups.len(), 1);
+        assert_eq!(app.selected.len(), 1, "all but the keeper is selected");
+        assert!(app.keepers.contains_key(&0), "Apply records the chosen keeper");
+    }
+
+    #[test]
+    fn flow_ignore_group_then_clear_it_from_the_manager() {
+        let (dir, media) = two_identical_videos();
+        let mut harness = gui_harness(media, dir.path().join("cache.db"));
+
+        harness.get_by_label("Scan").click();
+        assert!(
+            run_until(&mut harness, |app| !app.scanning && !app.groups.is_empty()),
+            "the scan did not finish with one group"
+        );
+        harness.run_steps(2);
+
+        harness.get_by_label("⋯").click();
+        harness.run_steps(2);
+        harness.get_by_label("Not a duplicate").click();
+        assert!(
+            run_until(&mut harness, |app| !app.scanning && app.groups.is_empty()),
+            "the ignored group must be filtered out after the rescan"
+        );
+
+        harness.get_by_label("Settings").click();
+        harness.run_steps(2);
+        // The manager sits below the 440px settings scroll area: filter the
+        // settings to its row so the button is on screen, then click it.
+        harness.state_mut().settings_search = "Ignored groups".to_string();
+        harness.run_steps(2);
+        harness.get_by_label("Clear all").click();
+        let came_back =
+            run_until(&mut harness, |app| !app.scanning && !app.groups.is_empty());
+        assert!(
+            came_back,
+            "the group must come back after clearing the ignore list (status: {}, scanning: {}, groups: {}, manager: {:?})",
+            harness.state().status,
+            harness.state().scanning,
+            harness.state().groups.len(),
+            harness.state().ignored_groups_view,
+        );
     }
 }
