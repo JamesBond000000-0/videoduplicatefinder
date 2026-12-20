@@ -138,7 +138,7 @@ fn embed_ai_embeddings(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: videoduplicate <exact|scan|compare|find|music|names|dirs|lint> <folder> [more folders: find, scan] [options]\n\
+        "usage: videoduplicate <exact|scan|compare|find|music|names|dirs|lint|eval> <folder> [more folders: find, scan] [options]\n\
          \n\
          commands:\n\
            exact    byte-identical duplicates only\n\
@@ -149,6 +149,7 @@ fn usage() -> ! {
            names    fuzzy file-name duplicates (name similarity + size tolerance)\n\
            dirs     duplicate folder trees (bottom-up digest of every file)\n\
            lint     filesystem hygiene: broken symlinks, empty files/dirs, non-stripped binaries, bad uid/gid\n\
+           eval     score a saved JSON report against ground-truth groups\n\
          \n\
          options:\n\
            --all-files        exact mode: compare every file, not only videos\n\
@@ -174,6 +175,8 @@ fn usage() -> ! {
            --report-json <path>  write the results as a JSON report\n\
            --report-csv <path>   write the near-duplicate groups as a CSV report\n\
            --report <path>       write the results as a report\n\
+           --truth <path>        eval: ground-truth groups (JSON array of path arrays)\n\
+           --k <n>               eval: nDCG cutoff (default: 10)\n\
            --format <name>       report format: text, json, csv, fdupes, summary (default: text)\n\
            --exclude <pattern>   drop matching paths (gitignore-style, repeatable)\n\
            --include <pattern>   keep only matching files (gitignore-style, repeatable)\n\
@@ -196,6 +199,7 @@ fn usage() -> ! {
            --originals <folder>  folder of original copies to protect (repeatable)\n\
          \n\
          videoduplicate show-session <file.json>   print a saved session\n\
+         videoduplicate eval <report.json> --truth <truth.json> [--k <n>]   score a report\n\
          videoduplicate apply <report.json> <quarantine|trash|delete|move-to:<dir>> [--apply]   act on a saved report (default: dry run)\n\
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
          videoduplicate music <folder> [--content] [--percent N]   duplicates among music files\n\
@@ -238,6 +242,8 @@ fn main() -> ExitCode {
     let mut report_json: Option<PathBuf> = None;
     let mut report_csv: Option<PathBuf> = None;
     let mut report: Option<PathBuf> = None;
+    let mut truth: Option<PathBuf> = None;
+    let mut ndcg_k: Option<usize> = None;
     let mut report_format = ReportFormat::Text;
     let mut json = false;
     let mut limit: Option<usize> = None;
@@ -298,6 +304,14 @@ fn main() -> ExitCode {
             "--report-json" => report_json = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report-csv" => report_csv = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report" => report = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "--truth" => truth = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "--k" => {
+                ndcg_k = Some(
+                    args.next()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or_else(|| usage()),
+                )
+            }
             "--format" => {
                 let value = args.next().unwrap_or_else(|| usage());
                 report_format = ReportFormat::parse(&value).unwrap_or_else(|| {
@@ -622,6 +636,46 @@ fn main() -> ExitCode {
             if !outcome.failed.is_empty() {
                 return ExitCode::FAILURE;
             }
+            ExitCode::SUCCESS
+        }
+        "eval" => {
+            let truth_path = match truth {
+                Some(path) => path,
+                None => {
+                    eprintln!("eval needs --truth <truth.json>");
+                    usage();
+                }
+            };
+            let saved = match ReportData::read_json(&root) {
+                Ok(saved) => saved,
+                Err(err) => {
+                    eprintln!("Cannot read report {}: {err}", root.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let truth_text = match std::fs::read_to_string(&truth_path) {
+                Ok(text) => text,
+                Err(err) => {
+                    eprintln!("Cannot read truth {}: {err}", truth_path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let truth = match videoduplicate::eval::parse_truth(&truth_text) {
+                Ok(truth) => truth,
+                Err(err) => {
+                    eprintln!("Cannot parse truth {}: {err}", truth_path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let k = ndcg_k.unwrap_or(10);
+            let scores = videoduplicate::eval::evaluate(&saved.near_groups(), &truth, k);
+            println!(
+                "groups detected: {}, truth: {}",
+                scores.detected_groups, scores.truth_groups
+            );
+            println!("Jaccard: {:.3}", scores.jaccard);
+            println!("AP: {:.3}", scores.average_precision);
+            println!("nDCG@{k}: {:.3}", scores.ndcg_at_k);
             ExitCode::SUCCESS
         }
         "show-session" => {

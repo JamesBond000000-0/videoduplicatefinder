@@ -11,6 +11,31 @@ use crate::scan::NearDuplicateGroup;
 /// divided by the number of relevant items. Returns `0.0` when the list is
 /// empty or contains no relevant item.
 pub fn average_precision(ranked_relevant: &[bool]) -> f32 {
+    let (precision_sum, relevant) = precision_sum(ranked_relevant);
+    if relevant == 0 {
+        0.0
+    } else {
+        (precision_sum / relevant as f64) as f32
+    }
+}
+
+/// Average precision when the number of relevant items is known up front.
+///
+/// Like [`average_precision`], but the precision sum is divided by
+/// `total_relevant` instead of the number of relevant items found, so truth
+/// groups that were never detected lower the score. Returns `0.0` when
+/// `total_relevant` is zero.
+pub fn average_precision_at(ranked_relevant: &[bool], total_relevant: usize) -> f32 {
+    let (precision_sum, _) = precision_sum(ranked_relevant);
+    if total_relevant == 0 {
+        0.0
+    } else {
+        (precision_sum / total_relevant as f64) as f32
+    }
+}
+
+/// Sum of the precision at each relevant rank, plus the relevant count.
+fn precision_sum(ranked_relevant: &[bool]) -> (f64, usize) {
     let mut relevant = 0usize;
     let mut precision_sum = 0.0f64;
     for (index, is_relevant) in ranked_relevant.iter().enumerate() {
@@ -19,11 +44,7 @@ pub fn average_precision(ranked_relevant: &[bool]) -> f32 {
             precision_sum += relevant as f64 / (index + 1) as f64;
         }
     }
-    if relevant == 0 {
-        0.0
-    } else {
-        (precision_sum / relevant as f64) as f32
-    }
+    (precision_sum, relevant)
 }
 
 /// Normalized discounted cumulative gain of a graded relevance ranking at `k`.
@@ -51,6 +72,20 @@ fn discounted_gain(relevance: impl Iterator<Item = u32>, k: usize) -> f64 {
         .sum()
 }
 
+/// Normalized discounted cumulative gain at `k` against the full truth.
+///
+/// The ideal ranking is the `min(k, total_relevant)` best possible items, each
+/// with grade 1. Returns `0.0` when the ideal gain is zero.
+pub fn ndcg_at_k_ideal(ranked_relevance: &[u32], k: usize, total_relevant: usize) -> f32 {
+    let dcg = discounted_gain(ranked_relevance.iter().copied(), k);
+    let idcg = discounted_gain(std::iter::repeat_n(1, k.min(total_relevant)), k);
+    if idcg == 0.0 {
+        0.0
+    } else {
+        (dcg / idcg) as f32
+    }
+}
+
 /// Jaccard similarity of two sets of duplicate groups.
 ///
 /// Only groups that are exactly equal count as intersecting. Returns `0.0`
@@ -71,6 +106,59 @@ pub fn group_set(groups: &[NearDuplicateGroup]) -> BTreeSet<BTreeSet<PathBuf>> {
         .iter()
         .map(|group| group.paths.iter().cloned().collect())
         .collect()
+}
+
+/// Every metric of one evaluation run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EvalScores {
+    pub jaccard: f32,
+    pub average_precision: f32,
+    pub ndcg_at_k: f32,
+    pub detected_groups: usize,
+    pub truth_groups: usize,
+}
+
+/// Scores detected groups against truth groups.
+///
+/// Detected groups are ranked by `difference` ascending (ties by paths). A
+/// detected group is relevant only when it exactly equals a truth group; its
+/// grade is 1 or 0. `k` is the nDCG cutoff.
+pub fn evaluate(
+    detected: &[NearDuplicateGroup],
+    truth: &BTreeSet<BTreeSet<PathBuf>>,
+    k: usize,
+) -> EvalScores {
+    let mut ranked: Vec<&NearDuplicateGroup> = detected.iter().collect();
+    ranked.sort_by(|a, b| {
+        a.difference
+            .total_cmp(&b.difference)
+            .then_with(|| a.paths.cmp(&b.paths))
+    });
+    let relevances: Vec<bool> = ranked
+        .iter()
+        .map(|group| truth.contains(&group.paths.iter().cloned().collect::<BTreeSet<PathBuf>>()))
+        .collect();
+    let grades: Vec<u32> = relevances
+        .iter()
+        .map(|relevant| u32::from(*relevant))
+        .collect();
+    EvalScores {
+        jaccard: jaccard(&group_set(detected), truth),
+        average_precision: average_precision_at(&relevances, truth.len()),
+        ndcg_at_k: ndcg_at_k_ideal(&grades, k, truth.len()),
+        detected_groups: detected.len(),
+        truth_groups: truth.len(),
+    }
+}
+
+/// Parses ground truth from a JSON array of path arrays, one inner array per
+/// duplicate group. Duplicate paths inside a group collapse into a set.
+pub fn parse_truth(json: &str) -> Result<BTreeSet<BTreeSet<PathBuf>>, serde_json::Error> {
+    let groups: Vec<Vec<PathBuf>> = serde_json::from_str(json)?;
+    Ok(groups
+        .into_iter()
+        .map(|group| group.into_iter().collect())
+        .collect())
 }
 
 #[cfg(test)]
@@ -99,6 +187,61 @@ mod tests {
         let b = a.clone();
         assert_eq!(jaccard(&a, &b), 1.0);
         assert_eq!(jaccard(&a, &BTreeSet::new()), 0.0);
+    }
+
+    #[test]
+    fn ap_counts_truth_groups_that_were_never_detected() {
+        assert!((average_precision_at(&[true], 2) - 0.5).abs() < 1e-6);
+        assert_eq!(average_precision_at(&[], 0), 0.0);
+    }
+
+    #[test]
+    fn ndcg_uses_the_full_truth_for_the_ideal_ranking() {
+        assert!((ndcg_at_k_ideal(&[1], 10, 1) - 1.0).abs() < 1e-6);
+        assert!(ndcg_at_k_ideal(&[1], 10, 2) < 0.7);
+    }
+
+    #[test]
+    fn truth_parses_as_sets_of_paths() {
+        let truth = parse_truth(r#"[["b.mp4","a.mp4"],["c.mp4"]]"#).unwrap();
+        assert_eq!(truth.len(), 2);
+        assert!(truth.contains(&BTreeSet::from([
+            PathBuf::from("a.mp4"),
+            PathBuf::from("b.mp4")
+        ])));
+        assert!(parse_truth("not json").is_err());
+    }
+
+    #[test]
+    fn evaluate_counts_only_exact_group_matches_as_relevant() {
+        let groups = [
+            NearDuplicateGroup {
+                paths: vec![PathBuf::from("c"), PathBuf::from("d")],
+                difference: 0.5,
+            },
+            NearDuplicateGroup {
+                paths: vec![PathBuf::from("b"), PathBuf::from("a")],
+                difference: 0.1,
+            },
+            NearDuplicateGroup {
+                paths: vec![PathBuf::from("e")],
+                difference: 0.2,
+            },
+        ];
+        let truth: BTreeSet<BTreeSet<PathBuf>> = [
+            BTreeSet::from([PathBuf::from("a"), PathBuf::from("b")]),
+            BTreeSet::from([PathBuf::from("x")]),
+        ]
+        .into();
+
+        let scores = evaluate(&groups, &truth, 10);
+
+        assert_eq!(scores.detected_groups, 3);
+        assert_eq!(scores.truth_groups, 2);
+        // Best-difference group {a,b} is the only exact match, at rank 1,
+        // but the truth has 2 groups: AP = (1/1) / 2.
+        assert!((scores.average_precision - 0.5).abs() < 1e-6);
+        assert_eq!(scores.jaccard, jaccard(&group_set(&groups), &truth));
     }
 
     #[test]
