@@ -218,8 +218,17 @@ fn create_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
 /// reclaiming the duplicate's disk space while keeping its path usable.
 ///
 /// Unlike a link, a reflink never shares later writes: each path keeps its own
-/// copy-on-write view. On filesystems without reflink support (or platforms
-/// without a clone primitive) this fails and changes nothing.
+/// copy-on-write view. On success the duplicate is trimmed to the keeper's
+/// length. If the clone succeeded but that trim fails, the returned error says
+/// so: the duplicate then holds the cloned data with a stale tail, not its
+/// unchanged original.
+///
+/// On filesystems without reflink support (or platforms without a clone
+/// primitive) this fails before touching the duplicate.
+///
+/// Windows block cloning is limited: the extents must be cluster-aligned, the
+/// source must stay under 4 GiB and the destination must already be at least
+/// as large as the source.
 pub fn reflink_replace(keeper: &Path, duplicate: &Path) -> std::io::Result<()> {
     let keeper = keeper.canonicalize()?;
     let duplicate = duplicate.canonicalize()?;
@@ -227,11 +236,30 @@ pub fn reflink_replace(keeper: &Path, duplicate: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     let source = std::fs::File::open(&keeper)?;
+    let keeper_len = source.metadata()?.len();
     let target = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&duplicate)?;
-    reflink_file(&source, &target)
+    reflink_file(&source, &target)?;
+    trim_reflink_tail(&target, keeper_len)
+}
+
+/// Trims a successful clone to the keeper's length: neither FICLONE nor block
+/// cloning shrinks a larger destination on its own. The error says the clone
+/// already succeeded, because the duplicate is no longer untouched by then.
+fn trim_reflink_tail(target: &std::fs::File, keeper_len: u64) -> std::io::Result<()> {
+    if target.metadata()?.len() <= keeper_len {
+        return Ok(());
+    }
+    target.set_len(keeper_len).map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!(
+                "the clone succeeded but the duplicate's tail could not be trimmed to {keeper_len} bytes: {err}"
+            ),
+        )
+    })
 }
 
 /// Clones `source`'s data into `target` (already opened for reading and
@@ -298,6 +326,8 @@ fn reflink_file(source: &std::fs::File, target: &std::fs::File) -> std::io::Resu
         byte_count,
     };
     let mut returned = 0u32;
+    // A failed call is all-or-nothing: the duplicate keeps its content.
+    // shortcut: Windows block cloning needs cluster-aligned offsets, <4 GiB and a destination at least as large as the source; upgrade when ReFS becomes a target
     // SAFETY: `data` outlives the call, its handle is a live source handle and
     // the target handle was opened with read and write access.
     let ok = unsafe {
@@ -315,9 +345,6 @@ fn reflink_file(source: &std::fs::File, target: &std::fs::File) -> std::io::Resu
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // The extent copy covers only the source range: drop any tail the target
-    // had beyond it (after success, so a failure never touches the target).
-    target.set_len(source_len)?;
     Ok(())
 }
 
@@ -700,6 +727,26 @@ mod tests {
             }
         }
         assert_eq!(std::fs::read(&keeper).unwrap(), b"keeper-data");
+    }
+
+    #[test]
+    fn trim_reflink_tail_shrinks_a_longer_clone_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clone.mp4");
+        fs::write(&path, b"0123456789").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+
+        trim_reflink_tail(&file, 4).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"0123");
+
+        // A destination shorter than the keeper is left alone: growing it is
+        // the clone's job, not the trim's.
+        trim_reflink_tail(&file, 100).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"0123");
     }
 
     #[test]

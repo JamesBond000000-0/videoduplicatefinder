@@ -742,6 +742,12 @@ fn link_allowed(keeper: &Path, member: &Path, originals: &[PathBuf], force: bool
     force || !(is_under_any(keeper, originals) || is_under_any(member, originals))
 }
 
+/// A reflink only writes the member's data: the keeper is just the clone
+/// source, so only the member's originals state is protected.
+fn reflink_allowed(member: &Path, originals: &[PathBuf]) -> bool {
+    !is_under_any(member, originals)
+}
+
 /// Roots typed into the folder field: `;`-separated, trimmed, empty parts
 /// dropped.
 pub(crate) fn split_roots(input: &str) -> Vec<PathBuf> {
@@ -1646,11 +1652,15 @@ impl GuiApp {
             member,
         } = request;
         let force = kind == LinkKind::Hardlink && self.config.force_hardlink;
-        // A reflink is copy-on-write: the paths stop sharing writes, so an
-        // originals folder is never at risk.
-        if kind != LinkKind::Reflink
-            && !link_allowed(&keeper, &member, &self.config.originals_folders, force)
-        {
+        // A reflink only writes the member: the keeper side may be inside an
+        // originals folder (it is only read), but the member must never lose
+        // its original content.
+        let allowed = if kind == LinkKind::Reflink {
+            reflink_allowed(&member, &self.config.originals_folders)
+        } else {
+            link_allowed(&keeper, &member, &self.config.originals_folders, force)
+        };
+        if !allowed {
             let hint = if kind == LinkKind::Hardlink {
                 " Enable force hardlink to override."
             } else {
@@ -1681,8 +1691,15 @@ impl GuiApp {
                 );
             }
             Err(err) => {
+                // A reflink can fail after it already changed the duplicate
+                // (a failed tail trim), so it must not claim nothing changed.
+                let suffix = if kind == LinkKind::Reflink {
+                    ""
+                } else {
+                    " Nothing was changed."
+                };
                 self.status = format!(
-                    "Replace with {} failed for {}: {err}. Nothing was changed.",
+                    "Replace with {} failed for {}: {err}.{suffix}",
                     kind.label(),
                     member.display()
                 );
@@ -2670,6 +2687,15 @@ mod tests {
             &originals,
             true
         ));
+    }
+
+    #[test]
+    fn reflink_guard_refuses_originals_members_only() {
+        let originals = [PathBuf::from("backup")];
+        // The member's own content is replaced: an originals member is refused.
+        assert!(!reflink_allowed(Path::new("backup/a.mp4"), &originals));
+        // The keeper is only the clone source, so its folder does not matter.
+        assert!(reflink_allowed(Path::new("work/a.mp4"), &originals));
     }
 
     #[test]
