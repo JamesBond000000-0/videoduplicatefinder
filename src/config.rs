@@ -209,6 +209,12 @@ pub struct Config {
     /// Only group pairs whose modification times differ by at most this many
     /// milliseconds; unreadable files impose no constraint.
     pub pair_mtime_window_millis: Option<i64>,
+    /// Only group pairs with the same width and height; unknown dimensions
+    /// impose no constraint.
+    pub pair_same_dimensions: bool,
+    /// Only group pairs captured on the same UTC day (EXIF date or container
+    /// creation time); unknown capture dates impose no constraint.
+    pub pair_same_capture_date: bool,
     /// Stay on the root's file system (device on Unix, drive on Windows).
     pub one_file_system: bool,
     /// Keep files modified at or after this time (ms since the Unix epoch).
@@ -304,6 +310,8 @@ impl Default for Config {
             pair_different_name: false,
             pair_same_dirname: false,
             pair_mtime_window_millis: None,
+            pair_same_dimensions: false,
+            pair_same_capture_date: false,
             one_file_system: false,
             modified_after_millis: None,
             modified_before_millis: None,

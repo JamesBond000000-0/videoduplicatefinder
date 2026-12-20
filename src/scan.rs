@@ -551,6 +551,33 @@ pub fn pair_matches_constraints(a: &Path, b: &Path, config: &Config) -> bool {
     true
 }
 
+/// Entry-level companion of [`pair_matches_constraints`]: whether a pair of
+/// scanned entries satisfies the configured resolution and capture-date
+/// constraints. Each check only applies when both entries know the value, so
+/// unknown metadata never excludes a pair.
+///
+/// The PDQ pipeline does not use this: [`PdqEntry`](crate::pdq_scan::PdqEntry)
+/// carries no resolution or capture date.
+pub fn entry_pair_matches(a: &ScannedEntry, b: &ScannedEntry, config: &Config) -> bool {
+    if config.pair_same_dimensions {
+        if let (Some(a_width), Some(a_height), Some(b_width), Some(b_height)) =
+            (a.width, a.height, b.width, b.height)
+        {
+            if (a_width, a_height) != (b_width, b_height) {
+                return false;
+            }
+        }
+    }
+    if config.pair_same_capture_date {
+        if let (Some(a_time), Some(b_time)) = (a.captured_millis, b.captured_millis) {
+            if a_time.div_euclid(86_400_000) != b_time.div_euclid(86_400_000) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Case-insensitive path comparison on Windows, exact elsewhere.
 fn same_path_text(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
@@ -1541,6 +1568,9 @@ pub fn compare_entries_with_ai(
             if !pair_allowed(&a.path, &b.path) {
                 continue;
             }
+            if !entry_pair_matches(a, b, config) {
+                continue;
+            }
             if a.kind == EntryKind::Video && !duration_matches(a.duration, b.duration, config) {
                 continue;
             }
@@ -1561,6 +1591,9 @@ pub fn compare_entries_with_ai(
                 for j in i + 1..usable.len() {
                     let (a, b) = (usable[i], usable[j]);
                     if a.kind != b.kind || !pair_allowed(&a.path, &b.path) {
+                        continue;
+                    }
+                    if !entry_pair_matches(a, b, config) {
                         continue;
                     }
                     let (Some(embeddings_a), Some(embeddings_b)) =
@@ -1763,8 +1796,15 @@ pub fn against_db_groups_with_stats(
         combined.push(candidate.entry);
     }
 
+    let entry_by_path: HashMap<&Path, &ScannedEntry> =
+        combined.iter().map(|entry| (entry.path.as_path(), entry)).collect();
     let groups = compare_entries_with(&combined, config, |a, b| {
-        (new_paths.contains(a) || new_paths.contains(b)) && pair_allowed(a, b)
+        (new_paths.contains(a) || new_paths.contains(b))
+            && pair_allowed(a, b)
+            && match (entry_by_path.get(a), entry_by_path.get(b)) {
+                (Some(a), Some(b)) => entry_pair_matches(a, b, config),
+                _ => true,
+            }
     });
     let groups = groups
         .into_iter()
@@ -2607,6 +2647,15 @@ mod tests {
     }
 
     #[test]
+    fn compare_dimension_constraint_excludes_pairs() {
+        let hd = ScannedEntry { width: Some(1920), height: Some(1080), ..entry("a.mp4", 10.0, 128) };
+        let sd = ScannedEntry { width: Some(1280), height: Some(720), ..entry("b.mp4", 10.0, 128) };
+        let config = Config { pair_same_dimensions: true, ..Config::default() };
+        assert!(compare_entries(&[hd.clone(), sd.clone()], &config).is_empty());
+        assert_eq!(compare_entries(&[hd, sd], &Config::default()).len(), 1);
+    }
+
+    #[test]
     fn against_db_groups_a_new_file_with_a_cached_twin() {
         let (dir, mut cache) = temp_cache();
         let media = dir.path().join("media");
@@ -3144,6 +3193,28 @@ mod tests {
         assert!(!pair_matches_constraints(&a, &b, &Config { pair_mtime_window_millis: Some(60_000), ..Config::default() }));
         // ...and unreadable files impose no mtime constraint.
         assert!(pair_matches_constraints(&a, &dir.path().join("missing.mp4"), &Config { pair_mtime_window_millis: Some(0), ..Config::default() }));
+    }
+
+    #[test]
+    fn entry_pair_constraints_skip_known_mismatches_only() {
+        let base = entry("a.mp4", 10.0, 0);
+        let hd = ScannedEntry { width: Some(1920), height: Some(1080), ..base.clone() };
+        let sd = ScannedEntry { width: Some(1280), height: Some(720), ..base.clone() };
+        let unknown = ScannedEntry { width: None, height: None, ..base.clone() };
+        let config = Config { pair_same_dimensions: true, ..Config::default() };
+        assert!(entry_pair_matches(&hd, &hd, &config));
+        assert!(!entry_pair_matches(&hd, &sd, &config));
+        assert!(entry_pair_matches(&hd, &unknown, &config), "unknown dimensions impose no constraint");
+        assert!(entry_pair_matches(&hd, &sd, &Config::default()), "off by default");
+
+        let day = 86_400_000i64;
+        let monday = ScannedEntry { captured_millis: Some(2 * day + 1000), ..base.clone() };
+        let monday_later = ScannedEntry { captured_millis: Some(2 * day + 5000), ..base.clone() };
+        let tuesday = ScannedEntry { captured_millis: Some(3 * day + 1000), ..base.clone() };
+        let dated = Config { pair_same_capture_date: true, ..Config::default() };
+        assert!(entry_pair_matches(&monday, &monday_later, &dated));
+        assert!(!entry_pair_matches(&monday, &tuesday, &dated));
+        assert!(entry_pair_matches(&monday, &unknown, &dated));
     }
 
     #[test]

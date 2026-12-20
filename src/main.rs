@@ -426,6 +426,8 @@ fn usage() -> ! {
            --different-name   only group pairs with different file names\n\
            --same-dirname     only group pairs from the same folder\n\
            --mtime-window <seconds>  only group pairs modified within this many seconds\n\
+           --require-same-dimensions  only group pairs with the same width and height\n\
+           --same-capture-date  only group pairs captured on the same day\n\
            --one-file-system  stay on the root's file system\n\
            --stamp <file>     incremental scan: keep files newer than the stamp file, then update it\n\
            --modified-after <YYYY-MM-DD>   keep files modified on or after that UTC date\n\
@@ -642,6 +644,8 @@ fn main() -> ExitCode {
                 });
                 config.pair_mtime_window_millis = Some(seconds.max(0).saturating_mul(1000));
             }
+            "--require-same-dimensions" => config.pair_same_dimensions = true,
+            "--same-capture-date" => config.pair_same_capture_date = true,
             "--one-file-system" => config.one_file_system = true,
             "--skip-readonly" => config.skip_readonly = true,
             "--allowed-uids" => {
