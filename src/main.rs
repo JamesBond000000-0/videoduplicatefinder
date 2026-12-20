@@ -386,6 +386,9 @@ fn usage() -> ! {
            --paranoid         byte-compare files that share a hash before grouping\n\
            --same-permissions exact mode: only group files with equal permissions\n\
            --hash <name>      hash algorithm for exact mode and the hash command: blake3 or sha256 (default: blake3)\n\
+           --prehash-bytes <n>  exact mode: bytes hashed from each end by the first stage (default: 4096)\n\
+           --midhash-bytes <n>  exact mode: bytes hashed from the start by the middle stage (default: 65536)\n\
+           --skip-content-hash  exact mode: trust the staged hashes and skip the full content hash (dangerous)\n\
            --db <path>        cache database (default: videoduplicate.db)\n\
            --percent <n>      similarity threshold (default: 96; music: tag threshold, default 85)\n\
            --thumbnails <n>   samples per video (default: 1)\n\
@@ -570,6 +573,19 @@ fn main() -> ExitCode {
                     }
                 };
             }
+            "--prehash-bytes" => {
+                config.prehash_bytes = args
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or_else(|| usage())
+            }
+            "--midhash-bytes" => {
+                config.midhash_bytes = args
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or_else(|| usage())
+            }
+            "--skip-content-hash" => config.skip_content_hash = true,
             "--report-json" => report_json = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report-csv" => report_csv = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report" => report = Some(args.next().unwrap_or_else(|| usage()).into()),
@@ -798,6 +814,11 @@ fn main() -> ExitCode {
             ExitCode::from(equal_code(&root, &other))
         }
         "exact" => {
+            if config.skip_content_hash {
+                eprintln!(
+                    "warning: --skip-content-hash trusts the staged hashes; groups may not be byte-identical"
+                );
+            }
             let groups = match find_duplicates_with(&root, &config) {
                 Ok(groups) => groups,
                 Err(err) => {

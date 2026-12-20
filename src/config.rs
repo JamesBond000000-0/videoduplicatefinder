@@ -269,6 +269,13 @@ pub struct Config {
     pub same_permissions: bool,
     /// Hash algorithm used by exact mode and the `hash` command.
     pub exact_hash: HashKind,
+    /// Bytes hashed from each end by exact mode's first stage (default 4096).
+    pub prehash_bytes: u64,
+    /// Bytes hashed from the start by exact mode's middle stage (default 65536).
+    pub midhash_bytes: u64,
+    /// Trust the staged hashes and skip the full content hash (dangerous:
+    /// same-size files can be grouped without being byte-identical).
+    pub skip_content_hash: bool,
     /// Fully decode every scanned file to detect broken media (explicit cost).
     pub verify_media_decode: bool,
     /// Worker threads the scan may use; the storage device can lower it.
@@ -349,6 +356,9 @@ impl Default for Config {
             paranoid: false,
             same_permissions: false,
             exact_hash: HashKind::Blake3,
+            prehash_bytes: 4096,
+            midhash_bytes: 64 * 1024,
+            skip_content_hash: false,
             verify_media_decode: false,
             scan_threads: 4,
         }

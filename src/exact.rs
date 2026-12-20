@@ -178,40 +178,46 @@ fn split_by_permissions(paths: Vec<PathBuf>) -> Vec<Vec<PathBuf>> {
     by_key.into_values().collect()
 }
 
-const PREHASH_CHUNK: u64 = 4096;
-const MIDHASH_CHUNK: u64 = 64 * 1024;
+/// Hashes exactly `length` bytes from the file's current position through a
+/// fixed buffer, so a huge configured stage size never allocates it up front.
+fn hash_region(file: &mut File, hasher: &mut blake3::Hasher, length: u64) -> std::io::Result<()> {
+    let mut remaining = length;
+    let mut buffer = [0u8; COMPARE_CHUNK];
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..want])?;
+        hasher.update(&buffer[..want]);
+        remaining -= want as u64;
+    }
+    Ok(())
+}
 
-/// Cheap prefilter: blake3 over the first and last 4 KiB. `None` for files
-/// small enough that a full read costs nothing.
-fn prehash_file(path: &Path) -> std::io::Result<Option<[u8; 32]>> {
+/// Cheap prefilter: blake3 over the first and last `chunk` bytes. `None` for
+/// files small enough that a full read costs nothing.
+fn prehash_file(path: &Path, chunk: u64) -> std::io::Result<Option<[u8; 32]>> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
-    if size <= 2 * PREHASH_CHUNK {
+    // Saturating: a huge configured chunk must not overflow this comparison.
+    if size <= chunk.saturating_mul(2) {
         return Ok(None);
     }
     let mut hasher = blake3::Hasher::new();
-    let mut head = [0u8; PREHASH_CHUNK as usize];
-    file.read_exact(&mut head)?;
-    hasher.update(&head);
-    file.seek(SeekFrom::End(-(PREHASH_CHUNK as i64)))?;
-    let mut tail = [0u8; PREHASH_CHUNK as usize];
-    file.read_exact(&mut tail)?;
-    hasher.update(&tail);
+    hash_region(&mut file, &mut hasher, chunk)?;
+    file.seek(SeekFrom::End(-(chunk as i64)))?;
+    hash_region(&mut file, &mut hasher, chunk)?;
     Ok(Some(hasher.finalize().into()))
 }
 
-/// Second prefilter stage: hash of the first 64 KiB. `None` for files small
-/// enough that reading the rest is cheap anyway.
-fn midhash_file(path: &Path) -> std::io::Result<Option<[u8; 32]>> {
+/// Second prefilter stage: hash of the first `chunk` bytes. `None` for files
+/// small enough that reading the rest is cheap anyway.
+fn midhash_file(path: &Path, chunk: u64) -> std::io::Result<Option<[u8; 32]>> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
-    if size <= MIDHASH_CHUNK {
+    if size <= chunk {
         return Ok(None);
     }
-    let mut buffer = vec![0u8; MIDHASH_CHUNK as usize];
-    file.read_exact(&mut buffer)?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&buffer);
+    hash_region(&mut file, &mut hasher, chunk)?;
     Ok(Some(hasher.finalize().into()))
 }
 
@@ -252,6 +258,9 @@ pub fn find_duplicates_with(root: &Path, config: &Config) -> std::io::Result<Vec
         }
     }
 
+    let prehash_chunk = config.prehash_bytes.max(1);
+    let midhash_chunk = config.midhash_bytes.max(1);
+
     let mut groups = Vec::new();
     for paths in by_size.into_values() {
         if paths.len() < 2 {
@@ -259,19 +268,39 @@ pub fn find_duplicates_with(root: &Path, config: &Config) -> std::io::Result<Vec
         }
         // Second prefilter: head+tail hash, so huge non-duplicates are never
         // read in full. Unreadable files are skipped like a failed full hash.
-        for candidates in group_by_key(paths, prehash_file).into_values() {
+        for (prehash_key, candidates) in
+            group_by_key(paths, |path| prehash_file(path, prehash_chunk))
+        {
             if candidates.len() < 2 {
                 continue;
             }
-            // Third stage: first 64 KiB before reading the whole file.
-            for candidates in group_by_key(candidates, midhash_file).into_values() {
+            // Third stage: the first `midhash_bytes` before reading the whole file.
+            for (midhash_key, candidates) in
+                group_by_key(candidates, |path| midhash_file(path, midhash_chunk))
+            {
                 if candidates.len() < 2 {
                     continue;
                 }
                 let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
-                for path in candidates {
-                    if let Ok(hash) = hash_file_with(&path, config.exact_hash) {
-                        by_hash.entry(hash).or_default().push(path);
+                if config.skip_content_hash {
+                    // Explicitly dangerous: the identity comes from the staged
+                    // hashes only, so same-size files can group without being
+                    // byte-identical. The hex keeps `&hash[..12]` callers safe.
+                    let size = candidates
+                        .first()
+                        .and_then(|path| path.metadata().ok())
+                        .map(|meta| meta.len())
+                        .unwrap_or_default();
+                    let stage_hex = midhash_key
+                        .or(prehash_key)
+                        .map(|key| blake3::Hash::from(key).to_hex().to_string())
+                        .unwrap_or_else(|| "0".repeat(64));
+                    by_hash.insert(format!("{size}-{stage_hex}"), candidates);
+                } else {
+                    for path in candidates {
+                        if let Ok(hash) = hash_file_with(&path, config.exact_hash) {
+                            by_hash.entry(hash).or_default().push(path);
+                        }
                     }
                 }
                 for (hash, files) in by_hash {
@@ -450,6 +479,29 @@ mod tests {
         let groups = find_duplicates_with(dir.path(), &config).unwrap();
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].files.len(), 2);
+    }
+
+    #[test]
+    fn stage_sizes_change_where_files_split() {
+        let dir = tempfile::tempdir().unwrap();
+        // Same first and last byte, different second byte: only the 64 KiB stage
+        // (or the full hash) can separate them.
+        std::fs::write(dir.path().join("a.mp4"), b"aXc").unwrap();
+        std::fs::write(dir.path().join("b.mp4"), b"aYc").unwrap();
+        let config = Config { prehash_bytes: 1, midhash_bytes: 2, ..Config::default() };
+        let groups = find_duplicates_with(dir.path(), &config).unwrap();
+        assert!(groups.is_empty());
+
+        // Skipping the full hash trusts the stages, so the difference must sit
+        // beyond the midhash window (the prehash only sees head and tail).
+        std::fs::write(dir.path().join("c.mp4"), b"abXcd").unwrap();
+        std::fs::write(dir.path().join("d.mp4"), b"abYcd").unwrap();
+        let skipping = Config { skip_content_hash: true, ..config };
+        let groups = find_duplicates_with(dir.path(), &skipping).unwrap();
+        assert_eq!(groups.len(), 1, "skipping the full hash trusts the stages");
+        assert_eq!(groups[0].files.len(), 2);
+        assert!(groups[0].hash.starts_with("5-"));
+        assert!(groups[0].hash.len() >= 12);
     }
 
     #[test]
