@@ -21,11 +21,20 @@ pub fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Copies `from` to `to` and flushes the copy to disk before returning. The
-/// source is left in place.
+/// source is left in place. The source's permissions are applied after the
+/// data is written: copying them first (as `fs::copy` does) would make a
+/// read-only source produce a read-only destination that cannot be synced.
 pub fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::copy(from, to)?;
-    // Open with write access: on Windows, syncing a read-only handle fails.
-    std::fs::OpenOptions::new().write(true).open(to)?.sync_all()
+    let mut source = std::fs::File::open(from)?;
+    let permissions = source.metadata()?.permissions();
+    let mut destination = std::fs::File::create(to)?;
+    let written = std::io::copy(&mut source, &mut destination).and_then(|_| destination.sync_all());
+    drop(destination);
+    let result = written.and_then(|()| std::fs::set_permissions(to, permissions));
+    if result.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    result
 }
 
 fn is_cross_device(err: &std::io::Error) -> bool {
@@ -813,6 +822,29 @@ mod tests {
 
         assert_eq!(fs::read(&to).unwrap(), b"content");
         assert_eq!(fs::read(&from).unwrap(), b"content");
+    }
+
+    #[test]
+    fn copy_file_syncs_and_copies_a_read_only_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("a.mp4");
+        let to = dir.path().join("b.mp4");
+        fs::write(&from, b"content").unwrap();
+        let mut permissions = fs::metadata(&from).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&from, permissions).unwrap();
+
+        copy_file(&from, &to).unwrap();
+
+        assert_eq!(fs::read(&to).unwrap(), b"content");
+        assert!(fs::read(&from).is_ok(), "the source must survive the copy");
+        assert!(fs::metadata(&to).unwrap().permissions().readonly());
+        // Restore write access so the tempdir can clean itself up on Windows.
+        for path in [&from, &to] {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions).unwrap();
+        }
     }
 
     #[test]
