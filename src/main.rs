@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use videoduplicate::actions::{execute, plan, FileAction};
+use videoduplicate::actions::{execute, execute_in_roots, plan, plan_from_report, FileAction};
 use videoduplicate::cache::Cache;
 use videoduplicate::config::{parse_date_millis, Config, FingerprintKind};
 use videoduplicate::exact::find_duplicates_with;
@@ -41,13 +41,17 @@ fn parse_u32_list(value: &str) -> Result<Vec<u32>, String> {
         .collect()
 }
 
-/// Parses the `--action` value. `move-to` is not offered on the command line.
+/// Parses an action word: `quarantine`, `trash`, `delete` or `move-to:<dir>`.
+/// `--action` and the `apply` subcommand share it.
 fn parse_action(value: &str) -> Option<FileAction> {
     match value {
         "quarantine" => Some(FileAction::MoveToQuarantine),
         "trash" => Some(FileAction::Trash),
         "delete" => Some(FileAction::Delete),
-        _ => None,
+        _ => value
+            .strip_prefix("move-to:")
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| FileAction::MoveTo(PathBuf::from(dir))),
     }
 }
 
@@ -165,7 +169,7 @@ fn usage() -> ! {
            --content          music mode: compare audio content as well as tags\n\
            --save-session <path>  write the results as a restorable JSON session\n\
            --keep <n>         report over/under-replicated groups at n copies\n\
-           --action <kind>    act on exact duplicates: quarantine, trash or delete\n\
+           --action <kind>    act on exact duplicates: quarantine, trash, delete or move-to:<dir>\n\
            --apply            run the planned actions (default: dry run)\n\
            --report-json <path>  write the results as a JSON report\n\
            --report-csv <path>   write the near-duplicate groups as a CSV report\n\
@@ -192,6 +196,7 @@ fn usage() -> ! {
            --originals <folder>  folder of original copies to protect (repeatable)\n\
          \n\
          videoduplicate show-session <file.json>   print a saved session\n\
+         videoduplicate apply <report.json> <quarantine|trash|delete|move-to:<dir>> [--apply]   act on a saved report (default: dry run)\n\
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
          videoduplicate music <folder> [--content] [--percent N]   duplicates among music files\n\
          videoduplicate cache <prune|clear|vacuum|tombstone|list|search|ignored|ignored-groups> [--db <path>]   maintain the cache database\n\
@@ -207,14 +212,14 @@ fn usage() -> ! {
 
 /// Roots a command runs on: the positional folders plus the `--files-from`
 /// entries. Only `find` and `scan` take more than one positional folder;
-/// `cache` takes subcommand words as extra positionals. Files-from roots join
-/// them for every command.
+/// `cache` takes subcommand words and `apply` a report plus an action as extra
+/// positionals. Files-from roots join them for every command.
 fn build_roots(
     positionals: &[PathBuf],
     files_from: Vec<PathBuf>,
     command: &str,
 ) -> Result<Vec<PathBuf>, String> {
-    if !matches!(command, "find" | "scan" | "cache") && positionals.len() > 1 {
+    if !matches!(command, "find" | "scan" | "cache" | "apply") && positionals.len() > 1 {
         return Err("only find and scan accept more than one root".to_string());
     }
     Ok(positionals.iter().cloned().chain(files_from).collect())
@@ -426,7 +431,7 @@ fn main() -> ExitCode {
     };
     let root = roots.first().cloned().unwrap_or_else(|| usage());
 
-    if apply && action.is_none() {
+    if apply && action.is_none() && command != "apply" {
         eprintln!("--apply needs --action");
         usage();
     }
@@ -529,6 +534,93 @@ fn main() -> ExitCode {
                 if !report.failed.is_empty() {
                     return ExitCode::FAILURE;
                 }
+            }
+            ExitCode::SUCCESS
+        }
+        "apply" => {
+            let action = match positionals.get(1).and_then(|value| parse_action(&value.to_string_lossy())) {
+                Some(action) => action,
+                None => {
+                    eprintln!(
+                        "apply needs an action: quarantine, trash, delete or move-to:<dir>"
+                    );
+                    usage();
+                }
+            };
+            let saved = match ReportData::read_json(&root) {
+                Ok(saved) => saved,
+                Err(err) => {
+                    eprintln!("Cannot read report {}: {err}", root.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            // Re-verify against the files on disk right now, exactly like the
+            // exact-duplicates flow above.
+            let mut facts: HashMap<PathBuf, (u64, i64)> = HashMap::new();
+            for path in saved.near_groups().iter().flat_map(|group| &group.paths) {
+                match std::fs::metadata(path) {
+                    Ok(meta) => {
+                        facts.insert(path.clone(), (meta.len(), mtime_millis(&meta)));
+                    }
+                    Err(err) => eprintln!("warning: cannot read {}: {err}", path.display()),
+                }
+            }
+            let action_plan = plan_from_report(&saved, action, &facts);
+            if action_plan.actions.is_empty() {
+                println!("Nothing to do.");
+                return ExitCode::SUCCESS;
+            }
+            // Quarantine needs a root per path: the report's roots, else its
+            // single root, else the parent of the first planned path.
+            let mut action_roots: Vec<PathBuf> = saved
+                .roots
+                .iter()
+                .filter(|root| !root.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            if action_roots.is_empty() && !saved.root.is_empty() {
+                action_roots.push(PathBuf::from(&saved.root));
+            }
+            if action_roots.is_empty() {
+                if let Some(parent) = action_plan.actions[0].path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        action_roots.push(parent.to_path_buf());
+                    }
+                }
+            }
+            if apply {
+                println!("\nRunning {} action(s):", action_plan.actions.len());
+            } else {
+                println!("\nPlanned actions (dry run, use --apply to run):");
+            }
+            for planned in &action_plan.actions {
+                println!(
+                    "  {:<10} {}  ({})",
+                    action_label(&planned.action),
+                    planned.path.display(),
+                    format_bytes(planned.size)
+                );
+            }
+            let outcome = execute_in_roots(&action_roots, &action_plan, !apply);
+            for (path, error) in &outcome.failed {
+                eprintln!("failed: {}: {error}", path.display());
+            }
+            if apply {
+                println!(
+                    "\n{} action(s) done, {} failed, {} reclaimed",
+                    outcome.done.len(),
+                    outcome.failed.len(),
+                    format_bytes(outcome.reclaimed_bytes)
+                );
+            } else {
+                println!(
+                    "\nWould reclaim {} across {} file(s)",
+                    format_bytes(action_plan.reclaimed_bytes),
+                    action_plan.actions.len()
+                );
+            }
+            if !outcome.failed.is_empty() {
+                return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
         }
@@ -1176,6 +1268,19 @@ mod tests {
         assert_eq!(parse_u32_list(" 42 ,, 7 ").unwrap(), vec![42, 7]);
         assert_eq!(parse_u32_list("").unwrap(), Vec::<u32>::new());
         assert!(parse_u32_list("1000,x").is_err());
+    }
+
+    #[test]
+    fn action_words_parse_including_move_to() {
+        assert_eq!(parse_action("quarantine"), Some(FileAction::MoveToQuarantine));
+        assert_eq!(parse_action("trash"), Some(FileAction::Trash));
+        assert_eq!(parse_action("delete"), Some(FileAction::Delete));
+        assert_eq!(
+            parse_action("move-to:C:/out"),
+            Some(FileAction::MoveTo(PathBuf::from("C:/out")))
+        );
+        assert_eq!(parse_action("move-to:"), None);
+        assert_eq!(parse_action("nope"), None);
     }
 
     #[test]

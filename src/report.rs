@@ -186,6 +186,24 @@ impl ReportData {
         Ok(report)
     }
 
+    /// Runtime near-duplicate groups for this report: each group's paths are
+    /// sorted ascending and its `difference` is preserved. The saved keepers
+    /// stay on [`ReportData::groups`] (`SessionGroup::keeper`).
+    pub fn near_groups(&self) -> Vec<NearDuplicateGroup> {
+        self.groups
+            .iter()
+            .map(|group| {
+                let mut paths: Vec<PathBuf> =
+                    group.paths.iter().map(PathBuf::from).collect();
+                paths.sort();
+                NearDuplicateGroup {
+                    paths,
+                    difference: group.difference,
+                }
+            })
+            .collect()
+    }
+
     /// Writes the near-duplicate groups as CSV, one row per member. The
     /// `group` column is 1-based; `keeper` marks the member kept for that
     /// group; `size` and `duration` are filled from the matching entry when
@@ -485,6 +503,31 @@ mod tests {
             std::fs::read_to_string(&plain).unwrap(),
             std::fs::read_to_string(&nested).unwrap()
         );
+    }
+
+    #[test]
+    fn near_groups_sorts_paths_and_keeps_differences() {
+        let mut report = captured();
+        report.groups[0].paths = vec!["C:/media/b.png".into(), "C:/media/a,b.mp4".into()];
+        report.groups.push(SessionGroup {
+            paths: vec!["C:/media/z.mp4".into(), "C:/media/y.mp4".into()],
+            difference: 0.5,
+            keeper: Some("C:/media/z.mp4".into()),
+        });
+
+        let groups = report.near_groups();
+
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups[0].paths,
+            vec![PathBuf::from("C:/media/a,b.mp4"), PathBuf::from("C:/media/b.png")]
+        );
+        assert_eq!(groups[0].difference, 0.25);
+        assert_eq!(
+            groups[1].paths,
+            vec![PathBuf::from("C:/media/y.mp4"), PathBuf::from("C:/media/z.mp4")]
+        );
+        assert_eq!(groups[1].difference, 0.5);
     }
 
     #[test]

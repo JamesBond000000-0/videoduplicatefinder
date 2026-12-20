@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::quarantine::{move_file, move_to_quarantine_if_unchanged};
+use crate::report::ReportData;
 use crate::scan::{mtime_millis, NearDuplicateGroup};
-use crate::selection::{is_under, is_under_any};
+use crate::selection::{is_under, is_under_any, select_all_but};
 
 /// What should happen to one planned file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +105,42 @@ pub fn execute(root: &Path, plan: &ActionPlan, dry_run: bool) -> ActionReport {
     execute_in_roots(&roots, plan, dry_run)
 }
 
+/// Builds the plan for a saved report: every member except each group's
+/// keeper, with the report's originals folders protected.
+///
+/// The keeper of a group is its saved `SessionGroup::keeper` when it is still
+/// a member, otherwise the first (sorted) path. `facts` maps a path to its
+/// current `(size, mtime)`, used to re-verify each file before a destructive
+/// action.
+pub fn plan_from_report(
+    report: &ReportData,
+    action: FileAction,
+    facts: &HashMap<PathBuf, (u64, i64)>,
+) -> ActionPlan {
+    let groups = report.near_groups();
+    let keepers: Vec<Option<PathBuf>> = report
+        .groups
+        .iter()
+        .zip(&groups)
+        .map(|(saved, group)| {
+            saved
+                .keeper
+                .as_ref()
+                .map(PathBuf::from)
+                .filter(|keeper| group.paths.contains(keeper))
+        })
+        .collect();
+    let selected = select_all_but(&groups, &keepers);
+    plan(
+        &groups,
+        &keepers,
+        &selected,
+        action,
+        facts,
+        &report.config.originals_folders,
+    )
+}
+
 /// Deepest root that contains `path`, if any; a nested root wins over its
 /// parent. Matching goes through [`is_under`], so Windows paths compare
 /// case-insensitively.
@@ -168,6 +205,8 @@ fn apply(root: Option<&Path>, planned: &PlannedAction) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::report::ReportData;
     use crate::scan::NearDuplicateGroup;
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
@@ -316,6 +355,64 @@ mod tests {
             &[PathBuf::from("backup")],
         );
         assert!(plan.actions.is_empty());
+    }
+
+    #[test]
+    fn report_plan_keeps_each_groups_keeper() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mp4");
+        let b = dir.path().join("b.mp4");
+        let c = dir.path().join("c.mp4");
+        for path in [&a, &b, &c] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let group = NearDuplicateGroup {
+            paths: vec![a.clone(), b.clone(), c.clone()],
+            difference: 0.1,
+        };
+        let mut report =
+            ReportData::capture(dir.path(), &Config::default(), &[], &[group], &[]);
+        report.groups[0].keeper = Some(b.to_string_lossy().into_owned());
+        let facts: HashMap<PathBuf, (u64, i64)> = [&a, &b, &c]
+            .into_iter()
+            .map(|path| {
+                let meta = std::fs::metadata(path).unwrap();
+                (path.clone(), (meta.len(), crate::scan::mtime_millis(&meta)))
+            })
+            .collect();
+
+        let plan = plan_from_report(&report, FileAction::Delete, &facts);
+
+        let planned: Vec<PathBuf> = plan.actions.iter().map(|action| action.path.clone()).collect();
+        assert_eq!(planned, vec![a.clone(), c.clone()]);
+        // dry-run leaves them, apply deletes only the planned ones
+        let dry = execute(dir.path(), &plan, true);
+        assert_eq!(dry.done.len(), 2);
+        assert!(a.exists() && b.exists() && c.exists());
+        let applied = execute(dir.path(), &plan, false);
+        assert!(applied.failed.is_empty());
+        assert!(b.exists() && !a.exists() && !c.exists());
+    }
+
+    #[test]
+    fn report_plan_protects_originals_and_the_keeper() {
+        let report_paths = ["backup/a.mp4", "work/a.mp4", "work/b.mp4"];
+        let group = NearDuplicateGroup {
+            paths: report_paths.iter().map(PathBuf::from).collect(),
+            difference: 0.0,
+        };
+        let config = Config { originals_folders: vec![PathBuf::from("backup")], ..Config::default() };
+        let mut report = ReportData::capture(Path::new("C:/media"), &config, &[], &[group], &[]);
+        report.groups[0].keeper = Some("work/a.mp4".into());
+        let facts: HashMap<PathBuf, (u64, i64)> =
+            report_paths.iter().map(|path| (PathBuf::from(path), (10, 1))).collect();
+
+        let plan = plan_from_report(&report, FileAction::Delete, &facts);
+
+        let planned: Vec<PathBuf> = plan.actions.iter().map(|action| action.path.clone()).collect();
+        // work/a is the keeper and backup/a is an original: only work/b runs.
+        assert_eq!(planned, vec![PathBuf::from("work/b.mp4")]);
+        assert_eq!(plan.reclaimed_bytes, 10);
     }
 
     #[test]
