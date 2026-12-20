@@ -306,6 +306,14 @@ fn apply(root: Option<&Path>, planned: &PlannedAction) -> Result<(), String> {
             std::fs::remove_file(&planned.path).map_err(|err| err.to_string())
         }
         FileAction::MoveTo(destination) => {
+            // The destination was free when planned; refuse if something
+            // appeared there since, instead of renaming over it.
+            if destination.exists() {
+                return Err(format!(
+                    "{} appeared after planning; preview again",
+                    destination.display()
+                ));
+            }
             if let Some(parent) = destination.parent() {
                 std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
             }
@@ -746,6 +754,40 @@ mod tests {
         assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
         assert_eq!(std::fs::read(out.join("clip.mp4")).unwrap(), b"existing");
         assert_eq!(std::fs::read(out.join("clip (1).mp4")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn move_to_refuses_a_destination_that_appeared_after_planning() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("clip.mp4");
+        std::fs::write(&source, b"source").unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        std::fs::write(&keeper, b"keep").unwrap();
+        let group = NearDuplicateGroup {
+            paths: vec![keeper.clone(), source.clone()],
+            difference: 0.0,
+        };
+        let selected: HashSet<PathBuf> = [source.clone()].into_iter().collect();
+        let out = dir.path().join("out");
+
+        let plan = plan(
+            &[group],
+            &[Some(keeper)],
+            &selected,
+            FileAction::MoveTo(out.clone()),
+            &HashMap::new(),
+            &[],
+        );
+
+        // Another process creates the reserved name between planning and execution.
+        std::fs::create_dir_all(&out).unwrap();
+        let destination = out.join("clip.mp4");
+        std::fs::write(&destination, b"late").unwrap();
+
+        let report = execute(dir.path(), &plan, false);
+        assert_eq!(report.failed.len(), 1, "a late destination must be refused");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"late");
+        assert!(source.exists(), "the source stays when the move is refused");
     }
 
     #[test]
