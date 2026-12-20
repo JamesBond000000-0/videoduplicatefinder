@@ -98,6 +98,95 @@ fn load_ignored_groups(db: &std::path::Path) -> Result<Vec<Vec<String>>, String>
         .map_err(|err| format!("cannot read ignored groups: {err}"))
 }
 
+/// Order of the near-duplicate group listing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupSort {
+    Group,
+    Size,
+    Time,
+    Name,
+}
+
+/// Windows paths compare case-insensitively; elsewhere keep the exact text.
+fn path_sort_key(path: &std::path::Path) -> String {
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+/// Sorts groups for display: by total size, latest mtime, first path, or the
+/// original order. `reverse` flips the comparison; paths missing from `facts`
+/// count as `(0, 0)`.
+fn ordered_groups(
+    groups: &mut [NearDuplicateGroup],
+    sort: GroupSort,
+    reverse: bool,
+    facts: &HashMap<PathBuf, (u64, i64)>,
+) {
+    let fact = |path: &PathBuf| facts.get(path).copied().unwrap_or((0, 0));
+    groups.sort_by(|a, b| {
+        let order = match sort {
+            GroupSort::Group => std::cmp::Ordering::Equal,
+            GroupSort::Size => {
+                let total = |group: &NearDuplicateGroup| {
+                    group.paths.iter().map(|path| fact(path).0).sum::<u64>()
+                };
+                total(a).cmp(&total(b))
+            }
+            GroupSort::Time => {
+                let latest = |group: &NearDuplicateGroup| {
+                    group.paths.iter().map(|path| fact(path).1).max().unwrap_or(0)
+                };
+                latest(a).cmp(&latest(b))
+            }
+            GroupSort::Name => a
+                .paths
+                .first()
+                .map(|path| path_sort_key(path))
+                .cmp(&b.paths.first().map(|path| path_sort_key(path))),
+        };
+        if reverse { order.reverse() } else { order }
+    });
+}
+
+/// Lines for one group's files; the caller prints the group header. The lines
+/// carry no indent so `one_line` stays a clean tab-separated record.
+/// `omit_first` hides the first member; `one_line` joins the rest on one line,
+/// escaping tabs, newlines and backslashes.
+fn group_lines(
+    group: &NearDuplicateGroup,
+    _index: usize,
+    omit_first: bool,
+    one_line: bool,
+) -> Vec<String> {
+    let skip = if omit_first { 1.min(group.paths.len()) } else { 0 };
+    let paths = &group.paths[skip..];
+    if one_line {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let line = paths
+            .iter()
+            .map(|path| {
+                path.display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('\t', "\\t")
+                    .replace('\n', "\\n")
+            })
+            .collect::<Vec<_>>()
+            .join("\t");
+        vec![line]
+    } else {
+        paths.iter().map(|path| path.display().to_string()).collect()
+    }
+}
+
 /// Human-readable byte size, e.g. `1.5 MiB`.
 fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -212,6 +301,10 @@ fn usage() -> ! {
            --truth <path>        eval: ground-truth groups (JSON array of path arrays)\n\
            --k <n>               eval: nDCG cutoff (default: 10)\n\
            --format <name>       report format: text, json, csv, fdupes, summary (default: text)\n\
+           --sort <key>          order near-duplicate groups: group, size, time, name (default: group)\n\
+           --reverse             reverse the group order\n\
+           --omit-first          hide the first file of each group\n\
+           --one-line            print each group as one tab-separated line\n\
            --exclude <pattern>   drop matching paths (gitignore-style, repeatable)\n\
            --include <pattern>   keep only matching files (gitignore-style, repeatable)\n\
            --min-size <bytes>  drop files smaller than this\n\
@@ -279,6 +372,10 @@ fn main() -> ExitCode {
     let mut truth: Option<PathBuf> = None;
     let mut ndcg_k: Option<usize> = None;
     let mut report_format = ReportFormat::Text;
+    let mut sort = GroupSort::Group;
+    let mut reverse = false;
+    let mut omit_first = false;
+    let mut one_line = false;
     let mut json = false;
     let mut limit: Option<usize> = None;
     let mut clear = false;
@@ -353,6 +450,22 @@ fn main() -> ExitCode {
                     usage()
                 });
             }
+            "--sort" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                sort = match value.as_str() {
+                    "group" => GroupSort::Group,
+                    "size" => GroupSort::Size,
+                    "time" => GroupSort::Time,
+                    "name" => GroupSort::Name,
+                    _ => {
+                        eprintln!("unknown sort key: {value}");
+                        usage()
+                    }
+                };
+            }
+            "--reverse" => reverse = true,
+            "--omit-first" => omit_first = true,
+            "--one-line" => one_line = true,
             "--json" => json = true,
             "--limit" => {
                 limit = Some(
@@ -1117,7 +1230,7 @@ fn main() -> ExitCode {
                 // Groups the user marked as "not a duplicate" never come back;
                 // an entry ignores every group whose paths it contains.
                 let ignored_groups = cache.ignored_groups().unwrap_or_default();
-                let groups = filter_ignored_groups(
+                let mut groups = filter_ignored_groups(
                     compare_entries_with_ai(
                         &outcome.entries,
                         &config,
@@ -1165,6 +1278,12 @@ fn main() -> ExitCode {
                 } else {
                     Vec::new()
                 };
+                let facts: HashMap<PathBuf, (u64, i64)> = outcome
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.path.clone(), (entry.size, entry.mtime)))
+                    .collect();
+                ordered_groups(&mut groups, sort, reverse, &facts);
                 if groups.is_empty() {
                     println!("No near-duplicates found in {}", root.display());
                 } else {
@@ -1175,8 +1294,12 @@ fn main() -> ExitCode {
                             index + 1,
                             group.difference * 100.0
                         );
-                        for path in &group.paths {
-                            println!("  {}", path.display());
+                        for line in group_lines(group, index, omit_first, one_line) {
+                            if one_line {
+                                println!("{line}");
+                            } else {
+                                println!("  {line}");
+                            }
                         }
                     }
                 }
@@ -1420,5 +1543,35 @@ mod tests {
         assert!(build_roots(&two, Vec::new(), "exact").is_err());
         assert_eq!(build_roots(&two, Vec::new(), "find"), Ok(two.to_vec()));
         assert_eq!(build_roots(&two, Vec::new(), "cache"), Ok(two.to_vec()));
+    }
+
+    #[test]
+    fn sort_orders_by_size_time_name_and_reverses() {
+        let groups = vec![
+            NearDuplicateGroup { paths: vec!["c".into()], difference: 0.0 },
+            NearDuplicateGroup { paths: vec!["a".into()], difference: 0.0 },
+            NearDuplicateGroup { paths: vec!["b".into()], difference: 0.0 },
+        ];
+        let facts: HashMap<PathBuf, (u64, i64)> = [
+            (PathBuf::from("a"), (30, 1)),
+            (PathBuf::from("b"), (10, 3)),
+            (PathBuf::from("c"), (20, 2)),
+        ].into();
+        let mut by_size = groups.clone();
+        ordered_groups(&mut by_size, GroupSort::Size, false, &facts);
+        assert_eq!(by_size[0].paths[0], PathBuf::from("b"));
+        let mut reversed = groups.clone();
+        ordered_groups(&mut reversed, GroupSort::Name, true, &facts);
+        assert_eq!(reversed[0].paths[0], PathBuf::from("c"));
+    }
+
+    #[test]
+    fn one_line_escapes_separators_and_omits_the_first_member() {
+        let group = NearDuplicateGroup {
+            paths: vec!["a.mp4".into(), "b\tc.mp4".into()],
+            difference: 0.0,
+        };
+        assert_eq!(group_lines(&group, 0, false, true), vec!["a.mp4\tb\\tc.mp4"]);
+        assert_eq!(group_lines(&group, 0, true, false), vec!["b\tc.mp4"]);
     }
 }
