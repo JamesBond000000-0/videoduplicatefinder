@@ -1000,6 +1000,9 @@ fn main() -> ExitCode {
             println!("Jaccard: {:.3}", scores.jaccard);
             println!("AP: {:.3}", scores.average_precision);
             println!("nDCG@{k}: {:.3}", scores.ndcg_at_k);
+            println!("Precision: {:.3}", scores.pairs.precision());
+            println!("Recall: {:.3}", scores.pairs.recall());
+            println!("F1: {:.3}", scores.pairs.f1());
             ExitCode::SUCCESS
         }
         "show-session" => {

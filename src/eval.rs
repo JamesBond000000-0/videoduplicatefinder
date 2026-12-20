@@ -122,12 +122,79 @@ pub fn group_set(groups: &[NearDuplicateGroup]) -> BTreeSet<BTreeSet<PathBuf>> {
         .collect()
 }
 
+/// Pairwise confusion counts over all unordered pairs inside each group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PairMetrics {
+    pub true_positives: usize,
+    pub false_positives: usize,
+    pub false_negatives: usize,
+}
+
+impl PairMetrics {
+    pub fn precision(&self) -> f32 {
+        ratio(self.true_positives, self.true_positives + self.false_positives)
+    }
+
+    pub fn recall(&self) -> f32 {
+        ratio(self.true_positives, self.true_positives + self.false_negatives)
+    }
+
+    pub fn f1(&self) -> f32 {
+        let (precision, recall) = (self.precision(), self.recall());
+        if precision + recall == 0.0 {
+            0.0
+        } else {
+            2.0 * precision * recall / (precision + recall)
+        }
+    }
+}
+
+fn ratio(numerator: usize, denominator: usize) -> f32 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f32 / denominator as f32
+    }
+}
+
+/// Every unordered pair of paths that appear together in some group, as an
+/// ascending `(first, second)` tuple. Duplicate pairs across groups collapse.
+fn group_pairs(groups: &BTreeSet<BTreeSet<PathBuf>>) -> BTreeSet<(PathBuf, PathBuf)> {
+    let mut pairs = BTreeSet::new();
+    for group in groups {
+        let paths: Vec<&PathBuf> = group.iter().collect();
+        for (index, first) in paths.iter().enumerate() {
+            for second in &paths[index + 1..] {
+                pairs.insert(((*first).clone(), (*second).clone()));
+            }
+        }
+    }
+    pairs
+}
+
+/// Pair-level precision, recall and F1 inputs: a detected pair is a true
+/// positive when the truth also groups it, a false positive otherwise, and a
+/// truth pair no detected group contains is a false negative.
+pub fn pair_metrics(
+    detected: &BTreeSet<BTreeSet<PathBuf>>,
+    truth: &BTreeSet<BTreeSet<PathBuf>>,
+) -> PairMetrics {
+    let detected_pairs = group_pairs(detected);
+    let truth_pairs = group_pairs(truth);
+    PairMetrics {
+        true_positives: detected_pairs.intersection(&truth_pairs).count(),
+        false_positives: detected_pairs.difference(&truth_pairs).count(),
+        false_negatives: truth_pairs.difference(&detected_pairs).count(),
+    }
+}
+
 /// Every metric of one evaluation run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EvalScores {
     pub jaccard: f32,
     pub average_precision: f32,
     pub ndcg_at_k: f32,
+    pub pairs: PairMetrics,
     pub detected_groups: usize,
     pub truth_groups: usize,
 }
@@ -156,10 +223,12 @@ pub fn evaluate(
         .iter()
         .map(|relevant| u32::from(*relevant))
         .collect();
+    let detected_groups = group_set(detected);
     EvalScores {
-        jaccard: jaccard(&group_set(detected), truth),
+        jaccard: jaccard(&detected_groups, truth),
         average_precision: average_precision_at(&relevances, truth.len()),
         ndcg_at_k: ndcg_at_k_ideal(&grades, k, truth.len()),
+        pairs: pair_metrics(&detected_groups, truth),
         detected_groups: detected.len(),
         truth_groups: truth.len(),
     }
@@ -278,6 +347,32 @@ mod tests {
         // but the truth has 2 groups: AP = (1/1) / 2.
         assert!((scores.average_precision - 0.5).abs() < 1e-6);
         assert_eq!(scores.jaccard, jaccard(&group_set(&groups), &truth));
+    }
+
+    #[test]
+    fn pair_metrics_counts_pairs_not_groups() {
+        let group = |paths: &[&str]| -> BTreeSet<PathBuf> {
+            paths.iter().map(PathBuf::from).collect()
+        };
+        let truth: BTreeSet<BTreeSet<PathBuf>> = [group(&["a", "b", "c"])].into();
+        let detected = truth.clone();
+        let same = pair_metrics(&detected, &truth);
+        assert_eq!((same.true_positives, same.false_positives, same.false_negatives), (3, 0, 0));
+        assert_eq!((same.precision(), same.recall(), same.f1()), (1.0, 1.0, 1.0));
+
+        let partial: BTreeSet<BTreeSet<PathBuf>> = [group(&["a", "b"]), group(&["a", "x"])].into();
+        let mixed = pair_metrics(&partial, &truth);
+        // (a,b) matches; (a,x) is wrong; (a,c) and (b,c) were missed.
+        assert_eq!((mixed.true_positives, mixed.false_positives, mixed.false_negatives), (1, 1, 2));
+        assert!((mixed.precision() - 0.5).abs() < 1e-6);
+        assert!((mixed.recall() - 1.0 / 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pair_metrics_is_zero_without_pairs() {
+        let empty: BTreeSet<BTreeSet<PathBuf>> = BTreeSet::new();
+        let metrics = pair_metrics(&empty, &empty);
+        assert_eq!((metrics.precision(), metrics.recall(), metrics.f1()), (0.0, 0.0, 0.0));
     }
 
     #[test]
