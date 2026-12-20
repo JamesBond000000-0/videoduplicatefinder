@@ -388,6 +388,98 @@ fn apply(root: Option<&Path>, planned: &PlannedAction) -> Result<(), String> {
     }
 }
 
+/// One answer to the guided prune prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PruneChoice {
+    /// Leave the group as it is (the default).
+    Keep,
+    /// 0-based member indexes to prune.
+    Move(Vec<usize>),
+    /// Pass over the group without pruning anything.
+    Skip,
+    /// Stop the whole selection.
+    Quit,
+    /// Unreadable answer: ask again.
+    Invalid,
+}
+
+/// Parses one prune answer. Members are numbered from 1 on screen and from 0
+/// in the result; a number outside `1..=members` makes the whole line
+/// [`PruneChoice::Invalid`].
+pub fn parse_prune_line(line: &str, members: usize) -> PruneChoice {
+    let mut words = line.split_whitespace();
+    let Some(command) = words.next() else {
+        return PruneChoice::Keep;
+    };
+    match command {
+        "k" | "keep" => PruneChoice::Keep,
+        "s" | "skip" => PruneChoice::Skip,
+        "q" | "quit" => PruneChoice::Quit,
+        "m" | "move" => {
+            let mut indexes = Vec::new();
+            for word in words {
+                match word.parse::<usize>() {
+                    Ok(number) if (1..=members).contains(&number) => indexes.push(number - 1),
+                    _ => return PruneChoice::Invalid,
+                }
+            }
+            if indexes.is_empty() {
+                PruneChoice::Invalid
+            } else {
+                PruneChoice::Move(indexes)
+            }
+        }
+        _ => PruneChoice::Invalid,
+    }
+}
+
+/// Asks about each group on `out` and reads the answers from `input`.
+///
+/// Every group is listed with its numbered members and the menu; an invalid
+/// answer asks again, a move collects the chosen paths, and a quit or the end
+/// of the input stops the selection. Returns the paths to prune.
+pub fn prune_selection(
+    groups: &[NearDuplicateGroup],
+    input: &mut impl std::io::BufRead,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut chosen = Vec::new();
+    let mut line = String::new();
+    for (index, group) in groups.iter().enumerate() {
+        writeln!(
+            out,
+            "\n[group {}] best difference {:.2}%",
+            index + 1,
+            group.difference * 100.0
+        )?;
+        for (member, path) in group.paths.iter().enumerate() {
+            writeln!(out, "  [{}] {}", member + 1, path.display())?;
+        }
+        loop {
+            write!(out, "[k]eep [m]ove [s]kip [q]uit: ")?;
+            out.flush()?;
+            line.clear();
+            if input.read_line(&mut line)? == 0 {
+                return Ok(chosen);
+            }
+            match parse_prune_line(&line, group.paths.len()) {
+                PruneChoice::Keep | PruneChoice::Skip => break,
+                PruneChoice::Move(indexes) => {
+                    for index in indexes {
+                        if let Some(path) = group.paths.get(index) {
+                            chosen.push(path.clone());
+                        }
+                    }
+                    break;
+                }
+                PruneChoice::Quit => return Ok(chosen),
+                PruneChoice::Invalid => writeln!(out, "  ? use e.g. m 1 3, s, k or q")?,
+            }
+        }
+    }
+    Ok(chosen)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,6 +1120,27 @@ mod tests {
             b"two"
         );
         assert!(!second_file.exists());
+    }
+
+    #[test]
+    fn prune_lines_parse_choices() {
+        assert_eq!(parse_prune_line("", 3), PruneChoice::Keep);
+        assert_eq!(parse_prune_line("k", 3), PruneChoice::Keep);
+        assert_eq!(parse_prune_line("s", 3), PruneChoice::Skip);
+        assert_eq!(parse_prune_line("q", 3), PruneChoice::Quit);
+        assert_eq!(parse_prune_line("m 2", 3), PruneChoice::Move(vec![1]));
+        assert_eq!(parse_prune_line("m 1 3", 3), PruneChoice::Move(vec![0, 2]));
+        assert_eq!(parse_prune_line("m 9", 3), PruneChoice::Invalid);
+        assert_eq!(parse_prune_line("x", 3), PruneChoice::Invalid);
+    }
+
+    #[test]
+    fn prune_selection_reads_a_script_and_quits() {
+        let groups = [group(&["a", "b", "c"]), group(&["d", "e"])];
+        let mut input = std::io::Cursor::new("m 2\ns\nq\n");
+        let mut out = Vec::new();
+        let chosen = prune_selection(&groups, &mut input, &mut out).unwrap();
+        assert_eq!(chosen, vec![PathBuf::from("b")]);
     }
 
     #[test]

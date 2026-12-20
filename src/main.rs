@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use videoduplicate::actions::{
-    execute, execute_in_roots, plan, plan_from_report, FileAction, PlannedAction,
+    execute, execute_in_roots, plan, plan_from_report, prune_selection, FileAction, PlannedAction,
 };
 use videoduplicate::cache::Cache;
 use videoduplicate::config::{parse_date_millis, Config, FingerprintKind};
@@ -281,13 +281,14 @@ fn embed_ai_embeddings(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: videoduplicate <exact|scan|compare|find|music|names|dirs|lint|eval> <folder> [more folders: find, scan] [options]\n\
+        "usage: videoduplicate <exact|scan|compare|find|prune|music|names|dirs|lint|eval> <folder> [more folders: find, scan, prune] [options]\n\
          \n\
          commands:\n\
            exact    byte-identical duplicates only\n\
            scan     probe + sample media and fill the cache\n\
            compare  group cached entries by similarity\n\
            find     scan, then compare\n\
+           prune    scan, compare, then pick group by group what to quarantine\n\
            music    duplicate detection for music files (tags, optional audio content)\n\
            names    fuzzy file-name duplicates (name similarity + size tolerance)\n\
            dirs     duplicate folder trees (bottom-up digest of every file)\n\
@@ -354,6 +355,7 @@ fn usage() -> ! {
          videoduplicate show-session <file.json>   print a saved session\n\
          videoduplicate eval <report.json> --truth <truth.json> [--k <n>]   score a report\n\
          videoduplicate apply <report.json> <quarantine|trash|delete|move-to:<dir>|copy-to:<dir>|rename> [--apply] [--originals <folder>]   act on a saved report (default: dry run; groups ignored in --db are skipped)\n\
+         videoduplicate prune <folder> [more folders] [--partial] [--apply]   pick near-duplicates to quarantine (default: show the plan)\n\
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
          videoduplicate music <folder> [--content] [--percent N]   duplicates among music files\n\
          videoduplicate cache <prune|clear|vacuum|tombstone|list|search|ignored|ignored-groups> [--db <path>]   maintain the cache database\n\
@@ -368,7 +370,7 @@ fn usage() -> ! {
 }
 
 /// Roots a command runs on: the positional folders plus the `--files-from`
-/// entries. Only `find` and `scan` take more than one positional folder;
+/// entries. `find`, `scan` and `prune` take more than one positional folder;
 /// `cache` takes subcommand words and `apply` a report plus an action as extra
 /// positionals. Files-from roots join them for every command.
 fn build_roots(
@@ -376,7 +378,9 @@ fn build_roots(
     files_from: Vec<PathBuf>,
     command: &str,
 ) -> Result<Vec<PathBuf>, String> {
-    if !matches!(command, "find" | "scan" | "cache" | "apply") && positionals.len() > 1 {
+    if !matches!(command, "find" | "scan" | "prune" | "cache" | "apply")
+        && positionals.len() > 1
+    {
         return Err("only find and scan accept more than one root".to_string());
     }
     Ok(positionals.iter().cloned().chain(files_from).collect())
@@ -631,7 +635,7 @@ fn main() -> ExitCode {
     };
     let root = roots.first().cloned().unwrap_or_else(|| usage());
 
-    if apply && action.is_none() && command != "apply" {
+    if apply && action.is_none() && command != "apply" && command != "prune" {
         eprintln!("--apply needs --action");
         usage();
     }
@@ -1173,6 +1177,161 @@ fn main() -> ExitCode {
             };
             if let Err(err) = result {
                 eprintln!("Cache {action} failed for {}: {err}", db.display());
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        "prune" => {
+            let mut cache = match Cache::open(&db) {
+                Ok(cache) => cache,
+                Err(err) => {
+                    eprintln!("Cannot open cache {}: {err}", db.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let source = CliFfmpeg::default();
+            let progress = terminal_progress();
+            let on_progress = |report: ScanProgress| progress.lock().unwrap().update(report);
+            let control = ScanControl {
+                cancel: None,
+                pause: None,
+                on_progress: Some(&on_progress),
+            };
+            let outcome = match scan_roots_with_control(&roots, &config, &mut cache, &source, &control) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    eprintln!("Error scanning {}: {err:#}", root.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            for (path, error) in &outcome.errors {
+                eprintln!("warning: skipped {}: {error}", path.display());
+            }
+            let ignored: HashSet<(String, String)> = cache
+                .ignored_pairs()
+                .map(|pairs| pairs.into_iter().collect())
+                .unwrap_or_default();
+            let root_indexer = RootIndexer::new(&roots);
+            let pair_allowed = |a: &std::path::Path, b: &std::path::Path| {
+                let a_key = a.to_string_lossy().to_string();
+                let b_key = b.to_string_lossy().to_string();
+                let key = if a_key <= b_key {
+                    (a_key, b_key)
+                } else {
+                    (b_key, a_key)
+                };
+                !ignored.contains(&key)
+                    && pair_allowed_by_folder_state(
+                        a,
+                        b,
+                        &config.folder_states,
+                        &config.reference_folders,
+                    )
+                    && (!config.isolate_roots || root_indexer.pair_allowed(a, b))
+                    && pair_matches_constraints(a, b, &config)
+            };
+            let ignored_groups = cache.ignored_groups().unwrap_or_default();
+            let mut groups = filter_ignored_groups(
+                compare_entries_with_ai(&outcome.entries, &config, &pair_allowed, None),
+                &ignored_groups,
+            );
+            if config.enable_partial_clip_detection {
+                // A partial clip group is pruned like a near group: the source
+                // is the keeper (first path), every clip a duplicate candidate.
+                for partial in find_partial_clips(&outcome.entries, &config, &source) {
+                    let mut paths = vec![partial.source.clone()];
+                    paths.extend(partial.clips.iter().map(|clip| clip.path.clone()));
+                    if paths.len() > 1 {
+                        let similarity = partial
+                            .clips
+                            .iter()
+                            .map(|clip| clip.similarity)
+                            .fold(0.0_f32, f32::max);
+                        groups.push(NearDuplicateGroup {
+                            paths,
+                            difference: 1.0 - similarity,
+                        });
+                    }
+                }
+            }
+            let facts: HashMap<PathBuf, (u64, i64)> = outcome
+                .entries
+                .iter()
+                .map(|entry| (entry.path.clone(), (entry.size, entry.mtime)))
+                .collect();
+            ordered_groups(&mut groups, sort, reverse, &facts);
+            if groups.is_empty() {
+                println!("No near-duplicates found in {}", root.display());
+                return ExitCode::SUCCESS;
+            }
+            println!("{} near-duplicate group(s) in {}:", groups.len(), root.display());
+            let chosen = {
+                let stdin = std::io::stdin();
+                let mut input = stdin.lock();
+                match prune_selection(&groups, &mut input, &mut std::io::stderr()) {
+                    Ok(chosen) => chosen,
+                    Err(err) => {
+                        eprintln!("Cannot read the prune answers: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+            if chosen.is_empty() {
+                println!("Nothing selected.");
+                return ExitCode::SUCCESS;
+            }
+            let selected: HashSet<PathBuf> = chosen.into_iter().collect();
+            // No keepers are passed: `plan` protects each group's first
+            // member, so no group can be emptied.
+            let action_plan = plan(
+                &groups,
+                &[],
+                &selected,
+                FileAction::MoveToQuarantine,
+                &facts,
+                &config.originals_folders,
+            );
+            if action_plan.actions.is_empty() {
+                println!("Nothing to do.");
+                return ExitCode::SUCCESS;
+            }
+            if apply {
+                println!("\nActions:");
+            } else {
+                println!("\nPlanned actions (dry run, use --apply to run):");
+            }
+            for planned in &action_plan.actions {
+                println!("{}", planned_action_line(planned));
+            }
+            if !apply {
+                println!(
+                    "\nWould reclaim {} across {} file(s)",
+                    format_bytes(action_plan.reclaimed_bytes),
+                    action_plan.actions.len()
+                );
+                return ExitCode::SUCCESS;
+            }
+            eprint!("Apply these {} action(s)? [y/N] ", action_plan.actions.len());
+            let mut answer = String::new();
+            if let Err(err) = std::io::stdin().read_line(&mut answer) {
+                eprintln!("\nCannot read the confirmation: {err}");
+                return ExitCode::FAILURE;
+            }
+            if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+                println!("Nothing done.");
+                return ExitCode::SUCCESS;
+            }
+            let report = execute_in_roots(&roots, &action_plan, false);
+            for (path, error) in &report.failed {
+                eprintln!("failed: {}: {error}", path.display());
+            }
+            println!(
+                "\n{} action(s) done, {} failed, {} reclaimed",
+                report.done.len(),
+                report.failed.len(),
+                format_bytes(report.reclaimed_bytes)
+            );
+            if !report.failed.is_empty() {
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
