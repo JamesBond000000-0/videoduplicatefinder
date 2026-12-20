@@ -115,8 +115,8 @@ fn sibling_names(path: &Path) -> (PathBuf, HashSet<String>) {
 /// `facts` maps a path to its scanned `(size, mtime)`; unknown paths get
 /// `(0, 0)`. `MoveTo(dir)` and `CopyTo(dir)` are expanded per file into
 /// `dir/<name>`, with a `" (n)"` suffix on collision; planning never creates
-/// anything, execution creates the directory. `Rename` reserves a free
-/// numbered name in the file's own folder and plans it as a `MoveTo` there.
+/// anything, execution creates the directory. `Rename` reserves its free
+/// numbered name in the file's own folder when it runs.
 /// Actions are sorted by path.
 pub fn plan(
     groups: &[NearDuplicateGroup],
@@ -163,12 +163,6 @@ pub fn plan(
                 FileAction::CopyTo(dir) => {
                     FileAction::CopyTo(per_file_destination(dir, path, &mut taken))
                 }
-                // A rename stays in the folder: reserve a free numbered name
-                // there, against the folder's files and the source itself.
-                FileAction::Rename => {
-                    let (parent, mut names) = sibling_names(path);
-                    FileAction::MoveTo(per_file_destination(&parent, path, &mut names))
-                }
                 other => other.clone(),
             };
             actions.push(PlannedAction {
@@ -182,9 +176,27 @@ pub fn plan(
     actions.sort_by(|left, right| left.path.cmp(&right.path));
 
     ActionPlan {
-        reclaimed_bytes: actions.iter().map(|action| action.size).sum(),
+        // A copy or a rename keeps the source: only an action that removes
+        // the file from where it was planned reclaims its bytes.
+        reclaimed_bytes: actions
+            .iter()
+            .filter(|planned| reclaims_source(&planned.action))
+            .map(|planned| planned.size)
+            .sum(),
         actions,
     }
+}
+
+/// Whether running `action` removes the file from where it was planned. A
+/// copy or a rename leaves it in place.
+fn reclaims_source(action: &FileAction) -> bool {
+    matches!(
+        action,
+        FileAction::MoveToQuarantine
+            | FileAction::Trash
+            | FileAction::Delete
+            | FileAction::MoveTo(_)
+    )
 }
 
 /// Runs `plan` below `root`, or only reports it when `dry_run` is set.
@@ -300,13 +312,17 @@ pub fn execute_in_roots(roots: &[PathBuf], plan: &ActionPlan, dry_run: bool) -> 
     for planned in &plan.actions {
         if dry_run {
             report.done.push(planned.path.clone());
-            report.reclaimed_bytes += planned.size;
+            if reclaims_source(&planned.action) {
+                report.reclaimed_bytes += planned.size;
+            }
             continue;
         }
         match apply(containing_root(roots, &planned.path), planned) {
             Ok(()) => {
                 report.done.push(planned.path.clone());
-                report.reclaimed_bytes += planned.size;
+                if reclaims_source(&planned.action) {
+                    report.reclaimed_bytes += planned.size;
+                }
             }
             Err(err) => report.failed.push((planned.path.clone(), err)),
         }
@@ -891,6 +907,46 @@ mod tests {
         assert!(dir.path().join("clip (2).mp4").exists());
         assert_eq!(std::fs::read(dir.path().join("clip (1).mp4")).unwrap(), b"taken");
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn copy_to_reclaims_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clip.mp4");
+        let keeper = dir.path().join("keeper.mp4");
+        std::fs::write(&file, b"data").unwrap();
+        std::fs::write(&keeper, b"keep").unwrap();
+        let group = NearDuplicateGroup { paths: vec![keeper.clone(), file.clone()], difference: 0.0 };
+        let selected: HashSet<PathBuf> = [file.clone()].into();
+        let facts: HashMap<PathBuf, (u64, i64)> = [(file, (4, 0))].into();
+
+        let out = dir.path().join("out");
+        let plan =
+            plan(&[group], &[Some(keeper)], &selected, FileAction::CopyTo(out.clone()), &facts, &[]);
+
+        assert_eq!(plan.actions.len(), 1, "the copy is still planned");
+        assert_eq!(plan.reclaimed_bytes, 0, "a copy keeps the source");
+        let report = execute(dir.path(), &plan, false);
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert_eq!(report.reclaimed_bytes, 0, "a copy reclaims nothing");
+        assert!(out.join("clip.mp4").exists());
+    }
+
+    #[test]
+    fn rename_reclaims_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clip.mp4");
+        let keeper = dir.path().join("keeper.mp4");
+        std::fs::write(&file, b"data").unwrap();
+        std::fs::write(&keeper, b"keep").unwrap();
+        let group = NearDuplicateGroup { paths: vec![keeper.clone(), file.clone()], difference: 0.0 };
+        let selected: HashSet<PathBuf> = [file.clone()].into();
+        let facts: HashMap<PathBuf, (u64, i64)> = [(file, (4, 0))].into();
+
+        let plan = plan(&[group], &[Some(keeper)], &selected, FileAction::Rename, &facts, &[]);
+
+        assert_eq!(plan.actions.len(), 1, "the rename is still planned");
+        assert_eq!(plan.reclaimed_bytes, 0, "a rename keeps the file");
     }
 
     #[test]
