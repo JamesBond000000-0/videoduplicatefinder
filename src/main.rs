@@ -8,7 +8,7 @@ use videoduplicate::actions::{
 };
 use videoduplicate::cache::Cache;
 use videoduplicate::config::{parse_date_millis, Config, FingerprintKind, HashKind};
-use videoduplicate::exact::{find_duplicates_with, full_hash, full_hash_with};
+use videoduplicate::exact::{find_duplicates_with, full_hash, full_hash_with, range_hash};
 use videoduplicate::group::{filter_ignored_groups, group_ignored};
 use videoduplicate::lint::{lint, LintConfig, LintKind};
 use videoduplicate::replication::replication_report;
@@ -378,7 +378,7 @@ fn usage() -> ! {
            lint     filesystem hygiene: broken symlinks, empty files/dirs, non-stripped binaries, bad uid/gid\n\
            eval     score a saved JSON report against ground-truth groups\n\
            equal    byte-compare two files (exit 0 when identical, 1 otherwise)\n\
-           hash     print the full content hash of one file\n\
+           hash     print the full content hash of one file, or a byte range with --offset/--length\n\
            complete print a shell completion script (bash, zsh or powershell)\n\
          \n\
          options:\n\
@@ -389,6 +389,7 @@ fn usage() -> ! {
            --prehash-bytes <n>  exact mode: bytes hashed from each end by the first stage (default: 4096)\n\
            --midhash-bytes <n>  exact mode: bytes hashed from the start by the middle stage (default: 65536)\n\
            --skip-content-hash  exact mode: trust the staged hashes and skip the full content hash (dangerous)\n\
+           --progressive      exact mode: hash 1 MiB then 16 MiB prefixes before the full hash\n\
            --db <path>        cache database (default: videoduplicate.db)\n\
            --percent <n>      similarity threshold (default: 96; music: tag threshold, default 85)\n\
            --thumbnails <n>   samples per video (default: 1)\n\
@@ -452,7 +453,7 @@ fn usage() -> ! {
          videoduplicate pdq <folder>               near-duplicates via 256-bit PDQ hashes (not cached)\n\
          videoduplicate music <folder> [--content] [--percent N]   duplicates among music files\n\
          videoduplicate equal <a> <b>              exit 0 when the files are identical, 1 otherwise\n\
-         videoduplicate hash <file>               print the full hash of one file\n\
+         videoduplicate hash <file> [--offset <n>] [--length <n>]   print the full hash, or the hash of a byte range, of one file\n\
          videoduplicate complete <bash|zsh|powershell>   print a shell completion script\n\
          videoduplicate cache <prune|clear|vacuum|tombstone|list|search|ignored|ignored-groups> [--db <path>]   maintain the cache database\n\
           \n\
@@ -509,6 +510,8 @@ fn main() -> ExitCode {
     let mut clear = false;
     let mut against_db = false;
     let mut stamp: Option<PathBuf> = None;
+    let mut hash_offset: Option<u64> = None;
+    let mut hash_length: Option<u64> = None;
     let mut positionals: Vec<PathBuf> = Vec::new();
     let mut files_from_roots: Vec<PathBuf> = Vec::new();
     let mut config = Config::default();
@@ -586,6 +589,21 @@ fn main() -> ExitCode {
                     .unwrap_or_else(|| usage())
             }
             "--skip-content-hash" => config.skip_content_hash = true,
+            "--progressive" => config.progressive_hash = true,
+            "--offset" => {
+                hash_offset = Some(
+                    args.next()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or_else(|| usage()),
+                )
+            }
+            "--length" => {
+                hash_length = Some(
+                    args.next()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or_else(|| usage()),
+                )
+            }
             "--report-json" => report_json = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report-csv" => report_csv = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--report" => report = Some(args.next().unwrap_or_else(|| usage()).into()),
@@ -793,16 +811,28 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        "hash" => match full_hash_with(&root, config.exact_hash) {
-            Ok(hash) => {
-                println!("{hash}");
-                ExitCode::SUCCESS
+        "hash" => {
+            let result = match (hash_offset, hash_length) {
+                (Some(offset), Some(length)) => {
+                    range_hash(&root, offset, length, config.exact_hash)
+                }
+                (None, None) => full_hash_with(&root, config.exact_hash),
+                _ => {
+                    eprintln!("hash needs both --offset and --length");
+                    usage();
+                }
+            };
+            match result {
+                Ok(hash) => {
+                    println!("{hash}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Cannot hash {}: {err}", root.display());
+                    ExitCode::FAILURE
+                }
             }
-            Err(err) => {
-                eprintln!("Cannot hash {}: {err}", root.display());
-                ExitCode::FAILURE
-            }
-        },
+        }
         "equal" => {
             let other = match positionals.get(1) {
                 Some(path) => path.clone(),

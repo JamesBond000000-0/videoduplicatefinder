@@ -89,6 +89,48 @@ pub fn hash_file_with(path: &Path, kind: HashKind) -> std::io::Result<String> {
     Ok(hasher.finalize_hex())
 }
 
+/// Reads at most `length` bytes from the file's current position into `hasher`
+/// through a fixed buffer. Returns how many bytes were read.
+fn hash_up_to(file: &mut File, hasher: &mut Hasher, length: u64) -> std::io::Result<u64> {
+    let mut remaining = length;
+    let mut buffer = [0u8; COMPARE_CHUNK];
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        let n = file.read(&mut buffer[..want])?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    Ok(length - remaining)
+}
+
+/// Hash of the first `length` bytes of `path`, or `None` when the file is
+/// `length` bytes or shorter (the whole file was read).
+pub fn prefix_hash(path: &Path, length: u64, kind: HashKind) -> std::io::Result<Option<String>> {
+    let mut file = File::open(path)?;
+    let mut hasher = Hasher::new(kind);
+    if hash_up_to(&mut file, &mut hasher, length)? < length {
+        return Ok(None);
+    }
+    // Exactly `length` bytes: one more read tells whether the file ends here.
+    let mut probe = [0u8; 1];
+    if file.read(&mut probe)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(hasher.finalize_hex()))
+}
+
+/// Hash of `length` bytes of `path` starting at `offset` (stopping at EOF).
+pub fn range_hash(path: &Path, offset: u64, length: u64, kind: HashKind) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut hasher = Hasher::new(kind);
+    hash_up_to(&mut file, &mut hasher, length)?;
+    Ok(hasher.finalize_hex())
+}
+
 const COMPARE_CHUNK: usize = 64 * 1024;
 
 /// True when both files have the same length and identical bytes.
@@ -230,15 +272,33 @@ fn prefix_hex(path: &Path, length: u64) -> std::io::Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-fn group_by_key(
+fn group_by_key<K: Eq + std::hash::Hash>(
     paths: Vec<PathBuf>,
-    key: impl Fn(&Path) -> std::io::Result<Option<[u8; 32]>>,
-) -> HashMap<Option<[u8; 32]>, Vec<PathBuf>> {
-    let mut groups: HashMap<Option<[u8; 32]>, Vec<PathBuf>> = HashMap::new();
+    key: impl Fn(&Path) -> std::io::Result<Option<K>>,
+) -> HashMap<Option<K>, Vec<PathBuf>> {
+    let mut groups: HashMap<Option<K>, Vec<PathBuf>> = HashMap::new();
     for path in paths {
         if let Ok(k) = key(&path) {
             groups.entry(k).or_default().push(path);
         }
+    }
+    groups
+}
+
+/// Opt-in progressive stages: 1 MiB then 16 MiB of prefix hash. A stage only
+/// splits a group when it could read the whole prefix; smaller files stay
+/// together under the stage's `None` key.
+fn progressive_split(paths: Vec<PathBuf>) -> Vec<Vec<PathBuf>> {
+    let mut groups = vec![paths];
+    for stage in [1024 * 1024, 16 * 1024 * 1024] {
+        groups = groups
+            .into_iter()
+            .flat_map(|paths| {
+                group_by_key(paths, |path| prefix_hash(path, stage, HashKind::Blake3))
+                    .into_values()
+            })
+            .filter(|group| group.len() > 1)
+            .collect();
     }
     groups
 }
@@ -290,63 +350,71 @@ pub fn find_duplicates_with(root: &Path, config: &Config) -> std::io::Result<Vec
                 if candidates.len() < 2 {
                     continue;
                 }
-                let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
-                if config.skip_content_hash {
-                    // Explicitly dangerous: the identity comes from the staged
-                    // hashes only. A stage that declined has nothing to trust,
-                    // so hash the bytes it would have covered (the whole file
-                    // for small files) instead of degenerating to size alone.
-                    match midhash_key {
-                        Some(key) => {
-                            let size = candidates
-                                .first()
-                                .and_then(|path| path.metadata().ok())
-                                .map(|meta| meta.len())
-                                .unwrap_or_default();
-                            let hex = blake3::Hash::from(key).to_hex().to_string();
-                            by_hash.insert(format!("{size}-{hex}"), candidates);
-                        }
-                        None => {
-                            for path in candidates {
-                                let size = path
-                                    .metadata()
+                // Optional progressive stages: longer prefixes before the full read.
+                let candidate_groups = if config.progressive_hash {
+                    progressive_split(candidates)
+                } else {
+                    vec![candidates]
+                };
+                for candidates in candidate_groups {
+                    let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
+                    if config.skip_content_hash {
+                        // Explicitly dangerous: the identity comes from the staged
+                        // hashes only. A stage that declined has nothing to trust,
+                        // so hash the bytes it would have covered (the whole file
+                        // for small files) instead of degenerating to size alone.
+                        match midhash_key {
+                            Some(key) => {
+                                let size = candidates
+                                    .first()
+                                    .and_then(|path| path.metadata().ok())
                                     .map(|meta| meta.len())
                                     .unwrap_or_default();
-                                if let Ok(hex) = prefix_hex(&path, size.min(midhash_chunk)) {
-                                    by_hash
-                                        .entry(format!("{size}-{hex}"))
-                                        .or_default()
-                                        .push(path);
+                                let hex = blake3::Hash::from(key).to_hex().to_string();
+                                by_hash.insert(format!("{size}-{hex}"), candidates);
+                            }
+                            None => {
+                                for path in candidates {
+                                    let size = path
+                                        .metadata()
+                                        .map(|meta| meta.len())
+                                        .unwrap_or_default();
+                                    if let Ok(hex) = prefix_hex(&path, size.min(midhash_chunk)) {
+                                        by_hash
+                                            .entry(format!("{size}-{hex}"))
+                                            .or_default()
+                                            .push(path);
+                                    }
                                 }
                             }
                         }
-                    }
-                } else {
-                    for path in candidates {
-                        if let Ok(hash) = hash_file_with(&path, config.exact_hash) {
-                            by_hash.entry(hash).or_default().push(path);
+                    } else {
+                        for path in candidates {
+                            if let Ok(hash) = hash_file_with(&path, config.exact_hash) {
+                                by_hash.entry(hash).or_default().push(path);
+                            }
                         }
                     }
-                }
-                for (hash, files) in by_hash {
-                    // Opt-in permission split: identical bytes with different
-                    // permissions stay apart.
-                    let subgroups = if config.same_permissions {
-                        split_by_permissions(files)
-                    } else {
-                        vec![files]
-                    };
-                    for files in subgroups {
-                        // Opt-in last stage: a hash match must also be a byte match.
-                        let subgroups = if config.paranoid {
-                            split_by_content(files)
+                    for (hash, files) in by_hash {
+                        // Opt-in permission split: identical bytes with different
+                        // permissions stay apart.
+                        let subgroups = if config.same_permissions {
+                            split_by_permissions(files)
                         } else {
                             vec![files]
                         };
-                        for mut files in subgroups {
-                            if files.len() > 1 {
-                                files.sort();
-                                groups.push(DuplicateGroup { hash: hash.clone(), files });
+                        for files in subgroups {
+                            // Opt-in last stage: a hash match must also be a byte match.
+                            let subgroups = if config.paranoid {
+                                split_by_content(files)
+                            } else {
+                                vec![files]
+                            };
+                            for mut files in subgroups {
+                                if files.len() > 1 {
+                                    files.sort();
+                                    groups.push(DuplicateGroup { hash: hash.clone(), files });
+                                }
                             }
                         }
                     }
@@ -541,6 +609,57 @@ mod tests {
         let groups = find_duplicates_with(dir.path(), &config).unwrap();
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].files.len(), 2, "only the identical pair groups");
+    }
+
+    #[test]
+    fn prefix_hash_reads_only_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("long.bin");
+        std::fs::write(&file, vec![7u8; 4096]).unwrap();
+        assert!(prefix_hash(&file, 1024, HashKind::Blake3).unwrap().is_some());
+        assert!(prefix_hash(&file, 8192, HashKind::Blake3).unwrap().is_none());
+    }
+
+    #[test]
+    fn range_hash_matches_the_slice_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.bin");
+        std::fs::write(&file, b"0123456789").unwrap();
+        let slice = dir.path().join("slice.bin");
+        std::fs::write(&slice, b"2345").unwrap();
+        assert_eq!(
+            range_hash(&file, 2, 4, HashKind::Blake3).unwrap(),
+            full_hash_with(&slice, HashKind::Blake3).unwrap()
+        );
+        assert_ne!(
+            range_hash(&file, 2, 4, HashKind::Blake3).unwrap(),
+            range_hash(&file, 3, 4, HashKind::Blake3).unwrap()
+        );
+    }
+
+    #[test]
+    fn progressive_stages_split_before_the_full_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 2 * 1024 * 1024;
+        // Same head, tail and midhash window; the difference sits inside the
+        // 1 MiB progressive stage.
+        let mut a = vec![0u8; size];
+        let mut b = vec![0u8; size];
+        a[100_000] = 1;
+        b[100_000] = 2;
+        fs::write(dir.path().join("a.mp4"), &a).unwrap();
+        fs::write(dir.path().join("b.mp4"), &b).unwrap();
+        let skipping = Config { skip_content_hash: true, ..Config::default() };
+        assert_eq!(
+            find_duplicates_with(dir.path(), &skipping).unwrap().len(),
+            1,
+            "without progressive stages the shared midhash groups them"
+        );
+        let progressive = Config { progressive_hash: true, ..skipping };
+        assert!(
+            find_duplicates_with(dir.path(), &progressive).unwrap().is_empty(),
+            "the 1 MiB stage sees the difference"
+        );
     }
 
     #[test]
