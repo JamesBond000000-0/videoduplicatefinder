@@ -241,7 +241,8 @@ pub struct WalkOutcome {
 /// matching `excluded_dirs` or `excluded_patterns`, when their inherited folder
 /// state is `Excluded`, or when on another file system and `one_file_system` is
 /// set. Files outside the size, extension or date range, files not matching
-/// `included_patterns` (when set), read-only files when
+/// `included_patterns` (when set), hidden dot-files when `exclude_hidden_files`
+/// is set, read-only files when
 /// `skip_readonly` is set, and files whose owner or group is outside the
 /// allowed lists (Unix) are dropped, and file symlinks are only kept when
 /// `include_symlinks` is set. Unreadable files
@@ -333,6 +334,9 @@ pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
                 continue;
             }
             let path = entry.path().to_path_buf();
+            if config.exclude_hidden_files && entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
             if patterns.is_excluded(path.strip_prefix(root).unwrap_or(&path), false) {
                 continue;
             }
@@ -2738,6 +2742,19 @@ mod tests {
         let config = Config { include_hidden_dirs: true, ..Config::default() };
         let found = walk_files(&root, &config);
         assert_eq!(found, vec![root.join(".cache/b.mp4")]);
+    }
+
+    #[test]
+    fn hidden_files_are_dropped_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".hidden.mp4"), b"x").unwrap();
+        std::fs::write(dir.path().join("shown.mp4"), b"x").unwrap();
+        let kept = walk_files(dir.path(), &Config::default());
+        assert!(kept.iter().any(|path| path.ends_with(".hidden.mp4")));
+        let config = Config { exclude_hidden_files: true, ..Config::default() };
+        let dropped = walk_files(dir.path(), &config);
+        assert!(!dropped.iter().any(|path| path.ends_with(".hidden.mp4")));
+        assert!(dropped.iter().any(|path| path.ends_with("shown.mp4")));
     }
 
     #[test]

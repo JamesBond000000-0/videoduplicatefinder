@@ -189,6 +189,9 @@ pub struct Config {
     pub max_depth: Option<usize>,
     /// Also descend into hidden dot-directories (the quarantine folder stays excluded).
     pub include_hidden_dirs: bool,
+    /// Drop hidden dot-files from the walk; hidden directories are governed
+    /// separately by `include_hidden_dirs`. Explicit file roots bypass it.
+    pub exclude_hidden_files: bool,
     /// Follow symbolic links during the walk; loops and unreadable links are
     /// reported as skipped entries, never fatal.
     pub follow_symlinks: bool,
@@ -282,6 +285,7 @@ impl Default for Config {
             included_patterns: Vec::new(),
             max_depth: None,
             include_hidden_dirs: false,
+            exclude_hidden_files: false,
             follow_symlinks: false,
             include_symlinks: false,
             isolate_roots: false,

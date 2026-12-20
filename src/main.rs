@@ -312,6 +312,7 @@ fn usage() -> ! {
            --max-depth <n>     do not descend deeper than n levels\n\
            --follow-links     follow symbolic links during the walk\n\
            --include-symlinks keep symlinked files (directory links need --follow-links)\n\
+           --exclude-hidden-files  drop hidden dot-files from the walk\n\
            --isolate-roots    only group files under the same scan root\n\
            --one-file-system  stay on the root's file system\n\
            --modified-after <YYYY-MM-DD>   keep files modified on or after that UTC date\n\
@@ -505,6 +506,7 @@ fn main() -> ExitCode {
             }
             "--follow-links" => config.follow_symlinks = true,
             "--include-symlinks" => config.include_symlinks = true,
+            "--exclude-hidden-files" => config.exclude_hidden_files = true,
             "--isolate-roots" => config.isolate_roots = true,
             "--one-file-system" => config.one_file_system = true,
             "--skip-readonly" => config.skip_readonly = true,
