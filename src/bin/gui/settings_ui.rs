@@ -156,6 +156,7 @@ const SECTIONS: &[Section] = &[
             #[cfg(feature = "onnx")]
             ("AI model std", ai_std_row),
             ("Force hardlink", force_hardlink_row),
+            ("Ignored groups", ignored_groups_row),
             ("Use pHash", use_phashing_row),
             ("Combine grayscale and pHash", combine_grayscale_and_phash_row),
         ],
@@ -1282,6 +1283,21 @@ fn ai_std_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool
 fn force_hardlink_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     ui.checkbox(&mut app.config.force_hardlink, "Force hardlink")
         .changed()
+}
+
+/// Ignored duplicate groups kept in the cache: the list loads on first
+/// display, and each command applies to the cache then rescans.
+fn ignored_groups_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Ignored groups");
+    if app.ignored_groups_view.is_none() {
+        app.refresh_ignored_groups();
+    }
+    let command = {
+        let entries = app.ignored_groups_view.as_deref().unwrap_or(&[]);
+        crate::app::ignored_groups_section(ui, entries)
+    };
+    app.handle_ignored_groups_command(command);
+    false
 }
 
 fn scan_threads_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {

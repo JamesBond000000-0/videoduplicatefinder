@@ -229,6 +229,52 @@ pub(crate) fn human_size(bytes: u64) -> String {
     }
 }
 
+/// What the ignored-group manager asked for this frame; the caller applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IgnoredGroupsCommand {
+    None,
+    Clear,
+    Prune,
+}
+
+/// One ignore entry as a single line: the first two files, then how many more
+/// the entry holds.
+pub(crate) fn ignored_group_summary(entry: &[String]) -> String {
+    let shown: Vec<&str> = entry.iter().take(2).map(String::as_str).collect();
+    let mut summary = shown.join(", ");
+    if entry.len() > 2 {
+        summary.push_str(&format!(", +{} more", entry.len() - 2));
+    }
+    summary
+}
+
+/// The ignored-group manager: one summary line per entry plus the bulk
+/// actions. Returns the action clicked this frame; it has no side effects, so
+/// it can be tested headlessly.
+pub(crate) fn ignored_groups_section(
+    ui: &mut egui::Ui,
+    entries: &[Vec<String>],
+) -> IgnoredGroupsCommand {
+    let mut command = IgnoredGroupsCommand::None;
+    ui.vertical(|ui| {
+        if entries.is_empty() {
+            ui.weak("No ignored groups.");
+        }
+        for entry in entries {
+            ui.label(ignored_group_summary(entry));
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Clear all").clicked() {
+                command = IgnoredGroupsCommand::Clear;
+            }
+            if ui.button("Prune missing").clicked() {
+                command = IgnoredGroupsCommand::Prune;
+            }
+        });
+    });
+    command
+}
+
 /// One status-line note for the files the PDQ pass had to skip: the count
 /// plus the first message, so a long error list cannot flood the toolbar.
 fn pdq_note(errors: &[(PathBuf, String)]) -> Option<String> {
@@ -757,6 +803,9 @@ pub struct GuiApp {
     /// Per-member pan in UV units, clamped by `clamp_pan`.
     pub(crate) compare_pan: HashMap<PathBuf, egui::Vec2>,
     pub(crate) compare_show_diff: bool,
+    /// Ignored-group entries shown by the settings manager; `None` until the
+    /// section is first drawn, then reloaded after every command.
+    pub(crate) ignored_groups_view: Option<Vec<Vec<String>>>,
 }
 
 /// How a duplicate is replaced with a link to its keeper.
@@ -903,6 +952,7 @@ impl GuiApp {
             compare_zoom: 1.0,
             compare_pan: HashMap::new(),
             compare_show_diff: false,
+            ignored_groups_view: None,
         };
         app.start_scan();
         app
@@ -1792,6 +1842,8 @@ impl GuiApp {
         // Ignoring reshuffles the results, so the selection may change with
         // the next scan: keep its current state undoable first.
         self.selection_undo.push(&self.selected);
+        // The settings manager's list is now stale: reload it on next draw.
+        self.ignored_groups_view = None;
         let paths: Vec<String> = group
             .paths
             .iter()
@@ -1806,6 +1858,36 @@ impl GuiApp {
             Err(err) => {
                 self.status = format!("Cannot open cache: {err}. Check the database path.")
             }
+        }
+    }
+
+    /// Reloads the ignored-group list from the cache into `ignored_groups_view`.
+    /// A cache that cannot be opened shows an empty list, like a fresh one.
+    pub(crate) fn refresh_ignored_groups(&mut self) {
+        self.ignored_groups_view = Some(
+            Cache::open(&self.db)
+                .and_then(|cache| cache.ignored_groups())
+                .unwrap_or_default(),
+        );
+    }
+
+    /// Applies a manager command to the cache, reloads the view and rescans:
+    /// the ignore list changes which groups are reported.
+    pub(crate) fn handle_ignored_groups_command(&mut self, command: IgnoredGroupsCommand) {
+        if command == IgnoredGroupsCommand::None {
+            return;
+        }
+        let outcome = Cache::open(&self.db).and_then(|cache| match command {
+            IgnoredGroupsCommand::Clear => cache.clear_ignored_groups(),
+            IgnoredGroupsCommand::Prune => cache.prune_ignored_groups().map(|_| ()),
+            IgnoredGroupsCommand::None => Ok(()),
+        });
+        match outcome {
+            Ok(()) => {
+                self.refresh_ignored_groups();
+                self.start_scan();
+            }
+            Err(err) => self.status = format!("Cannot update ignored groups: {err}"),
         }
     }
 
@@ -2915,5 +2997,39 @@ mod tests {
         // Disabled stays disabled, and an already-cancelled scan never starts it.
         assert!(!should_run_partial(false, false, None));
         assert!(!should_run_partial(true, true, None));
+    }
+
+    #[test]
+    fn ignored_group_summary_names_the_files() {
+        assert_eq!(ignored_group_summary(&["a.mp4".into()]), "a.mp4");
+        assert_eq!(
+            ignored_group_summary(&["a.mp4".into(), "b.mp4".into()]),
+            "a.mp4, b.mp4"
+        );
+        assert_eq!(
+            ignored_group_summary(&["a.mp4".into(), "b.mp4".into(), "c.mp4".into()]),
+            "a.mp4, b.mp4, +1 more"
+        );
+    }
+
+    #[test]
+    fn kittest_clicks_the_ignored_group_buttons() {
+        use egui_kittest::kittest::Queryable;
+
+        let entries = vec![vec!["a.mp4".to_string(), "b.mp4".to_string()]];
+        let command = std::cell::Cell::new(IgnoredGroupsCommand::None);
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            command.set(ignored_groups_section(ui, &entries));
+        });
+        harness.run();
+        assert!(harness.query_by_label("a.mp4, b.mp4").is_some());
+        // One step processes the queued click events; a full run would settle
+        // extra frames afterwards, each returning a fresh `None`.
+        harness.get_by_label("Clear all").click();
+        harness.step();
+        assert_eq!(command.get(), IgnoredGroupsCommand::Clear);
+        harness.get_by_label("Prune missing").click();
+        harness.step();
+        assert_eq!(command.get(), IgnoredGroupsCommand::Prune);
     }
 }
