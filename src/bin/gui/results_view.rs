@@ -100,6 +100,26 @@ impl Column {
         Column::Modified,
     ];
 
+    /// Stable key of the column in the saved settings.
+    pub fn key(self) -> &'static str {
+        match self {
+            Column::Path => "path",
+            Column::Size => "size",
+            Column::Duration => "duration",
+            Column::Resolution => "resolution",
+            Column::Codec => "codec",
+            Column::Bitrate => "bitrate",
+            Column::Fps => "fps",
+            Column::Similarity => "similarity",
+            Column::Modified => "modified",
+        }
+    }
+
+    /// Column for a saved key; `None` for a key this build does not know.
+    pub fn from_key(key: &str) -> Option<Column> {
+        Column::ALL.into_iter().find(|column| column.key() == key)
+    }
+
     /// Header text of the column.
     pub fn label(self, lang: Lang) -> &'static str {
         match self {
@@ -157,15 +177,71 @@ impl Column {
         }
     }
 
-    /// Width policy of the column in the table.
-    fn table_column(self) -> TableColumn {
+    /// Width policy of the column in the table: the saved width when there is
+    /// one, the built-in default otherwise.
+    fn table_column(self, saved: Option<f32>) -> TableColumn {
+        let at_least = match self {
+            Column::Path => 90.0,
+            Column::Modified => 70.0,
+            Column::Size | Column::Bitrate => 56.0,
+            _ => 44.0,
+        };
+        if let Some(width) = saved {
+            return TableColumn::initial(width).at_least(at_least).clip(true);
+        }
         match self {
-            Column::Path => TableColumn::remainder().at_least(90.0).clip(true),
-            Column::Modified => TableColumn::initial(130.0).at_least(70.0).clip(true),
-            Column::Size | Column::Bitrate => TableColumn::auto().at_least(56.0).clip(true),
-            _ => TableColumn::auto().at_least(44.0).clip(true),
+            Column::Path => TableColumn::remainder().at_least(at_least).clip(true),
+            Column::Modified => TableColumn::initial(130.0).at_least(at_least).clip(true),
+            _ => TableColumn::auto().at_least(at_least).clip(true),
         }
     }
+}
+
+/// Every column in the saved order: unknown and duplicate keys are dropped
+/// and columns missing from the saved order are appended in [`Column::ALL`]
+/// order.
+fn full_column_order(order: &[String]) -> Vec<Column> {
+    let mut columns: Vec<Column> = Vec::new();
+    for key in order {
+        if let Some(column) = Column::from_key(key) {
+            if !columns.contains(&column) {
+                columns.push(column);
+            }
+        }
+    }
+    for column in Column::ALL {
+        if !columns.contains(&column) {
+            columns.push(column);
+        }
+    }
+    columns
+}
+
+/// The visible columns in the saved order, with the same cleanup as
+/// [`full_column_order`].
+pub fn ordered_columns(columns: &ColumnVisibility, order: &[String]) -> Vec<Column> {
+    full_column_order(order)
+        .into_iter()
+        .filter(|column| column.visible(columns))
+        .collect()
+}
+
+/// Column widths paired with their column keys, for the saved settings.
+/// Widths beyond the column list are ignored.
+pub fn capture_widths(columns: &[Column], widths: &[f32]) -> Vec<(String, f32)> {
+    columns
+        .iter()
+        .zip(widths)
+        .map(|(column, width)| (column.key().to_string(), *width))
+        .collect()
+}
+
+/// Saved width of one column, if any.
+fn saved_width(widths: &[(String, f32)], column: Column) -> Option<f32> {
+    widths
+        .iter()
+        .find(|(key, _)| key == column.key())
+        .map(|(_, width)| *width)
 }
 
 /// Column the results are sorted by.
@@ -472,7 +548,8 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
 
     let effective = app.keeper_memo.effective();
     let best_members = app.keeper_memo.best();
-    let columns = app.settings.columns.clone();
+    let visible_columns = ordered_columns(&app.settings.columns, &app.settings.column_order);
+    let saved_widths = app.settings.column_widths.clone();
     let compact = app.settings.compact_rows;
     let show_delta = app.settings.show_delta;
     let scanning = app.scanning;
@@ -482,6 +559,11 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
     let aliases = &app.aliases;
     let active_sort = app.sort_column;
     let descending = app.sort_descending;
+    // Cloned before the table borrows `ui`, for the pointer state read while
+    // capturing widths.
+    let ctx = ui.ctx().clone();
+    // Column widths read from the table body this frame, if it was drawn.
+    let mut captured_widths: Option<Vec<(String, f32)>> = None;
 
     // Clicks are collected while the table borrows the app and applied once
     // it is done, so no closure has to hold a mutable borrow of the app.
@@ -505,10 +587,8 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
         .column(TableColumn::exact(104.0))
         // Group label, actions and the separator between groups.
         .column(TableColumn::initial(180.0).at_least(120.0).clip(true));
-    for column in Column::ALL {
-        if column.visible(&columns) {
-            table = table.column(column.table_column());
-        }
+    for column in &visible_columns {
+        table = table.column(column.table_column(saved_width(&saved_widths, *column)));
     }
     table
         .header(TABLE_HEADER_HEIGHT, |mut header| {
@@ -528,10 +608,8 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
                     sort_click = Some(SortColumn::Group);
                 }
             });
-            for column in Column::ALL {
-                if !column.visible(&columns) {
-                    continue;
-                }
+            for column in &visible_columns {
+                let column = *column;
                 header.col(|ui| match column.sort_column() {
                     Some(sort) => {
                         if sort_header(
@@ -552,6 +630,13 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
             }
         })
         .body(|body| {
+            // Widths are only stable once a resize drag is over; the three
+            // fixed columns come first, then the visible ones.
+            if !ctx.input(|input| input.pointer.any_down()) {
+                if let Some(widths) = body.widths().get(3..) {
+                    captured_widths = Some(capture_widths(&visible_columns, widths));
+                }
+            }
             let mut previous_group: Option<usize> = None;
             body.rows(row_height, rows.len(), |mut row| {
                 let data = &rows[row.index()];
@@ -621,10 +706,8 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
                         );
                     }
                 });
-                for column in Column::ALL {
-                    if !column.visible(&columns) {
-                        continue;
-                    }
+                for column in &visible_columns {
+                    let column = *column;
                     row.col(|ui| {
                         let entry = entries_by_path.get(data.path.as_path()).copied();
                         match column {
@@ -661,6 +744,15 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
             row_metrics.row_rect(table_top_left, table_width, index),
             Some(egui::Align::Center),
         );
+    }
+
+    // A width change is saved only once it differs from the file, so a drag
+    // that ends on the same width writes nothing.
+    if let Some(widths) = captured_widths {
+        if widths != saved_widths {
+            app.settings.column_widths = widths;
+            app.persist_settings();
+        }
     }
 
     if let Some(clicked) = sort_click {
@@ -755,17 +847,40 @@ fn handle_shortcuts(app: &mut GuiApp, ctx: &egui::Context) -> bool {
 fn column_toolbar(app: &mut GuiApp, ui: &mut egui::Ui) {
     let lang = app.settings.language;
     let mut columns = app.settings.columns.clone();
+    let mut order = full_column_order(&app.settings.column_order);
     let mut compact = app.settings.compact_rows;
     let mut show_delta = app.settings.show_delta;
     let mut dupes_only = app.settings.dupes_only;
     let mut changed = false;
+    let mut reordered = false;
     ui.horizontal(|ui| {
         ui.menu_button(tr(lang, "⚙ Columns"), |ui| {
             ui.set_min_width(180.0);
-            for column in Column::ALL {
-                changed |= ui
-                    .checkbox(column.flag(&mut columns), column.label(lang))
-                    .changed();
+            let mut swap: Option<(usize, usize)> = None;
+            for (index, column) in order.iter().copied().enumerate() {
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .checkbox(column.flag(&mut columns), column.label(lang))
+                        .changed();
+                    if ui
+                        .add_enabled(index > 0, egui::Button::new("↑").small())
+                        .on_hover_text(tr(lang, "Move up"))
+                        .clicked()
+                    {
+                        swap = Some((index, index - 1));
+                    }
+                    if ui
+                        .add_enabled(index + 1 < order.len(), egui::Button::new("↓").small())
+                        .on_hover_text(tr(lang, "Move down"))
+                        .clicked()
+                    {
+                        swap = Some((index, index + 1));
+                    }
+                });
+            }
+            if let Some((a, b)) = swap {
+                order.swap(a, b);
+                reordered = true;
             }
             ui.separator();
             changed |= ui.checkbox(&mut compact, tr(lang, "Compact rows")).changed();
@@ -782,11 +897,17 @@ fn column_toolbar(app: &mut GuiApp, ui: &mut egui::Ui) {
             .on_hover_text(tr(lang, "Hide each group's keeper row"))
             .changed();
     });
-    if changed {
+    if changed || reordered {
         app.settings.columns = columns;
         app.settings.compact_rows = compact;
         app.settings.show_delta = show_delta;
         app.settings.dupes_only = dupes_only;
+        if reordered {
+            app.settings.column_order = order
+                .iter()
+                .map(|column| column.key().to_string())
+                .collect();
+        }
         app.persist_settings();
     }
 }
@@ -1153,6 +1274,35 @@ mod tests {
         columns.codec = false;
         assert!(!Column::Codec.visible(&columns));
         assert!(Column::Size.visible(&columns));
+    }
+
+    #[test]
+    fn saved_order_is_honoured_and_stale_entries_are_ignored() {
+        let columns = ColumnVisibility::default();
+        let order = vec![
+            "modified".to_string(),
+            "path".to_string(),
+            "gone".to_string(),
+            "path".to_string(),
+        ];
+        let ordered = ordered_columns(&columns, &order);
+        assert_eq!(ordered[0], Column::Modified);
+        assert_eq!(ordered[1], Column::Path);
+        // Unknown and duplicate keys are dropped; the rest keep their default order.
+        assert_eq!(ordered.iter().filter(|c| **c == Column::Path).count(), 1);
+        assert_eq!(ordered.len(), Column::ALL.len());
+    }
+
+    #[test]
+    fn widths_are_captured_by_column_key() {
+        let columns = [Column::Path, Column::Size];
+        assert_eq!(
+            capture_widths(&columns, &[321.0, 56.0]),
+            vec![
+                ("path".to_string(), 321.0),
+                ("size".to_string(), 56.0)
+            ]
+        );
     }
 
     #[test]

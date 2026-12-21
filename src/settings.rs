@@ -134,6 +134,10 @@ pub struct GuiSettings {
     pub session_path: String,
     pub export_path: String,
     pub columns: ColumnVisibility,
+    /// Result-table column order, by column key; empty means the default order.
+    pub column_order: Vec<String>,
+    /// Result-table column widths, by column key.
+    pub column_widths: Vec<(String, f32)>,
     pub filter: ResultsFilter,
     pub drafts: SettingsDrafts,
     pub quality_order: Vec<QualityCriterion>,
@@ -168,6 +172,8 @@ impl Default for GuiSettings {
             session_path: "session.json".to_string(),
             export_path: "report.json".to_string(),
             columns: ColumnVisibility::default(),
+            column_order: Vec::new(),
+            column_widths: Vec::new(),
             filter: ResultsFilter::default(),
             drafts: SettingsDrafts::default(),
             quality_order: QualityCriteria::default().order,
@@ -508,6 +514,23 @@ mod tests {
         let loaded = GuiSettings::load(&path);
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.settings.language, Lang::Japanese);
+        assert_eq!(loaded.settings, settings);
+    }
+
+    #[test]
+    fn column_layout_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            column_order: vec!["modified".into(), "path".into()],
+            column_widths: vec![("path".into(), 321.0), ("size".into(), 56.0)],
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.column_order, settings.column_order);
+        assert_eq!(loaded.settings.column_widths, settings.column_widths);
         assert_eq!(loaded.settings, settings);
     }
 
