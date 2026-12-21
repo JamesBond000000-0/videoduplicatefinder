@@ -244,6 +244,20 @@ fn saved_width(widths: &[(String, f32)], column: Column) -> Option<f32> {
         .map(|(_, width)| *width)
 }
 
+/// Whether the table layout changed since the last frame, remembering the
+/// current one under `id`. The table keeps its column widths by position, so
+/// a changed layout has to drop that state or widths stay with the position
+/// instead of the column and get saved under the wrong key.
+fn layout_changed(ctx: &egui::Context, id: egui::Id, columns: &[Column]) -> bool {
+    let signature: Vec<&'static str> = columns.iter().map(|column| column.key()).collect();
+    let previous = ctx.data_mut(|data| data.get_temp::<Vec<&'static str>>(id));
+    let changed = previous.as_deref() != Some(signature.as_slice());
+    if changed {
+        ctx.data_mut(|data| data.insert_temp(id, signature));
+    }
+    changed
+}
+
 /// Column the results are sorted by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SortColumn {
@@ -549,6 +563,13 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
     let effective = app.keeper_memo.effective();
     let best_members = app.keeper_memo.best();
     let visible_columns = ordered_columns(&app.settings.columns, &app.settings.column_order);
+    // Column widths are stored by position: drop them when the columns or
+    // their order change, before this frame's widths are captured.
+    let layout_changed = layout_changed(
+        ui.ctx(),
+        egui::Id::unique("results_table_layout"),
+        &visible_columns,
+    );
     let saved_widths = app.settings.column_widths.clone();
     let compact = app.settings.compact_rows;
     let show_delta = app.settings.show_delta;
@@ -589,6 +610,9 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
         .column(TableColumn::initial(180.0).at_least(120.0).clip(true));
     for column in &visible_columns {
         table = table.column(column.table_column(saved_width(&saved_widths, *column)));
+    }
+    if layout_changed {
+        table.reset();
     }
     table
         .header(TABLE_HEADER_HEIGHT, |mut header| {
@@ -1302,6 +1326,26 @@ mod tests {
                 ("path".to_string(), 321.0),
                 ("size".to_string(), 56.0)
             ]
+        );
+    }
+
+    #[test]
+    fn a_layout_change_is_detected_once() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("task4_layout_test");
+        let layout = [Column::Path, Column::Size];
+        assert!(layout_changed(&ctx, id, &layout), "first sight is a change");
+        assert!(
+            !layout_changed(&ctx, id, &layout),
+            "an unchanged layout keeps the table state"
+        );
+        let reordered = [Column::Size, Column::Path];
+        assert!(layout_changed(&ctx, id, &reordered), "a reorder is a change");
+        assert!(!layout_changed(&ctx, id, &reordered));
+        let hidden = [Column::Size];
+        assert!(
+            layout_changed(&ctx, id, &hidden),
+            "hiding a column is a change"
         );
     }
 
