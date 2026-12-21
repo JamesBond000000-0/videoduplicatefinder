@@ -326,20 +326,21 @@ pub(crate) fn ignored_group_summary(entry: &[String]) -> String {
 pub(crate) fn ignored_groups_section(
     ui: &mut egui::Ui,
     entries: &[Vec<String>],
+    lang: Lang,
 ) -> IgnoredGroupsCommand {
     let mut command = IgnoredGroupsCommand::None;
     ui.vertical(|ui| {
         if entries.is_empty() {
-            ui.weak("No ignored groups.");
+            ui.weak(tr(lang, "No ignored groups."));
         }
         for entry in entries {
             ui.label(ignored_group_summary(entry));
         }
         ui.horizontal(|ui| {
-            if ui.button("Clear all").clicked() {
+            if ui.button(tr(lang, "Clear all")).clicked() {
                 command = IgnoredGroupsCommand::Clear;
             }
-            if ui.button("Prune missing").clicked() {
+            if ui.button(tr(lang, "Prune missing")).clicked() {
                 command = IgnoredGroupsCommand::Prune;
             }
         });
@@ -3431,7 +3432,7 @@ mod tests {
         let entries = vec![vec!["a.mp4".to_string(), "b.mp4".to_string()]];
         let command = std::cell::Cell::new(IgnoredGroupsCommand::None);
         let mut harness = egui_kittest::Harness::new_ui(|ui| {
-            command.set(ignored_groups_section(ui, &entries));
+            command.set(ignored_groups_section(ui, &entries, Lang::English));
         });
         harness.run();
         assert!(harness.query_by_label("a.mp4, b.mp4").is_some());

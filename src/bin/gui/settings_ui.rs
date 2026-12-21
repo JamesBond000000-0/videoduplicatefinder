@@ -65,6 +65,7 @@ const SECTIONS: &[Section] = &[
     Section {
         title: "General",
         rows: &[
+            ("Language", language_row),
             ("Dark mode", dark_mode_row),
             ("Compact rows", compact_rows_row),
             ("Show delta", show_delta_row),
@@ -344,6 +345,41 @@ fn bool_row(
     rescan_on_change(ui, scanning, lang, |ui| {
         ui.checkbox(value, tr(lang, label)).changed()
     })
+}
+
+/// Applies a picked language: true (and the new value stored) only when it
+/// differs, so a repeated pick neither rescans the window nor persists again.
+fn apply_language(current: &mut Lang, picked: Option<Lang>) -> bool {
+    match picked {
+        Some(lang) if lang != *current => {
+            *current = lang;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The language picker: returns the newly chosen language, if changed. Each
+/// option is labelled with the language's own name, so those labels are never
+/// translated.
+fn language_picker(ui: &mut egui::Ui, current: Lang, label: &str) -> Option<Lang> {
+    let mut chosen = current;
+    egui::ComboBox::from_label(label)
+        .selected_text(chosen.label())
+        .show_ui(ui, |ui| {
+            for option in [Lang::English, Lang::Japanese] {
+                ui.selectable_value(&mut chosen, option, option.label());
+            }
+        });
+    (chosen != current).then_some(chosen)
+}
+
+/// The language row: a change is persisted by the caller and takes effect on
+/// the next frame, since the window reads the language once per frame.
+fn language_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
+    let picked = language_picker(ui, lang, tr(lang, "Language"));
+    apply_language(&mut app.settings.language, picked)
 }
 
 fn dark_mode_row(ui: &mut egui::Ui, app: &mut GuiApp, ctx: &egui::Context) -> bool {
@@ -1506,7 +1542,7 @@ fn ignored_groups_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context)
     }
     let command = {
         let entries = app.ignored_groups_view.as_deref().unwrap_or(&[]);
-        crate::app::ignored_groups_section(ui, entries)
+        crate::app::ignored_groups_section(ui, entries, lang)
     };
     app.handle_ignored_groups_command(command);
     false
@@ -1909,6 +1945,16 @@ fn close_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picking_a_new_language_changes_the_setting_once() {
+        let mut lang = Lang::English;
+        assert!(!apply_language(&mut lang, None));
+        assert!(!apply_language(&mut lang, Some(Lang::English)));
+        assert!(apply_language(&mut lang, Some(Lang::Japanese)));
+        assert_eq!(lang, Lang::Japanese);
+        assert!(!apply_language(&mut lang, Some(Lang::Japanese)));
+    }
 
     #[test]
     fn rows_match_in_either_language() {
