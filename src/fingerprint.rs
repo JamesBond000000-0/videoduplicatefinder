@@ -1,3 +1,5 @@
+use crate::config::ScaleFilter;
+
 pub const GRAY_SIDE: usize = 32;
 pub const GRAY_LEN: usize = GRAY_SIDE * GRAY_SIDE;
 
@@ -14,12 +16,25 @@ pub const BRIGHTNESS_SCALE_PER_PIXEL: f32 = 256.0;
 /// video: evenly spaced, never the very first or last frame. Accumulated in f32
 /// exactly like VDF, because the values key the cached gray frames.
 pub fn sample_positions(thumbnail_count: usize) -> Vec<f32> {
+    sample_positions_in_range(thumbnail_count, 0.0, 1.0)
+}
+
+/// Like [`sample_positions`], but squashed into the relative range `start..end`
+/// of the video (both clamped to 0..1, swapped when `start > end`). Positions
+/// key the cache, so a different range naturally resamples. Consecutive equal
+/// positions are dropped: a degenerate or very narrow range would otherwise
+/// repeat a position and collide on the cache's (path, position) key.
+pub fn sample_positions_in_range(thumbnail_count: usize, start: f32, end: f32) -> Vec<f32> {
+    let (start, end) = if start <= end { (start, end) } else { (end, start) };
+    let start = start.clamp(0.0, 1.0);
+    let end = end.clamp(0.0, 1.0);
     let mut positions = Vec::with_capacity(thumbnail_count);
     let mut position_counter = 0f32;
     for _ in 0..thumbnail_count {
         position_counter += 1.0f32 / (thumbnail_count + 1) as f32;
-        positions.push(position_counter);
+        positions.push(start + position_counter * (end - start));
     }
+    positions.dedup();
     positions
 }
 
@@ -81,6 +96,27 @@ pub fn percentage_difference_masked(
         counter += 1;
     }
     diff as f32 / counter as f32 / BRIGHTNESS_SCALE_PER_PIXEL
+}
+
+/// Mean squared error between two gray frames, in squared pixel units. Same
+/// length assert convention as [`percentage_difference`].
+pub fn mean_squared_error(a: &[u8], b: &[u8]) -> f32 {
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "gray frame length mismatch: {} vs {} bytes",
+        a.len(),
+        b.len()
+    );
+    let sum: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| {
+            let diff = x.abs_diff(y) as u64;
+            diff * diff
+        })
+        .sum();
+    sum as f32 / a.len() as f32
 }
 
 /// False when at least `dark_percent`% of pixels are near-black (dark frame guard).
@@ -384,6 +420,20 @@ pub fn bit_len(side: usize) -> u32 {
 /// When `gray` is not `from_side × from_side` bytes, or `to_side` is zero or
 /// does not divide `from_side`.
 pub fn downscale_gray(gray: &[u8], from_side: usize, to_side: usize) -> Vec<u8> {
+    downscale_gray_with(gray, from_side, to_side, ScaleFilter::Box)
+}
+
+/// Downscale of a square 8-bit gray image with the selected resampling filter.
+///
+/// # Panics
+/// When `gray` is not `from_side × from_side` bytes, or `to_side` is zero or
+/// does not divide `from_side`.
+pub fn downscale_gray_with(
+    gray: &[u8],
+    from_side: usize,
+    to_side: usize,
+    filter: ScaleFilter,
+) -> Vec<u8> {
     assert_eq!(
         gray.len(),
         from_side * from_side,
@@ -397,17 +447,120 @@ pub fn downscale_gray(gray: &[u8], from_side: usize, to_side: usize) -> Vec<u8> 
     if factor == 1 {
         return gray.to_vec();
     }
-    let block_area = (factor * factor) as u32;
     let mut out = vec![0u8; to_side * to_side];
-    for y in 0..to_side {
-        for x in 0..to_side {
-            let mut sum = 0u32;
-            for dy in 0..factor {
-                for dx in 0..factor {
-                    sum += gray[(y * factor + dy) * from_side + x * factor + dx] as u32;
+    match filter {
+        ScaleFilter::Box => {
+            let block_area = (factor * factor) as u32;
+            for y in 0..to_side {
+                for x in 0..to_side {
+                    let mut sum = 0u32;
+                    for dy in 0..factor {
+                        for dx in 0..factor {
+                            sum += gray[(y * factor + dy) * from_side + x * factor + dx] as u32;
+                        }
+                    }
+                    out[y * to_side + x] = (sum / block_area) as u8;
                 }
             }
-            out[y * to_side + x] = (sum / block_area) as u8;
+        }
+        ScaleFilter::Nearest => {
+            for y in 0..to_side {
+                for x in 0..to_side {
+                    out[y * to_side + x] =
+                        gray[(y * factor + factor / 2) * from_side + x * factor + factor / 2];
+                }
+            }
+        }
+        ScaleFilter::Triangle => {
+            let scale = factor as f32;
+            let last = (from_side - 1) as f32;
+            for y in 0..to_side {
+                let sy = ((y as f32 + 0.5) * scale - 0.5).clamp(0.0, last);
+                let y0 = sy.floor() as usize;
+                let y1 = (y0 + 1).min(from_side - 1);
+                let wy = sy - y0 as f32;
+                for x in 0..to_side {
+                    let sx = ((x as f32 + 0.5) * scale - 0.5).clamp(0.0, last);
+                    let x0 = sx.floor() as usize;
+                    let x1 = (x0 + 1).min(from_side - 1);
+                    let wx = sx - x0 as f32;
+                    let top = gray[y0 * from_side + x0] as f32 * (1.0 - wx)
+                        + gray[y0 * from_side + x1] as f32 * wx;
+                    let bottom = gray[y1 * from_side + x0] as f32 * (1.0 - wx)
+                        + gray[y1 * from_side + x1] as f32 * wx;
+                    out[y * to_side + x] = (top * (1.0 - wy) + bottom * wy) as u8;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Uniform-border crop rectangle `(x, y, width, height)` of a square gray
+/// image: trims rows/columns from each edge while their value spread stays
+/// within `tolerance`, at most `side / 4` per edge so the kept region is never
+/// smaller than half the side.
+///
+/// # Panics
+/// When `gray` is not exactly `side * side` bytes.
+pub fn crop_uniform_borders(
+    gray: &[u8],
+    side: usize,
+    tolerance: u8,
+) -> (usize, usize, usize, usize) {
+    assert_eq!(gray.len(), side * side, "gray image must be side x side");
+    let max_trim = side / 4;
+    let spread = |values: &mut dyn Iterator<Item = u8>| {
+        let (min, max) = values.fold((u8::MAX, 0u8), |(min, max), v| (min.min(v), max.max(v)));
+        max - min
+    };
+    let row_uniform =
+        |y: usize| spread(&mut gray[y * side..(y + 1) * side].iter().copied()) <= tolerance;
+    let column_uniform = |x: usize| spread(&mut (0..side).map(|y| gray[y * side + x])) <= tolerance;
+
+    let mut top = 0;
+    while top < max_trim && row_uniform(top) {
+        top += 1;
+    }
+    let mut bottom = 0;
+    while bottom < max_trim && row_uniform(side - 1 - bottom) {
+        bottom += 1;
+    }
+    let mut left = 0;
+    while left < max_trim && column_uniform(left) {
+        left += 1;
+    }
+    let mut right = 0;
+    while right < max_trim && column_uniform(side - 1 - right) {
+        right += 1;
+    }
+    (left, top, side - left - right, side - top - bottom)
+}
+
+/// Nearest-neighbour resample of `rect` `(x, y, width, height)` inside a square
+/// gray image to a `to_side` × `to_side` output: output pixel `(ox, oy)` reads
+/// `(x + ox * width / to_side, y + oy * height / to_side)`.
+///
+/// # Panics
+/// When `gray` is not exactly `from_side * from_side` bytes.
+pub fn resize_region_nearest(
+    gray: &[u8],
+    from_side: usize,
+    rect: (usize, usize, usize, usize),
+    to_side: usize,
+) -> Vec<u8> {
+    assert_eq!(
+        gray.len(),
+        from_side * from_side,
+        "gray image must be from_side x from_side"
+    );
+    let (x0, y0, width, height) = rect;
+    let mut out = vec![0u8; to_side * to_side];
+    for oy in 0..to_side {
+        let sy = y0 + oy * height / to_side;
+        for ox in 0..to_side {
+            let sx = x0 + ox * width / to_side;
+            out[oy * to_side + ox] = gray[sy * from_side + sx];
         }
     }
     out
@@ -569,6 +722,16 @@ mod tests {
     }
 
     #[test]
+    fn sample_range_maps_positions_and_defaults_to_the_whole_video() {
+        assert_eq!(sample_positions_in_range(2, 0.0, 1.0), sample_positions(2));
+        let middle = sample_positions_in_range(2, 0.25, 0.75);
+        assert!((middle[0] - (0.25 + (1.0 / 3.0) * 0.5)).abs() < 1e-6);
+        assert!((middle[1] - (0.25 + (2.0 / 3.0) * 0.5)).abs() < 1e-6);
+        // A degenerate range repeats one position; it must be sampled once.
+        assert_eq!(sample_positions_in_range(2, 0.6, 0.6), vec![0.6f32]);
+    }
+
+    #[test]
     fn timestamp_is_position_times_duration() {
         assert_eq!(sample_timestamp(10.0, 0.5, 0.0), 5.0);
         // Cap applies before the position is applied.
@@ -626,6 +789,13 @@ mod tests {
         a[2] = 0xEF;
         b[2] = 0xEF;
         assert_eq!(percentage_difference_masked(&a, &b, true, true), 0.0);
+    }
+
+    #[test]
+    fn mean_squared_error_is_zero_for_equal_frames() {
+        assert_eq!(mean_squared_error(&[10, 20, 30], &[10, 20, 30]), 0.0);
+        assert_eq!(mean_squared_error(&[0, 255], &[255, 0]), 65025.0);
+        assert!((mean_squared_error(&[0, 10], &[10, 0]) - 100.0).abs() < 1e-6);
     }
 
     // ---- dark frame guard ----
@@ -1013,5 +1183,76 @@ mod tests {
         assert_eq!(hash_words(&frame, FingerprintKind::AHash, side), vec![ahash(&frame)]);
         assert_eq!(hash_words(&frame, FingerprintKind::DHash, side), vec![dhash(&frame)]);
         assert_eq!(hash_words(&frame, FingerprintKind::WHash, side), vec![whash(&frame)]);
+    }
+
+    // ---- downscale filter selection ----
+
+    #[test]
+    fn scale_filters_agree_on_flat_blocks_and_differ_on_gradients() {
+        // 4x4 horizontal gradient, downscaled to 2x2 (factor 2).
+        let gradient: Vec<u8> = (0..16).map(|i| (i % 4) as u8 * 60).collect();
+        let boxed = downscale_gray_with(&gradient, 4, 2, ScaleFilter::Box);
+        let nearest = downscale_gray_with(&gradient, 4, 2, ScaleFilter::Nearest);
+        let triangle = downscale_gray_with(&gradient, 4, 2, ScaleFilter::Triangle);
+        // Box averages each 2x2 block; Nearest takes its centre pixel.
+        assert_eq!(boxed, vec![30, 150, 30, 150]);
+        assert_eq!(nearest, vec![60, 180, 60, 180]);
+        // With factor 2 a tent is the block average, so it equals Box here; the
+        // factor-3 test below separates them.
+        assert_eq!(triangle, boxed);
+        // The default path is exactly the old function.
+        assert_eq!(downscale_gray(&gradient, 4, 2), boxed);
+
+        // 6x6 -> 2x2 (factor 3): tent weights the centre more than a flat average.
+        let spiky: Vec<u8> = (0..36).map(|i| if i % 3 == 1 { 255 } else { 0 }).collect();
+        assert_ne!(
+            downscale_gray_with(&spiky, 6, 2, ScaleFilter::Triangle),
+            downscale_gray_with(&spiky, 6, 2, ScaleFilter::Box)
+        );
+    }
+
+    #[test]
+    fn hash_side_eight_is_a_64_bit_hash() {
+        assert_eq!(bit_len(8), 64);
+    }
+
+    // ---- uniform-border crop ----
+
+    fn bars(side: usize, border: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; side * side];
+        for y in border..side - border {
+            for x in border..side - border {
+                frame[y * side + x] = 200;
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn uniform_borders_are_cropped_but_never_below_half() {
+        assert_eq!(crop_uniform_borders(&bars(32, 4), 32, 8), (4, 4, 24, 24));
+        // A featureless frame crops at most side/4 per edge, keeping half the side.
+        let solid = vec![0u8; 32 * 32];
+        let (_, _, width, height) = crop_uniform_borders(&solid, 32, 8);
+        assert_eq!((width, height), (16, 16));
+    }
+
+    #[test]
+    fn cropped_region_resamples_back_to_the_inner_pattern() {
+        // An 8x8 pattern scaled 2x inside 8-pixel uniform borders.
+        let inner: Vec<u8> = (0..64).map(|i| (i * 7 % 251) as u8).collect();
+        let mut framed = vec![0u8; 32 * 32];
+        for y in 0..8 {
+            for x in 0..8 {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        framed[(8 + y * 2 + dy) * 32 + 8 + x * 2 + dx] = inner[y * 8 + x];
+                    }
+                }
+            }
+        }
+        let rect = crop_uniform_borders(&framed, 32, 8);
+        assert_eq!(rect, (8, 8, 16, 16));
+        assert_eq!(resize_region_nearest(&framed, 32, rect, 8), inner);
     }
 }

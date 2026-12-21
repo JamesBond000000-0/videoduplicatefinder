@@ -121,4 +121,16 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn kittest_reads_the_rendered_path_label() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            ui.set_max_width(400.0);
+            path_label(ui, Path::new("a.mp4"), None);
+        });
+        harness.run();
+        assert!(harness.query_by_label("a.mp4").is_some());
+    }
 }

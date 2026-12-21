@@ -13,6 +13,38 @@ pub enum FingerprintKind {
     WHash,
 }
 
+/// Hash algorithm for exact-duplicate grouping and the `hash` command.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HashKind {
+    #[default]
+    Blake3,
+    Sha256,
+}
+
+/// Resampling filter used when a gray frame is downscaled for comparison.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleFilter {
+    /// Mean of each source block (the legacy behavior).
+    #[default]
+    Box,
+    /// Centre pixel of each source block.
+    Nearest,
+    /// Bilinear tent interpolation between source pixel centres.
+    Triangle,
+}
+
+impl HashKind {
+    /// The name used on the command line and in saved settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blake3 => "blake3",
+            Self::Sha256 => "sha256",
+        }
+    }
+}
+
 /// Named tolerance preset: applied once to a [`Config`] when selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,6 +132,10 @@ impl Default for AiModelSpec {
 #[serde(default)]
 pub struct Config {
     pub thumbnail_count: usize,
+    /// First relative position sampled per video (0..1, default 0).
+    pub sample_position_start: f32,
+    /// Last relative position sampled per video (0..1, default 1).
+    pub sample_position_end: f32,
     /// Similarity threshold in percent (VDF `Percent`, default 96).
     pub percent: f32,
     /// Quorum of sampled positions that must pass in pHash mode (default 0.6).
@@ -113,6 +149,12 @@ pub struct Config {
     /// clamped to 8/16/32 by [`Config::effective_comparison_side`]. pHash/PDQ
     /// keep their native size.
     pub comparison_side: usize,
+    /// Resampling filter used when downscaling gray frames for comparison.
+    pub scale_filter: ScaleFilter,
+    /// Crop uniform borders from gray frames before the grayscale comparison
+    /// (default false). pHash comparison uses hashes cached at scan time, so
+    /// the crop does not apply there.
+    pub crop_borders: bool,
     /// Side of the square hash grid for aHash/dHash/wHash; clamped to 8/16/32
     /// by [`Config::effective_hash_side`]. The default 8 reproduces the legacy
     /// 64-bit hashes.
@@ -149,6 +191,10 @@ pub struct Config {
     pub name_similarity_threshold: f32,
     /// Allowed size difference in percent for the `names` mode.
     pub name_size_tolerance_percent: f32,
+    /// `names` mode: also match plural/typo token forms.
+    pub name_fuzzy_tokens: bool,
+    /// `names` mode: blend token order into the similarity.
+    pub name_ordered: bool,
     /// Also compare horizontally mirrored frames (rotation/flip tolerance).
     pub compare_horizontally_flipped: bool,
     /// Also compare frames rotated by 90/180/270 degrees.
@@ -182,10 +228,16 @@ pub struct Config {
     /// Gitignore-style patterns excluded from the walk, matched against each
     /// root-relative path.
     pub excluded_patterns: Vec<String>,
+    /// Gitignore-style patterns that keep only matching files in the walk,
+    /// matched against each root-relative path; empty keeps every file.
+    pub included_patterns: Vec<String>,
     /// Deepest path level the walk descends to; files at this depth are kept.
     pub max_depth: Option<usize>,
     /// Also descend into hidden dot-directories (the quarantine folder stays excluded).
     pub include_hidden_dirs: bool,
+    /// Drop hidden dot-files from the walk; hidden directories are governed
+    /// separately by `include_hidden_dirs`. Explicit file roots bypass it.
+    pub exclude_hidden_files: bool,
     /// Follow symbolic links during the walk; loops and unreadable links are
     /// reported as skipped entries, never fatal.
     pub follow_symlinks: bool,
@@ -194,6 +246,21 @@ pub struct Config {
     pub include_symlinks: bool,
     /// Only group files that live under the same scan root.
     pub isolate_roots: bool,
+    /// Only group pairs whose file names are equal.
+    pub pair_same_name: bool,
+    /// Only group pairs whose file names differ.
+    pub pair_different_name: bool,
+    /// Only group pairs that live in the same folder.
+    pub pair_same_dirname: bool,
+    /// Only group pairs whose modification times differ by at most this many
+    /// milliseconds; unreadable files impose no constraint.
+    pub pair_mtime_window_millis: Option<i64>,
+    /// Only group pairs with the same width and height; unknown dimensions
+    /// impose no constraint.
+    pub pair_same_dimensions: bool,
+    /// Only group pairs captured on the same UTC day (EXIF date or container
+    /// creation time); unknown capture dates impose no constraint.
+    pub pair_same_capture_date: bool,
     /// Stay on the root's file system (device on Unix, drive on Windows).
     pub one_file_system: bool,
     /// Keep files modified at or after this time (ms since the Unix epoch).
@@ -223,6 +290,21 @@ pub struct Config {
     pub force_hardlink: bool,
     /// `exact` mode compares every file, not only video extensions.
     pub exact_include_all_files: bool,
+    /// Byte-compare files that share a hash before grouping them.
+    pub paranoid: bool,
+    /// Exact mode: only group files whose permissions are equal.
+    pub same_permissions: bool,
+    /// Hash algorithm used by exact mode and the `hash` command.
+    pub exact_hash: HashKind,
+    /// Bytes hashed from each end by exact mode's first stage (default 4096).
+    pub prehash_bytes: u64,
+    /// Bytes hashed from the start by exact mode's middle stage (default 65536).
+    pub midhash_bytes: u64,
+    /// Trust the staged hashes and skip the full content hash (dangerous:
+    /// same-size files can be grouped without being byte-identical).
+    pub skip_content_hash: bool,
+    /// Add 1 MiB and 16 MiB prefix stages before the full content hash.
+    pub progressive_hash: bool,
     /// Fully decode every scanned file to detect broken media (explicit cost).
     pub verify_media_decode: bool,
     /// Worker threads the scan may use; the storage device can lower it.
@@ -233,12 +315,16 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             thumbnail_count: 1,
+            sample_position_start: 0.0,
+            sample_position_end: 1.0,
             percent: 96.0,
             phash_required_matching_sample_ratio: 0.6,
             use_phashing: false,
             combine_grayscale_and_phash: false,
             fingerprint: FingerprintKind::Gray,
             comparison_side: 32,
+            scale_filter: ScaleFilter::Box,
+            crop_borders: false,
             hash_side: 8,
             tolerance_preset: None,
             percent_duration_difference: 20.0,
@@ -259,6 +345,8 @@ impl Default for Config {
             music_compare_content: false,
             name_similarity_threshold: 0.7,
             name_size_tolerance_percent: 25.0,
+            name_fuzzy_tokens: false,
+            name_ordered: false,
             compare_horizontally_flipped: false,
             compare_rotated: false,
             use_ssim_confirmation: false,
@@ -274,11 +362,19 @@ impl Default for Config {
             max_file_size: None,
             excluded_dirs: Vec::new(),
             excluded_patterns: Vec::new(),
+            included_patterns: Vec::new(),
             max_depth: None,
             include_hidden_dirs: false,
+            exclude_hidden_files: false,
             follow_symlinks: false,
             include_symlinks: false,
             isolate_roots: false,
+            pair_same_name: false,
+            pair_different_name: false,
+            pair_same_dirname: false,
+            pair_mtime_window_millis: None,
+            pair_same_dimensions: false,
+            pair_same_capture_date: false,
             one_file_system: false,
             modified_after_millis: None,
             modified_before_millis: None,
@@ -292,6 +388,13 @@ impl Default for Config {
             treat_hardlinks_as_one: true,
             force_hardlink: false,
             exact_include_all_files: false,
+            paranoid: false,
+            same_permissions: false,
+            exact_hash: HashKind::Blake3,
+            prehash_bytes: 4096,
+            midhash_bytes: 64 * 1024,
+            skip_content_hash: false,
+            progressive_hash: false,
             verify_media_decode: false,
             scan_threads: 4,
         }
@@ -595,6 +698,15 @@ mod tests {
     }
 
     #[test]
+    fn crop_borders_defaults_off_and_old_settings_still_load() {
+        assert!(!Config::default().crop_borders);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(!old.crop_borders);
+        let on: Config = serde_json::from_str(r#"{"crop_borders": true}"#).unwrap();
+        assert!(on.crop_borders);
+    }
+
+    #[test]
     fn config_roundtrips_through_json() {
         let config = Config {
             percent: 88.0,
@@ -656,6 +768,17 @@ mod tests {
         };
         let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(back.folder_states, config.folder_states);
+    }
+
+    #[test]
+    fn exact_hash_defaults_to_blake3_and_roundtrips() {
+        assert_eq!(Config::default().exact_hash, HashKind::Blake3);
+        // Old settings files without the key still load.
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.exact_hash, HashKind::Blake3);
+        let config = Config { exact_hash: HashKind::Sha256, ..Config::default() };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back.exact_hash, HashKind::Sha256);
     }
 
     #[test]

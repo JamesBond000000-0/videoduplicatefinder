@@ -4,7 +4,7 @@
 //! Every member of every group is one flat row. The group column carries the
 //! group number and its best difference (a separator line opens each group),
 //! the keeper radio and the quality badges live in their own column, and the
-//! group actions (preview, metadata, ignore, details, hardlink) are in the
+//! group actions (preview, metadata, ignore, details, link) are in the
 //! menu at the start of each group.
 
 use std::cmp::Ordering;
@@ -19,6 +19,7 @@ use videoduplicate::settings::{ColumnVisibility, ResultsFilter};
 
 use crate::app::{
     entries_by_path, format_bitrate, format_timestamp, human_size, resolve_keepers, GuiApp,
+    LinkKind, LinkRequest,
 };
 use crate::widgets;
 
@@ -656,8 +657,12 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
         // The keeper changed: the memoized resolution is stale.
         app.keeper_memo.invalidate();
     }
-    if let Some(pair) = actions.hardlink {
-        app.pending_hardlink = Some(pair);
+    if let Some((kind, keeper, member)) = actions.link {
+        app.pending_link = Some(LinkRequest {
+            kind,
+            keeper,
+            member,
+        });
     }
     if let Some(index) = actions.ignore {
         app.ignore_group(index);
@@ -881,11 +886,11 @@ struct GroupActions {
     ignore: Option<usize>,
     preview: Option<usize>,
     metadata: Option<usize>,
-    hardlink: Option<(PathBuf, PathBuf)>,
+    link: Option<(LinkKind, PathBuf, PathBuf)>,
 }
 
 /// The "⋯" menu of one group: window openers, ignore, member details and the
-/// hardlink replacement buttons.
+/// link replacement buttons.
 fn group_menu(
     ui: &mut egui::Ui,
     group_index: usize,
@@ -934,11 +939,12 @@ fn group_menu(
                 };
                 if let (Some(fa), Some(fb)) = (a.samples.first(), b.samples.first()) {
                     ui.monospace(format!(
-                        "pair {}-{}: gray diff {:.2}%, pHash hamming {}",
+                        "pair {}-{}: gray diff {:.2}%, MSE {:.0}, pHash hamming {}",
                         x + 1,
                         y + 1,
                         videoduplicate::fingerprint::percentage_difference(&fa.gray, &fb.gray)
                             * 100.0,
+                        videoduplicate::fingerprint::mean_squared_error(&fa.gray, &fb.gray),
                         (fa.phash ^ fb.phash).count_ones()
                     ));
                 }
@@ -960,22 +966,25 @@ fn group_menu(
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| member.display().to_string()),
                 );
-                let button = ui.add_enabled(
-                    !scanning,
-                    egui::Button::new("Replace with hardlink to keeper"),
-                );
-                let button = if scanning {
-                    button.on_disabled_hover_text("Wait for the scan to finish")
-                } else {
-                    button.on_hover_text(format!(
-                        "{} becomes a hardlink to {}",
-                        member.display(),
-                        keeper.display()
-                    ))
-                };
-                if button.clicked() {
-                    actions.hardlink = Some((keeper.to_path_buf(), member.clone()));
-                    ui.close();
+                for kind in [LinkKind::Hardlink, LinkKind::Symlink, LinkKind::Reflink] {
+                    let button = ui.add_enabled(
+                        !scanning,
+                        egui::Button::new(format!("Replace with {} to keeper", kind.label())),
+                    );
+                    let button = if scanning {
+                        button.on_disabled_hover_text("Wait for the scan to finish")
+                    } else {
+                        button.on_hover_text(format!(
+                            "{} becomes a {} to {}",
+                            member.display(),
+                            kind.label(),
+                            keeper.display()
+                        ))
+                    };
+                    if button.clicked() {
+                        actions.link = Some((kind, keeper.to_path_buf(), member.clone()));
+                        ui.close();
+                    }
                 }
             });
         }

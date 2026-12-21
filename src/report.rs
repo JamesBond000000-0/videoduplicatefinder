@@ -19,6 +19,57 @@ pub const REPORT_VERSION: u32 = 1;
 
 const CSV_HEADER: &str = "group,difference,keeper,path,size,duration";
 
+/// Output format for [`ReportData::write_format`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportFormat {
+    /// Human-readable group listing.
+    Text,
+    /// Round-trippable snapshot, see [`ReportData::write_json`].
+    Json,
+    /// Flat table, see [`ReportData::write_csv`].
+    Csv,
+    /// Plain path lists in fdupes' format, see [`ReportData::write_fdupes`].
+    Fdupes,
+    /// Count lines only, see [`ReportData::write_summary`].
+    Summary,
+}
+
+impl ReportFormat {
+    /// Parses a CLI format name, case-insensitively.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "text" => Some(Self::Text),
+            "json" => Some(Self::Json),
+            "csv" => Some(Self::Csv),
+            "fdupes" => Some(Self::Fdupes),
+            "summary" => Some(Self::Summary),
+            _ => None,
+        }
+    }
+
+    /// The name used on the command line and in the saved message.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+            Self::Csv => "csv",
+            Self::Fdupes => "fdupes",
+            Self::Summary => "summary",
+        }
+    }
+}
+
+/// Creates the parent directory of `path` when it has one.
+fn ensure_parent(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
 /// One finished scan plus everything needed to interpret it later.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReportData {
@@ -112,12 +163,7 @@ impl ReportData {
 
     /// Writes pretty JSON, creating the parent directory when needed.
     pub fn write_json(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)?;
-        }
+        ensure_parent(path)?;
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(path, json)
     }
@@ -138,6 +184,24 @@ impl ReportData {
             ));
         }
         Ok(report)
+    }
+
+    /// Runtime near-duplicate groups for this report: each group's paths are
+    /// sorted ascending and its `difference` is preserved. The saved keepers
+    /// stay on [`ReportData::groups`] (`SessionGroup::keeper`).
+    pub fn near_groups(&self) -> Vec<NearDuplicateGroup> {
+        self.groups
+            .iter()
+            .map(|group| {
+                let mut paths: Vec<PathBuf> =
+                    group.paths.iter().map(PathBuf::from).collect();
+                paths.sort();
+                NearDuplicateGroup {
+                    paths,
+                    difference: group.difference,
+                }
+            })
+            .collect()
     }
 
     /// Writes the near-duplicate groups as CSV, one row per member. The
@@ -173,6 +237,81 @@ impl ReportData {
                 text.push('\n');
             }
         }
+        std::fs::write(path, text)
+    }
+
+    /// Writes the report in `format`, creating the parent directory when needed.
+    pub fn write_format(&self, path: &Path, format: ReportFormat) -> std::io::Result<()> {
+        ensure_parent(path)?;
+        match format {
+            ReportFormat::Text => self.write_text(path),
+            ReportFormat::Json => self.write_json(path),
+            ReportFormat::Csv => self.write_csv(path),
+            ReportFormat::Fdupes => self.write_fdupes(path),
+            ReportFormat::Summary => self.write_summary(path),
+        }
+    }
+
+    /// Total members across every group.
+    fn file_count(&self) -> usize {
+        self.groups.iter().map(|group| group.paths.len()).sum()
+    }
+
+    /// Writes a human-readable listing: one block per group with the keeper
+    /// marked, then the counts of [`ReportData::write_summary`] on one line.
+    pub fn write_text(&self, path: &Path) -> std::io::Result<()> {
+        let mut text = String::new();
+        for (index, group) in self.groups.iter().enumerate() {
+            text.push_str(&format!(
+                "[group {}] best difference {:.2}%\n",
+                index + 1,
+                group.difference * 100.0
+            ));
+            for member in &group.paths {
+                text.push_str("  ");
+                text.push_str(member);
+                if is_keeper(group, member) {
+                    text.push_str(" (keeper)");
+                }
+                text.push('\n');
+            }
+        }
+        text.push_str(&format!(
+            "groups: {}, files: {}, partial_clips: {}, broken: {}\n",
+            self.groups.len(),
+            self.file_count(),
+            self.partial_clips.len(),
+            self.broken.len()
+        ));
+        std::fs::write(path, text)
+    }
+
+    /// Writes the groups in fdupes' plain format: one path per line, a blank
+    /// line between groups.
+    pub fn write_fdupes(&self, path: &Path) -> std::io::Result<()> {
+        let mut text = String::new();
+        for (index, group) in self.groups.iter().enumerate() {
+            if index > 0 {
+                text.push('\n');
+            }
+            for member in &group.paths {
+                text.push_str(member);
+                text.push('\n');
+            }
+        }
+        std::fs::write(path, text)
+    }
+
+    /// Writes four count lines: groups, members, partial-clip groups and
+    /// broken media.
+    pub fn write_summary(&self, path: &Path) -> std::io::Result<()> {
+        let text = format!(
+            "groups: {}\nfiles: {}\npartial_clips: {}\nbroken: {}\n",
+            self.groups.len(),
+            self.file_count(),
+            self.partial_clips.len(),
+            self.broken.len()
+        );
         std::fs::write(path, text)
     }
 }
@@ -306,6 +445,97 @@ mod tests {
         std::fs::write(&path, r#"{"version":99,"root":"x","generated_at":0,"config":{},"entries":[],"groups":[],"partial_clips":[]}"#).unwrap();
         let err = ReportData::read_json(&path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn fdupes_lists_members_one_per_line_with_blank_line_between_groups() {
+        let mut report = captured();
+        report.groups.push(SessionGroup {
+            paths: vec!["C:/media/c.mp4".into(), "C:/media/d.mp4".into()],
+            difference: 0.0,
+            keeper: None,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.fdupes");
+        report.write_fdupes(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            "C:/media/a,b.mp4\nC:/media/b.png\n\nC:/media/c.mp4\nC:/media/d.mp4\n"
+        );
+    }
+
+    #[test]
+    fn summary_counts_groups_files_partials_and_broken() {
+        let report = captured();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summary.txt");
+        report.write_summary(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "groups: 1\nfiles: 2\npartial_clips: 1\nbroken: 0\n");
+    }
+
+    #[test]
+    fn text_format_marks_keeper_and_ends_with_counts() {
+        let report = captured();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.txt");
+        report.write_format(&path, ReportFormat::Text).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            "[group 1] best difference 25.00%\n  \
+             C:/media/a,b.mp4 (keeper)\n  \
+             C:/media/b.png\n\
+             groups: 1, files: 2, partial_clips: 1, broken: 0\n"
+        );
+    }
+
+    #[test]
+    fn write_format_json_matches_write_json_and_creates_parent_dirs() {
+        let report = captured();
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("a.json");
+        let nested = dir.path().join("nested/b.json");
+        report.write_json(&plain).unwrap();
+        report.write_format(&nested, ReportFormat::Json).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&plain).unwrap(),
+            std::fs::read_to_string(&nested).unwrap()
+        );
+    }
+
+    #[test]
+    fn near_groups_sorts_paths_and_keeps_differences() {
+        let mut report = captured();
+        report.groups[0].paths = vec!["C:/media/b.png".into(), "C:/media/a,b.mp4".into()];
+        report.groups.push(SessionGroup {
+            paths: vec!["C:/media/z.mp4".into(), "C:/media/y.mp4".into()],
+            difference: 0.5,
+            keeper: Some("C:/media/z.mp4".into()),
+        });
+
+        let groups = report.near_groups();
+
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups[0].paths,
+            vec![PathBuf::from("C:/media/a,b.mp4"), PathBuf::from("C:/media/b.png")]
+        );
+        assert_eq!(groups[0].difference, 0.25);
+        assert_eq!(
+            groups[1].paths,
+            vec![PathBuf::from("C:/media/y.mp4"), PathBuf::from("C:/media/z.mp4")]
+        );
+        assert_eq!(groups[1].difference, 0.5);
+    }
+
+    #[test]
+    fn report_format_parses_known_names() {
+        assert_eq!(ReportFormat::parse("fdupes"), Some(ReportFormat::Fdupes));
+        assert_eq!(ReportFormat::parse("json"), Some(ReportFormat::Json));
+        assert_eq!(ReportFormat::parse("xml"), None);
+        assert_eq!(ReportFormat::Fdupes.label(), "fdupes");
     }
 
     #[test]

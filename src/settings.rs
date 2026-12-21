@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, FolderState, FolderStateEntry};
 use crate::quality::{QualityCriteria, QualityCriterion};
+use crate::selection::KeepStrategy;
 
 /// File name of the GUI settings file, next to `videoduplicate.db`.
 pub const SETTINGS_FILE_NAME: &str = "videoduplicate_gui.json";
@@ -108,6 +109,16 @@ pub struct SettingsDrafts {
     pub folder_state_path: String,
 }
 
+/// A named snapshot of the keeper strategy and quality criteria, saved from
+/// the toolbar and re-applied with one click.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SelectionPreset {
+    pub name: String,
+    pub strategy: KeepStrategy,
+    pub quality_order: Vec<QualityCriterion>,
+    pub quality_disabled: Vec<QualityCriterion>,
+}
+
 /// Everything the GUI remembers between runs. Unknown keys are ignored and
 /// missing keys fall back to the defaults.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -131,6 +142,14 @@ pub struct GuiSettings {
     pub dupes_only: bool,
     pub thumbnail_position_percent: f32,
     pub thumbnail_cache_limit: usize,
+    /// Keeper strategy picked in the toolbar; `None` until the user picks one.
+    pub keep_strategy: Option<KeepStrategy>,
+    /// Re-apply the keeper strategy after every scan.
+    pub auto_apply_keep: bool,
+    /// Named keeper/quality presets saved from the toolbar.
+    pub selection_presets: Vec<SelectionPreset>,
+    /// Preset picked in the toolbar; `None` until the user picks one.
+    pub active_preset: Option<String>,
 }
 
 impl Default for GuiSettings {
@@ -154,6 +173,10 @@ impl Default for GuiSettings {
             dupes_only: false,
             thumbnail_position_percent: 0.0,
             thumbnail_cache_limit: 256,
+            keep_strategy: None,
+            auto_apply_keep: false,
+            selection_presets: Vec::new(),
+            active_preset: None,
         }
     }
 }
@@ -418,6 +441,57 @@ mod tests {
     }
 
     #[test]
+    fn keep_strategy_fields_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            keep_strategy: Some(KeepStrategy::Newest),
+            auto_apply_keep: true,
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.keep_strategy, Some(KeepStrategy::Newest));
+        assert!(loaded.settings.auto_apply_keep);
+        assert_eq!(loaded.settings, settings);
+    }
+
+    #[test]
+    fn selection_preset_fields_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            selection_presets: vec![SelectionPreset {
+                name: "small".into(),
+                strategy: KeepStrategy::Smallest,
+                quality_order: QualityCriteria::default().order,
+                quality_disabled: vec![QualityCriterion::Duration],
+            }],
+            active_preset: Some("small".into()),
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.selection_presets, settings.selection_presets);
+        assert_eq!(loaded.settings.active_preset, Some("small".to_string()));
+        assert_eq!(loaded.settings, settings);
+    }
+
+    #[test]
+    fn old_settings_without_presets_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        std::fs::write(&path, r#"{"keep_strategy": "Newest"}"#).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert!(loaded.settings.selection_presets.is_empty());
+        assert_eq!(loaded.settings.active_preset, None);
+        assert_eq!(loaded.settings.keep_strategy, Some(KeepStrategy::Newest));
+    }
+
+    #[test]
     fn save_stamps_the_current_schema_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SETTINGS_FILE_NAME);
@@ -492,6 +566,8 @@ mod tests {
         assert!(loaded.settings.compact_rows);
         assert_eq!(loaded.settings.version, SETTINGS_VERSION);
         assert_eq!(loaded.settings.config, Config::default());
+        assert_eq!(loaded.settings.keep_strategy, None);
+        assert!(!loaded.settings.auto_apply_keep);
     }
 
     #[test]

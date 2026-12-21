@@ -20,6 +20,23 @@ pub fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Copies `from` to `to` and flushes the copy to disk before returning. The
+/// source is left in place. The source's permissions are applied after the
+/// data is written: copying them first (as `fs::copy` does) would make a
+/// read-only source produce a read-only destination that cannot be synced.
+pub fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let permissions = source.metadata()?.permissions();
+    let mut destination = std::fs::File::create(to)?;
+    let written = std::io::copy(&mut source, &mut destination).and_then(|_| destination.sync_all());
+    drop(destination);
+    let result = written.and_then(|()| std::fs::set_permissions(to, permissions));
+    if result.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    result
+}
+
 fn is_cross_device(err: &std::io::Error) -> bool {
     if err.kind() == std::io::ErrorKind::CrossesDevices {
         return true;
@@ -36,9 +53,7 @@ fn is_cross_device(err: &std::io::Error) -> bool {
 /// On any failure the copy at `to` is removed and `from` is left untouched.
 fn copy_then_remove(from: &Path, to: &Path) -> std::io::Result<()> {
     let result = (|| {
-        std::fs::copy(from, to)?;
-        // Open with write access: on Windows, syncing a read-only handle fails.
-        std::fs::OpenOptions::new().write(true).open(to)?.sync_all()?;
+        copy_file(from, to)?;
         std::fs::remove_file(from)
     })();
     if result.is_err() {
@@ -172,38 +187,233 @@ fn hardlink_replace(keeper: &Path, duplicate: &Path, force: bool) -> std::io::Re
     if keeper == duplicate {
         return Ok(());
     }
-    if !force
-        && !permissions_equal(
-            &std::fs::metadata(&keeper)?,
-            &std::fs::metadata(&duplicate)?,
-        )
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
+    if !force {
+        ensure_permissions_match(&keeper, &duplicate, "enable force hardlink to replace anyway")?;
+    }
+    swap_in_place(&keeper, &duplicate, "vdf-link-tmp", |keeper, temp| {
+        std::fs::hard_link(keeper, temp)
+    })
+}
+
+/// Replaces `duplicate` with a symbolic link to `keeper`, reclaiming the
+/// duplicate's disk space while keeping its path usable.
+///
+/// Refuses when the two files have different permissions: the replacement
+/// would silently change who can read or write the path.
+pub fn replace_with_symlink(keeper: &Path, duplicate: &Path) -> std::io::Result<()> {
+    let keeper = keeper.canonicalize()?;
+    let duplicate = duplicate.canonicalize()?;
+    if keeper == duplicate {
+        return Ok(());
+    }
+    ensure_permissions_match(&keeper, &duplicate, "refusing to replace with a symlink")?;
+    swap_in_place(&keeper, &duplicate, "vdf-symlink-tmp", create_symlink)
+}
+
+/// Creates a symbolic link to `target` at `link`.
+#[cfg(unix)]
+fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symbolic links are not supported on this platform",
+    ))
+}
+
+/// Replaces `duplicate`'s data with a copy-on-write clone of `keeper`'s,
+/// reclaiming the duplicate's disk space while keeping its path usable.
+///
+/// Unlike a link, a reflink never shares later writes: each path keeps its own
+/// copy-on-write view. On success the duplicate is trimmed to the keeper's
+/// length. If the clone succeeded but that trim fails, the returned error says
+/// so: the duplicate then holds the cloned data with a stale tail, not its
+/// unchanged original.
+///
+/// On filesystems without reflink support (or platforms without a clone
+/// primitive) this fails before touching the duplicate.
+///
+/// Windows block cloning is limited: the extents must be cluster-aligned, the
+/// source must stay under 4 GiB and the destination must already be at least
+/// as large as the source.
+pub fn reflink_replace(keeper: &Path, duplicate: &Path) -> std::io::Result<()> {
+    let keeper = keeper.canonicalize()?;
+    let duplicate = duplicate.canonicalize()?;
+    if keeper == duplicate {
+        return Ok(());
+    }
+    let source = std::fs::File::open(&keeper)?;
+    let keeper_len = source.metadata()?.len();
+    let target = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&duplicate)?;
+    reflink_file(&source, &target)?;
+    trim_reflink_tail(&target, keeper_len)
+}
+
+/// Trims a successful clone to the keeper's length: neither FICLONE nor block
+/// cloning shrinks a larger destination on its own. The error says the clone
+/// already succeeded, because the duplicate is no longer untouched by then.
+fn trim_reflink_tail(target: &std::fs::File, keeper_len: u64) -> std::io::Result<()> {
+    if target.metadata()?.len() <= keeper_len {
+        return Ok(());
+    }
+    target.set_len(keeper_len).map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
             format!(
-                "{} and {} have different permissions; enable force hardlink to replace anyway",
-                keeper.display(),
-                duplicate.display()
+                "the clone succeeded but the duplicate's tail could not be trimmed to {keeper_len} bytes: {err}"
             ),
-        ));
+        )
+    })
+}
+
+/// Clones `source`'s data into `target` (already opened for reading and
+/// writing). Both primitives below are all-or-nothing: a failure leaves the
+/// target's content untouched.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn reflink_file(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // _IOW(0x94, 9, int): clone the whole source file into the target.
+    const FICLONE: std::ffi::c_ulong = 0x4004_9409;
+    unsafe extern "C" {
+        fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
     }
 
-    // Link under a temporary name first, so a failure never loses the duplicate.
+    // SAFETY: both descriptors are open for the duration of the call and
+    // FICLONE takes the source descriptor as its third argument.
+    let result = unsafe { ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn reflink_file(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct DuplicateExtentsData {
+        file_handle: *mut std::ffi::c_void,
+        source_file_offset: i64,
+        target_file_offset: i64,
+        byte_count: i64,
+    }
+
+    // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 209, METHOD_BUFFERED, FILE_WRITE_DATA).
+    const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "DeviceIoControl"]
+        fn device_io_control(
+            device: *mut std::ffi::c_void,
+            code: u32,
+            in_buffer: *mut std::ffi::c_void,
+            in_size: u32,
+            out_buffer: *mut std::ffi::c_void,
+            out_size: u32,
+            returned: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    let source_len = source.metadata()?.len();
+    let byte_count = i64::try_from(source_len).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "file is too large to reflink")
+    })?;
+    let mut data = DuplicateExtentsData {
+        file_handle: source.as_raw_handle(),
+        source_file_offset: 0,
+        target_file_offset: 0,
+        byte_count,
+    };
+    let mut returned = 0u32;
+    // A failed call is all-or-nothing: the duplicate keeps its content.
+    // shortcut: Windows block cloning needs cluster-aligned offsets, <4 GiB and a destination at least as large as the source; upgrade when ReFS becomes a target
+    // SAFETY: `data` outlives the call, its handle is a live source handle and
+    // the target handle was opened with read and write access.
+    let ok = unsafe {
+        device_io_control(
+            target.as_raw_handle(),
+            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+            std::ptr::from_mut(&mut data).cast(),
+            std::mem::size_of::<DuplicateExtentsData>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+fn reflink_file(_source: &std::fs::File, _target: &std::fs::File) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "reflink is not supported on this platform",
+    ))
+}
+
+/// Refuses when the two files have different permissions, with `hint`
+/// appended to the message.
+fn ensure_permissions_match(
+    keeper: &Path,
+    duplicate: &Path,
+    hint: &str,
+) -> std::io::Result<()> {
+    if permissions_equal(&std::fs::metadata(keeper)?, &std::fs::metadata(duplicate)?) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "{} and {} have different permissions; {hint}",
+            keeper.display(),
+            duplicate.display()
+        ),
+    ))
+}
+
+/// Creates the replacement at a hidden temporary name next to `duplicate`
+/// with `create`, then swaps it in: a failure at any point never loses the
+/// duplicate.
+fn swap_in_place(
+    keeper: &Path,
+    duplicate: &Path,
+    temp_suffix: &str,
+    create: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let temp = duplicate.with_file_name(format!(
-        ".{}.vdf-link-tmp",
+        ".{}.{temp_suffix}",
         duplicate
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default()
     ));
     let _ = std::fs::remove_file(&temp);
-    std::fs::hard_link(&keeper, &temp)?;
-    if let Err(err) = std::fs::remove_file(&duplicate) {
+    create(keeper, &temp)?;
+    if let Err(err) = std::fs::remove_file(duplicate) {
         let _ = std::fs::remove_file(&temp);
         return Err(err);
     }
-    std::fs::rename(&temp, &duplicate)?;
-    Ok(())
+    std::fs::rename(&temp, duplicate)
 }
 
 /// True when both files carry the same permissions: the readonly flag
@@ -476,6 +686,85 @@ mod tests {
     }
 
     #[test]
+    fn symlink_replace_points_the_duplicate_at_the_keeper() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        let dupe = dir.path().join("dupe.mp4");
+        std::fs::write(&keeper, b"data").unwrap();
+        std::fs::write(&dupe, b"data").unwrap();
+        if let Err(err) = replace_with_symlink(&keeper, &dupe) {
+            eprintln!("cannot create symlinks here ({err}) - skipping");
+            return;
+        }
+        let meta = std::fs::symlink_metadata(&dupe).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(std::fs::read(&dupe).unwrap(), b"data");
+        assert_eq!(std::fs::read(&keeper).unwrap(), b"data");
+    }
+
+    #[test]
+    fn symlink_replace_refuses_mismatched_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        let dupe = dir.path().join("dupe.mp4");
+        std::fs::write(&keeper, b"data").unwrap();
+        std::fs::write(&dupe, b"data").unwrap();
+        let mut permissions = std::fs::metadata(&keeper).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&keeper, permissions).unwrap();
+        let err = replace_with_symlink(&keeper, &dupe).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!std::fs::symlink_metadata(&dupe).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn symlink_replace_missing_keeper_keeps_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        let dupe = dir.path().join("dupe.mp4");
+        std::fs::write(&dupe, b"data").unwrap();
+        assert!(replace_with_symlink(&keeper, &dupe).is_err());
+        assert_eq!(std::fs::read(&dupe).unwrap(), b"data");
+    }
+
+    #[test]
+    fn reflink_never_corrupts_the_duplicate_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = dir.path().join("keeper.mp4");
+        let dupe = dir.path().join("dupe.mp4");
+        std::fs::write(&keeper, b"keeper-data").unwrap();
+        std::fs::write(&dupe, b"keeper-data").unwrap();
+        match reflink_replace(&keeper, &dupe) {
+            Ok(()) => assert_eq!(std::fs::read(&dupe).unwrap(), b"keeper-data"),
+            Err(err) => {
+                eprintln!("reflink unsupported here ({err}) - skipping");
+                assert_eq!(std::fs::read(&dupe).unwrap(), b"keeper-data");
+            }
+        }
+        assert_eq!(std::fs::read(&keeper).unwrap(), b"keeper-data");
+    }
+
+    #[test]
+    fn trim_reflink_tail_shrinks_a_longer_clone_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clone.mp4");
+        fs::write(&path, b"0123456789").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+
+        trim_reflink_tail(&file, 4).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"0123");
+
+        // A destination shorter than the keeper is left alone: growing it is
+        // the clone's job, not the trim's.
+        trim_reflink_tail(&file, 100).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"0123");
+    }
+
+    #[test]
     fn permissions_equal_compares_the_readonly_flag() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.mp4");
@@ -520,6 +809,42 @@ mod tests {
         move_file(&from, &to).unwrap();
         assert!(!from.exists());
         assert_eq!(std::fs::read(&to).unwrap(), b"data");
+    }
+
+    #[test]
+    fn copy_file_keeps_the_source_and_copies_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("a.mp4");
+        let to = dir.path().join("b.mp4");
+        fs::write(&from, b"content").unwrap();
+
+        copy_file(&from, &to).unwrap();
+
+        assert_eq!(fs::read(&to).unwrap(), b"content");
+        assert_eq!(fs::read(&from).unwrap(), b"content");
+    }
+
+    #[test]
+    fn copy_file_syncs_and_copies_a_read_only_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("a.mp4");
+        let to = dir.path().join("b.mp4");
+        fs::write(&from, b"content").unwrap();
+        let mut permissions = fs::metadata(&from).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&from, permissions).unwrap();
+
+        copy_file(&from, &to).unwrap();
+
+        assert_eq!(fs::read(&to).unwrap(), b"content");
+        assert!(fs::read(&from).is_ok(), "the source must survive the copy");
+        assert!(fs::metadata(&to).unwrap().permissions().readonly());
+        // Restore write access so the tempdir can clean itself up on Windows.
+        for path in [&from, &to] {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions).unwrap();
+        }
     }
 
     #[test]

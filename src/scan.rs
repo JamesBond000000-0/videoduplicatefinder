@@ -12,7 +12,7 @@ use crate::audio::fingerprint_from_pcm;
 use crate::cache::{decide, Cache, CacheDecision, CachedFile, CachedSample};
 use crate::compare::{compare_with_confirmation, derived_hash_words, duration_matches, SampleSet};
 use crate::config::{Config, FingerprintKind, FolderState};
-use crate::fingerprint::{phash, sample_positions, sample_timestamp, verify_gray_scale};
+use crate::fingerprint::{phash, sample_positions_in_range, sample_timestamp, verify_gray_scale};
 use crate::group::{connected_components, daisy_chain_split};
 use crate::partial::{
     assign_partial_clip_groups, is_silent_fingerprint, sliding_window_compare,
@@ -80,6 +80,14 @@ pub enum ScanStage {
     Comparing,
 }
 
+/// Progress of one scan root: files finished so far out of the files under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootProgress {
+    pub index: usize,
+    pub done: usize,
+    pub total: usize,
+}
+
 /// One progress report: files finished so far out of the total, and the pass
 /// they were finished in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,12 +95,77 @@ pub struct ScanProgress {
     pub done: usize,
     pub total: usize,
     pub stage: ScanStage,
+    /// Per-root progress of the sampling pass; `None` for other stages and for
+    /// paths outside every root.
+    pub root: Option<RootProgress>,
 }
 
-/// Optional hooks for a scan: a cancellation token and a progress callback.
-/// Both are shared with the worker threads, so the callback must be `Sync`.
+impl ScanStage {
+    /// Human-readable label of the pass, shown in progress output.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sampling => "Scanning",
+            Self::Pdq => "PDQ",
+            Self::Ai => "AI matching",
+            Self::Partial => "Partial matching",
+            Self::Comparing => "Comparing",
+        }
+    }
+}
+
+/// One progress line: `done/total label eta Ns`. The ETA extrapolates from the
+/// average time per finished file; it is 0 before any file finishes and once
+/// everything is done.
+pub fn progress_line(progress: ScanProgress, elapsed: std::time::Duration) -> String {
+    let eta = if progress.done == 0 || progress.done >= progress.total {
+        0
+    } else {
+        let per_file = elapsed.as_secs_f64() / progress.done as f64;
+        (per_file * (progress.total - progress.done) as f64).round() as u64
+    };
+    format!(
+        "{}/{} {} eta {}s",
+        progress.done,
+        progress.total,
+        progress.stage.label(),
+        eta
+    )
+}
+
+/// Writes progress lines to stderr while a scan runs, when it is a terminal.
+/// One line is overwritten in place (`\r`) and a final newline ends the last
+/// one; a disabled instance writes nothing.
+pub struct TerminalProgress {
+    start: std::time::Instant,
+    enabled: bool,
+}
+
+impl TerminalProgress {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            enabled,
+        }
+    }
+
+    pub fn update(&mut self, progress: ScanProgress) {
+        if !self.enabled {
+            return;
+        }
+        eprint!("\r{}", progress_line(progress, self.start.elapsed()));
+        if progress.done == progress.total {
+            eprintln!();
+        }
+    }
+}
+
+/// Optional hooks for a scan: a cancellation token, a pause token and a
+/// progress callback. All are shared with the worker threads, so the callback
+/// must be `Sync`.
 pub struct ScanControl<'a> {
     pub cancel: Option<&'a AtomicBool>,
+    /// While this token is set, workers wait instead of taking new work.
+    pub pause: Option<&'a AtomicBool>,
     pub on_progress: Option<&'a (dyn Fn(ScanProgress) + Sync)>,
 }
 
@@ -100,6 +173,7 @@ impl Default for ScanControl<'_> {
     fn default() -> Self {
         Self {
             cancel: None,
+            pause: None,
             on_progress: None,
         }
     }
@@ -110,23 +184,54 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|token| token.load(Ordering::SeqCst))
 }
 
+/// Blocks while `pause` is set, checking `cancel` every 50 ms. Returns `true`
+/// once resumed (or when there is nothing to pause on), `false` when cancelled.
+pub fn wait_while_paused(cancel: Option<&AtomicBool>, pause: Option<&AtomicBool>) -> bool {
+    while pause.is_some_and(|token| token.load(Ordering::SeqCst)) {
+        if cancelled(cancel) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    !cancelled(cancel)
+}
+
 /// Shared progress bookkeeping for one scan. The lock covers the increment and
 /// the callback together, so reports are observed in increasing `done` order.
 struct ProgressReporter<'a> {
+    roots: &'a [PathBuf],
     total: usize,
-    done: Mutex<usize>,
+    /// Files under each root, counted once after the walk.
+    root_totals: Vec<usize>,
+    state: Mutex<ProgressState>,
     on_progress: Option<&'a (dyn Fn(ScanProgress) + Sync)>,
 }
 
+#[derive(Default)]
+struct ProgressState {
+    done: usize,
+    root_done: Vec<usize>,
+}
+
 impl ProgressReporter<'_> {
-    fn file_finished(&self) {
-        let mut done = self.done.lock().unwrap();
-        *done += 1;
+    fn file_finished(&self, path: &Path) {
+        let mut state = self.state.lock().unwrap();
+        state.done += 1;
+        let root = path_root_index(path, self.roots).map(|index| {
+            let done = &mut state.root_done[index];
+            *done += 1;
+            RootProgress {
+                index,
+                done: *done,
+                total: self.root_totals[index],
+            }
+        });
         if let Some(on_progress) = self.on_progress {
             on_progress(ScanProgress {
-                done: *done,
+                done: state.done,
                 total: self.total,
                 stage: ScanStage::Sampling,
+                root,
             });
         }
     }
@@ -194,7 +299,9 @@ pub struct WalkOutcome {
 /// they are the `.duplicates` quarantine folder, deeper than `max_depth`, when
 /// matching `excluded_dirs` or `excluded_patterns`, when their inherited folder
 /// state is `Excluded`, or when on another file system and `one_file_system` is
-/// set. Files outside the size, extension or date range, read-only files when
+/// set. Files outside the size, extension or date range, files not matching
+/// `included_patterns` (when set), hidden dot-files when `exclude_hidden_files`
+/// is set, read-only files when
 /// `skip_readonly` is set, and files whose owner or group is outside the
 /// allowed lists (Unix) are dropped, and file symlinks are only kept when
 /// `include_symlinks` is set. Unreadable files
@@ -202,6 +309,7 @@ pub struct WalkOutcome {
 /// collected in `skipped` instead of aborting.
 pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
     let patterns = PatternSet::parse(&config.excluded_patterns);
+    let included = PatternSet::parse(&config.included_patterns);
     let include_extensions: Vec<String> = config
         .include_extensions
         .iter()
@@ -285,6 +393,9 @@ pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
                 continue;
             }
             let path = entry.path().to_path_buf();
+            if config.exclude_hidden_files && entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
             if patterns.is_excluded(path.strip_prefix(root).unwrap_or(&path), false) {
                 continue;
             }
@@ -350,6 +461,13 @@ pub fn walk_roots(roots: &[PathBuf], config: &Config) -> WalkOutcome {
             {
                 continue;
             }
+            // Inclusion only filters files, never directories: a matching file
+            // may live under a directory whose own name does not match.
+            if !included.is_empty()
+                && !included.is_excluded(path.strip_prefix(root).unwrap_or(&path), false)
+            {
+                continue;
+            }
             if permission_filtered(&metadata, config) {
                 continue;
             }
@@ -398,6 +516,89 @@ pub fn pair_allowed_by_root(a: &Path, b: &Path, roots: &[PathBuf]) -> bool {
         (Some(a), Some(b)) => a == b,
         _ => true,
     }
+}
+
+/// Whether a pair satisfies the configured pair constraints: same or
+/// different file name, same parent folder, and a modification-time window.
+/// Unreadable files impose no mtime constraint.
+pub fn pair_matches_constraints(a: &Path, b: &Path, config: &Config) -> bool {
+    let same_name = match (a.file_name(), b.file_name()) {
+        (Some(a_name), Some(b_name)) => same_path_text(Path::new(a_name), Path::new(b_name)),
+        (a_name, b_name) => a_name.is_none() && b_name.is_none(),
+    };
+    if config.pair_same_name && !same_name {
+        return false;
+    }
+    if config.pair_different_name && same_name {
+        return false;
+    }
+    if config.pair_same_dirname {
+        let same_dir = match (a.parent(), b.parent()) {
+            (Some(a_dir), Some(b_dir)) => same_path_text(a_dir, b_dir),
+            (a_dir, b_dir) => a_dir.is_none() && b_dir.is_none(),
+        };
+        if !same_dir {
+            return false;
+        }
+    }
+    if let Some(window) = config.pair_mtime_window_millis {
+        if let (Some(a_time), Some(b_time)) = (modified_millis(a), modified_millis(b)) {
+            if (a_time - b_time).abs() > window {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Entry-level companion of [`pair_matches_constraints`]: whether a pair of
+/// scanned entries satisfies the configured resolution and capture-date
+/// constraints. Each check only applies when both entries know the value, so
+/// unknown metadata never excludes a pair.
+///
+/// The PDQ pipeline does not use this: [`PdqEntry`](crate::pdq_scan::PdqEntry)
+/// carries no resolution or capture date.
+pub fn entry_pair_matches(a: &ScannedEntry, b: &ScannedEntry, config: &Config) -> bool {
+    if config.pair_same_dimensions {
+        if let (Some(a_width), Some(a_height), Some(b_width), Some(b_height)) =
+            (a.width, a.height, b.width, b.height)
+        {
+            if (a_width, a_height) != (b_width, b_height) {
+                return false;
+            }
+        }
+    }
+    if config.pair_same_capture_date {
+        if let (Some(a_time), Some(b_time)) = (a.captured_millis, b.captured_millis) {
+            if a_time.div_euclid(86_400_000) != b_time.div_euclid(86_400_000) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Case-insensitive path comparison on Windows, exact elsewhere.
+fn same_path_text(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Modification time in milliseconds since the Unix epoch, when readable.
+fn modified_millis(path: &Path) -> Option<i64> {
+    path.metadata()
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis() as i64)
 }
 
 /// Memoizing [`path_root_index`] for pair loops: a path's root index is
@@ -1086,7 +1287,11 @@ pub fn scan_roots_with_control(
     control: &ScanControl<'_>,
 ) -> anyhow::Result<ScanOutcome> {
     let mut outcome = ScanOutcome::default();
-    let positions = sample_positions(config.thumbnail_count);
+    let positions = sample_positions_in_range(
+        config.thumbnail_count,
+        config.sample_position_start,
+        config.sample_position_end,
+    );
 
     let walk = walk_roots(roots, config);
     outcome.errors.extend(walk.skipped);
@@ -1101,9 +1306,21 @@ pub fn scan_roots_with_control(
     let device_root = roots.first().map_or(Path::new("."), PathBuf::as_path);
     let threads =
         crate::device::effective_parallelism(device_root, config.scan_threads).min(paths.len());
+    // Count per root once: the progress reports only carry running counters.
+    let mut root_totals = vec![0usize; roots.len()];
+    for path in &paths {
+        if let Some(index) = path_root_index(path, roots) {
+            root_totals[index] += 1;
+        }
+    }
     let reporter = ProgressReporter {
+        roots,
         total: paths.len(),
-        done: Mutex::new(0),
+        root_totals,
+        state: Mutex::new(ProgressState {
+            done: 0,
+            root_done: vec![0; roots.len()],
+        }),
         on_progress: control.on_progress,
     };
     if threads <= 1 {
@@ -1111,13 +1328,16 @@ pub fn scan_roots_with_control(
             if cancelled(control.cancel) {
                 break;
             }
+            if !wait_while_paused(control.cancel, control.pause) {
+                break;
+            }
             let Some(kind) = file_kind(&path, config.include_images) else {
                 continue;
             };
             let result = scan_one(&path, kind, &positions, config, cache, source)
                 .map_err(|err| format!("{err:#}"));
+            reporter.file_finished(&path);
             push_scan_result(&mut outcome, path, result);
-            reporter.file_finished();
         }
     } else {
         for (path, result) in scan_paths_parallel(
@@ -1179,6 +1399,9 @@ fn scan_paths_parallel(
                     if cancelled(control.cancel) {
                         break;
                     }
+                    if !wait_while_paused(control.cancel, control.pause) {
+                        break;
+                    }
                     let Some(path) = next_job() else {
                         break;
                     };
@@ -1192,8 +1415,8 @@ fn scan_paths_parallel(
                         },
                         Err(message) => Err(message.clone()),
                     };
+                    reporter.file_finished(&path);
                     let _ = result_tx.send((path, result));
-                    reporter.file_finished();
                 }
             });
         }
@@ -1276,7 +1499,11 @@ pub fn compare_entries_with_ai(
     pair_allowed: impl Fn(&Path, &Path) -> bool,
     ai: Option<&AiEmbeddings>,
 ) -> Vec<NearDuplicateGroup> {
-    let expected = sample_positions(config.thumbnail_count).len();
+    let expected = sample_positions_in_range(
+        config.thumbnail_count,
+        config.sample_position_start,
+        config.sample_position_end,
+    ).len();
     let usable: Vec<&ScannedEntry> = entries
         .iter()
         .filter(|entry| !entry.too_dark)
@@ -1349,6 +1576,9 @@ pub fn compare_entries_with_ai(
             if !pair_allowed(&a.path, &b.path) {
                 continue;
             }
+            if !entry_pair_matches(a, b, config) {
+                continue;
+            }
             if a.kind == EntryKind::Video && !duration_matches(a.duration, b.duration, config) {
                 continue;
             }
@@ -1369,6 +1599,9 @@ pub fn compare_entries_with_ai(
                 for j in i + 1..usable.len() {
                     let (a, b) = (usable[i], usable[j]);
                     if a.kind != b.kind || !pair_allowed(&a.path, &b.path) {
+                        continue;
+                    }
+                    if !entry_pair_matches(a, b, config) {
                         continue;
                     }
                     let (Some(embeddings_a), Some(embeddings_b)) =
@@ -1462,7 +1695,11 @@ struct DbCandidate {
 /// Reads every untombstoned cache row whose samples still match the current
 /// pipeline, rebuilding the entry the scan would have produced.
 fn db_candidates(cache: &Cache, config: &Config) -> rusqlite::Result<(Vec<DbCandidate>, usize)> {
-    let positions = sample_positions(config.thumbnail_count);
+    let positions = sample_positions_in_range(
+        config.thumbnail_count,
+        config.sample_position_start,
+        config.sample_position_end,
+    );
     let mut candidates = Vec::new();
     let mut skipped_incompatible = 0usize;
     for file in cache.list_files(None)? {
@@ -1571,8 +1808,15 @@ pub fn against_db_groups_with_stats(
         combined.push(candidate.entry);
     }
 
+    let entry_by_path: HashMap<&Path, &ScannedEntry> =
+        combined.iter().map(|entry| (entry.path.as_path(), entry)).collect();
     let groups = compare_entries_with(&combined, config, |a, b| {
-        (new_paths.contains(a) || new_paths.contains(b)) && pair_allowed(a, b)
+        (new_paths.contains(a) || new_paths.contains(b))
+            && pair_allowed(a, b)
+            && match (entry_by_path.get(a), entry_by_path.get(b)) {
+                (Some(a), Some(b)) => entry_pair_matches(a, b, config),
+                _ => true,
+            }
     });
     let groups = groups
         .into_iter()
@@ -1700,7 +1944,11 @@ pub fn embed_ai_frames_with_control(
     embedder: &mut crate::ai_onnx::OnnxEmbedder,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<(AiEmbeddings, Vec<(PathBuf, String)>)> {
-    let positions = sample_positions(config.thumbnail_count);
+    let positions = sample_positions_in_range(
+        config.thumbnail_count,
+        config.sample_position_start,
+        config.sample_position_end,
+    );
     let size = embedder.input_side();
     let model_id = embedder.model_id().to_string();
     let mut embeddings = AiEmbeddings::new();
@@ -1935,6 +2183,29 @@ mod tests {
             assert_eq!(entry.codec.as_deref(), Some("h264"));
             assert_eq!(entry.fps, Some(30.0));
         }
+    }
+
+    #[test]
+    fn degenerate_sample_range_still_scans() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        write_file(&media.join("a.mp4"), b"video-a");
+
+        // start == end collapses every sample position onto one value; the
+        // scan must sample it once instead of colliding on the cache key.
+        let config = Config {
+            thumbnail_count: 2,
+            sample_position_start: 0.6,
+            sample_position_end: 0.6,
+            ..Config::default()
+        };
+        let source = FakeSource::new(128);
+        let outcome = scan(&media, &config, &mut cache, &source).unwrap();
+
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(outcome.entries[0].samples.len(), 1);
     }
 
     #[test]
@@ -2415,6 +2686,15 @@ mod tests {
     }
 
     #[test]
+    fn compare_dimension_constraint_excludes_pairs() {
+        let hd = ScannedEntry { width: Some(1920), height: Some(1080), ..entry("a.mp4", 10.0, 128) };
+        let sd = ScannedEntry { width: Some(1280), height: Some(720), ..entry("b.mp4", 10.0, 128) };
+        let config = Config { pair_same_dimensions: true, ..Config::default() };
+        assert!(compare_entries(&[hd.clone(), sd.clone()], &config).is_empty());
+        assert_eq!(compare_entries(&[hd, sd], &Config::default()).len(), 1);
+    }
+
+    #[test]
     fn against_db_groups_a_new_file_with_a_cached_twin() {
         let (dir, mut cache) = temp_cache();
         let media = dir.path().join("media");
@@ -2668,6 +2948,19 @@ mod tests {
     }
 
     #[test]
+    fn hidden_files_are_dropped_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".hidden.mp4"), b"x").unwrap();
+        std::fs::write(dir.path().join("shown.mp4"), b"x").unwrap();
+        let kept = walk_files(dir.path(), &Config::default());
+        assert!(kept.iter().any(|path| path.ends_with(".hidden.mp4")));
+        let config = Config { exclude_hidden_files: true, ..Config::default() };
+        let dropped = walk_files(dir.path(), &config);
+        assert!(!dropped.iter().any(|path| path.ends_with(".hidden.mp4")));
+        assert!(dropped.iter().any(|path| path.ends_with("shown.mp4")));
+    }
+
+    #[test]
     fn path_lists_read_newlines_and_nul() {
         let lines = b"C:/a.mp4\nC:/b.mp4\n";
         assert_eq!(read_path_list(&lines[..]), vec![PathBuf::from("C:/a.mp4"), PathBuf::from("C:/b.mp4")]);
@@ -2779,6 +3072,28 @@ mod tests {
         let outcome = walk_roots(&[root.clone()], &Config::default());
         assert!(outcome.dirs.contains(&(root.join("sub"), 1)));
         assert!(outcome.files.contains(&root.join("sub/a.mp4")));
+    }
+
+    #[test]
+    fn included_patterns_keep_only_matching_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        fs::create_dir_all(root.join("keep")).unwrap();
+        fs::create_dir_all(root.join("drop")).unwrap();
+        write_file(&root.join("keep/a.mp4"), b"a");
+        write_file(&root.join("keep/b.txt"), b"b");
+        write_file(&root.join("drop/c.mp4"), b"c");
+
+        let config = Config {
+            included_patterns: vec!["*.mp4".into()],
+            ..Config::default()
+        };
+        let files = walk_files(&root, &config);
+        assert_eq!(files, vec![root.join("drop/c.mp4"), root.join("keep/a.mp4")]);
+
+        // An explicitly named file root bypasses the selection filters.
+        let note = root.join("keep/b.txt");
+        assert_eq!(walk_roots(&[note.clone()], &config).files, vec![note]);
     }
 
     #[test]
@@ -2899,6 +3214,49 @@ mod tests {
     }
 
     #[test]
+    fn pair_constraints_check_names_folders_and_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("x/clip.mp4");
+        let b = dir.path().join("y/clip.mp4");
+        let c = dir.path().join("x/other.mp4");
+        for path in [&a, &b, &c] { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, b"x").unwrap(); }
+        assert!(pair_matches_constraints(&a, &b, &Config { pair_same_name: true, ..Config::default() }));
+        assert!(!pair_matches_constraints(&a, &c, &Config { pair_same_name: true, ..Config::default() }));
+        assert!(pair_matches_constraints(&a, &c, &Config { pair_different_name: true, ..Config::default() }));
+        assert!(pair_matches_constraints(&a, &b, &Config { pair_same_dirname: true, ..Config::default() }) == false);
+        assert!(pair_matches_constraints(&a, &c, &Config { pair_same_dirname: true, ..Config::default() }));
+        assert!(pair_matches_constraints(&a, &b, &Config { pair_mtime_window_millis: Some(60_000), ..Config::default() }));
+        // The window rejects files modified too far apart...
+        set_mtime(&a, 1_600_000_000);
+        set_mtime(&b, 1_600_000_120);
+        assert!(!pair_matches_constraints(&a, &b, &Config { pair_mtime_window_millis: Some(60_000), ..Config::default() }));
+        // ...and unreadable files impose no mtime constraint.
+        assert!(pair_matches_constraints(&a, &dir.path().join("missing.mp4"), &Config { pair_mtime_window_millis: Some(0), ..Config::default() }));
+    }
+
+    #[test]
+    fn entry_pair_constraints_skip_known_mismatches_only() {
+        let base = entry("a.mp4", 10.0, 0);
+        let hd = ScannedEntry { width: Some(1920), height: Some(1080), ..base.clone() };
+        let sd = ScannedEntry { width: Some(1280), height: Some(720), ..base.clone() };
+        let unknown = ScannedEntry { width: None, height: None, ..base.clone() };
+        let config = Config { pair_same_dimensions: true, ..Config::default() };
+        assert!(entry_pair_matches(&hd, &hd, &config));
+        assert!(!entry_pair_matches(&hd, &sd, &config));
+        assert!(entry_pair_matches(&hd, &unknown, &config), "unknown dimensions impose no constraint");
+        assert!(entry_pair_matches(&hd, &sd, &Config::default()), "off by default");
+
+        let day = 86_400_000i64;
+        let monday = ScannedEntry { captured_millis: Some(2 * day + 1000), ..base.clone() };
+        let monday_later = ScannedEntry { captured_millis: Some(2 * day + 5000), ..base.clone() };
+        let tuesday = ScannedEntry { captured_millis: Some(3 * day + 1000), ..base.clone() };
+        let dated = Config { pair_same_capture_date: true, ..Config::default() };
+        assert!(entry_pair_matches(&monday, &monday_later, &dated));
+        assert!(!entry_pair_matches(&monday, &tuesday, &dated));
+        assert!(entry_pair_matches(&monday, &unknown, &dated));
+    }
+
+    #[test]
     #[cfg(windows)]
     fn wildcard_patterns_match_full_paths_case_insensitively() {
         assert!(dir_matches_pattern("C:/media/Exports/clip", "exports*"));
@@ -2934,7 +3292,7 @@ mod tests {
         }
         let seen = std::sync::Mutex::new(Vec::new());
         let on_progress = |progress| seen.lock().unwrap().push(progress);
-        let control = ScanControl { cancel: None, on_progress: Some(&on_progress) };
+        let control = ScanControl { cancel: None, pause: None, on_progress: Some(&on_progress) };
 
         let outcome = scan_with_control(&media, &Config::default(), &mut cache, &FakeSource::new(128), &control).unwrap();
 
@@ -2947,6 +3305,56 @@ mod tests {
     }
 
     #[test]
+    fn progress_line_shows_counts_stage_and_eta() {
+        let line = progress_line(
+            ScanProgress { done: 50, total: 100, stage: ScanStage::Sampling, root: None },
+            std::time::Duration::from_secs(10),
+        );
+        assert!(line.contains("50/100"));
+        assert!(line.contains("Scanning"));
+        assert!(line.contains("eta 10s"), "{line}");
+        let empty = progress_line(ScanProgress { done: 0, total: 0, stage: ScanStage::Pdq, root: None }, std::time::Duration::ZERO);
+        assert!(empty.contains("0/0"));
+    }
+
+    #[test]
+    fn root_progress_counts_each_root_separately() {
+        let (dir, mut cache) = temp_cache();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        write_file(&first.join("a.mp4"), b"a");
+        write_file(&first.join("b.mp4"), b"b");
+        write_file(&second.join("c.mp4"), b"c");
+
+        let seen = std::sync::Mutex::new(Vec::new());
+        let on_progress = |progress| seen.lock().unwrap().push(progress);
+        let control = ScanControl { cancel: None, pause: None, on_progress: Some(&on_progress) };
+
+        scan_roots_with_control(
+            &[first, second],
+            &Config::default(),
+            &mut cache,
+            &FakeSource::new(128),
+            &control,
+        )
+        .unwrap();
+
+        let seen: Vec<ScanProgress> = seen.into_inner().unwrap();
+        let final_root = |index: usize| {
+            seen.iter()
+                .filter_map(|progress| progress.root)
+                .filter(|root| root.index == index)
+                .last()
+        };
+        let first = final_root(0).expect("first root reported");
+        assert_eq!((first.done, first.total), (2, 2));
+        let second = final_root(1).expect("second root reported");
+        assert_eq!((second.done, second.total), (1, 1));
+    }
+
+    #[test]
     fn cancel_stops_the_scan_and_marks_it() {
         let (dir, mut cache) = temp_cache();
         let media = dir.path().join("media");
@@ -2956,13 +3364,35 @@ mod tests {
         }
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let on_progress = |_| cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-        let control = ScanControl { cancel: Some(&cancel), on_progress: Some(&on_progress) };
+        let control = ScanControl { cancel: Some(&cancel), pause: None, on_progress: Some(&on_progress) };
         let config = Config { scan_threads: 1, ..Config::default() };
 
         let outcome = scan_with_control(&media, &config, &mut cache, &FakeSource::new(128), &control).unwrap();
 
         assert!(outcome.cancelled);
         assert!(outcome.entries.len() < 5, "cancel must stop before everything is done");
+    }
+
+    #[test]
+    fn wait_while_paused_blocks_until_resumed() {
+        let pause = AtomicBool::new(true);
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                pause.store(false, Ordering::SeqCst);
+            });
+            let start = std::time::Instant::now();
+            assert!(wait_while_paused(Some(&cancel), Some(&pause)));
+            assert!(start.elapsed() >= std::time::Duration::from_millis(50));
+        });
+    }
+
+    #[test]
+    fn wait_while_paused_returns_false_when_cancelled() {
+        let pause = AtomicBool::new(true);
+        let cancel = AtomicBool::new(true);
+        assert!(!wait_while_paused(Some(&cancel), Some(&pause)));
     }
 
     #[test]

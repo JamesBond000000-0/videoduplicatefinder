@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 
-use crate::config::{Config, FingerprintKind};
-use crate::fingerprint::{bit_len, downscale_gray, percentage_difference, percentage_difference_masked};
+use crate::config::{Config, FingerprintKind, ScaleFilter};
+use crate::fingerprint::{
+    bit_len, crop_uniform_borders, downscale_gray_with, percentage_difference,
+    percentage_difference_masked, resize_region_nearest,
+};
 
 /// Per-entry sampled data used by the comparison functions.
 #[derive(Debug, Clone, Default)]
@@ -22,6 +25,10 @@ pub fn duration_matches(a: f64, b: f64, config: &Config) -> bool {
 
 /// Grayscale comparison (VDF `TryCompareGrayVideos`).
 /// Returns the mean difference when the pair is a duplicate.
+///
+/// With [`Config::crop_borders`] each frame is first cropped to its uniform
+/// border and resampled back to the comparison side. The pHash comparison is
+/// not affected: it reads hashes cached at scan time.
 pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32> {
     assert_eq!(a.len(), b.len(), "sample count mismatch");
     if a.is_empty() {
@@ -31,8 +38,8 @@ pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32
     let difference_limit = (1.0 - config.percent / 100.0) * a.len() as f32;
     let mut diff_sum = 0.0f32;
     for (frame_a, frame_b) in a.iter().zip(b) {
-        let frame_a = downscale_to(frame_a, side);
-        let frame_b = downscale_to(frame_b, side);
+        let frame_a = comparison_frame(frame_a, side, config);
+        let frame_b = comparison_frame(frame_b, side, config);
         diff_sum += if config.ignore_black_pixels || config.ignore_white_pixels {
             percentage_difference_masked(
                 &frame_a,
@@ -51,12 +58,29 @@ pub fn compare_gray(a: &[Vec<u8>], b: &[Vec<u8>], config: &Config) -> Option<f32
     if difference.is_nan() { None } else { Some(difference) }
 }
 
+/// Pixel spread a border row/column may have and still count as uniform.
+const CROP_TOLERANCE: u8 = 8;
+
+/// Frame prepared for the grayscale comparison: with [`Config::crop_borders`]
+/// the uniform borders are cropped and the kept region is nearest-resampled to
+/// `side`; otherwise the frame is downscaled with the configured filter.
+fn comparison_frame<'a>(frame: &'a [u8], side: usize, config: &Config) -> Cow<'a, [u8]> {
+    let from = (frame.len() as f64).sqrt() as usize;
+    if config.crop_borders && from > 0 && from * from == frame.len() {
+        let rect = crop_uniform_borders(frame, from, CROP_TOLERANCE);
+        if rect != (0, 0, from, from) {
+            return Cow::Owned(resize_region_nearest(frame, from, rect, side));
+        }
+    }
+    downscale_to(frame, side, config.scale_filter)
+}
+
 /// Downsamples a square gray frame to `side` when it is larger; frames of
 /// another size are compared as they are.
-fn downscale_to(frame: &[u8], side: usize) -> Cow<'_, [u8]> {
+fn downscale_to(frame: &[u8], side: usize, filter: ScaleFilter) -> Cow<'_, [u8]> {
     let from = (frame.len() as f64).sqrt() as usize;
     if from * from == frame.len() && from > side && from % side == 0 {
-        Cow::Owned(downscale_gray(frame, from, side))
+        Cow::Owned(downscale_gray_with(frame, from, side, filter))
     } else {
         Cow::Borrowed(frame)
     }
@@ -380,6 +404,23 @@ mod tests {
         let a = vec![frame(0), frame(0)];
         let b = vec![frame(0), frame(255)];
         assert_eq!(compare_gray(&a, &b, &config), None);
+    }
+
+    #[test]
+    fn crop_borders_recovers_the_inner_pattern() {
+        use crate::fingerprint::{GRAY_LEN, GRAY_SIDE};
+
+        // A 200-gray square inside an 8-pixel black border vs. a full 200 frame.
+        let mut framed = vec![0u8; GRAY_LEN];
+        for y in 8..GRAY_SIDE - 8 {
+            for x in 8..GRAY_SIDE - 8 {
+                framed[y * GRAY_SIDE + x] = 200;
+            }
+        }
+        let full = frame(200);
+        assert_eq!(compare_gray(&[framed.clone()], &[full.clone()], &Config::default()), None);
+        let cropped = Config { crop_borders: true, ..Config::default() };
+        assert_eq!(compare_gray(&[framed], &[full], &cropped), Some(0.0));
     }
 
     // ---- pHash comparison (ported from VDF PHashQuorumTests) ----

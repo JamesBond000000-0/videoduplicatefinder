@@ -55,6 +55,11 @@ impl PatternSet {
         Self { rules }
     }
 
+    /// True when no rule was parsed: the set matches nothing.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
     pub fn is_excluded(&self, relative: &Path, is_dir: bool) -> bool {
         let normalized = relative.to_string_lossy().replace('\\', "/");
         let path: Vec<&str> = normalized
@@ -198,6 +203,12 @@ mod tests {
 
     fn rules(lines: &[&str]) -> PatternSet {
         PatternSet::parse(&lines.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn is_empty_reports_whether_any_rule_was_parsed() {
+        assert!(PatternSet::default().is_empty());
+        assert!(!rules(&["*.mp4"]).is_empty());
     }
 
     #[test]

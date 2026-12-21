@@ -16,29 +16,31 @@ use crate::state::SelectionUndoStack;
 use videoduplicate::actions::{self, ActionPlan, FileAction};
 use videoduplicate::cache::Cache;
 use videoduplicate::config::{Config, FingerprintKind, FolderState, FolderStateEntry};
+use videoduplicate::group::filter_ignored_groups;
 use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect_with_control};
 use videoduplicate::quality::{MediaFacts, QualityCriteria};
 use videoduplicate::quarantine::{
-    append_move_log, replace_with_hardlink, replace_with_hardlink_force, undo_move, MoveRecord,
-    QUARANTINE_DIR_NAME,
+    append_move_log, reflink_replace, replace_with_hardlink, replace_with_hardlink_force,
+    replace_with_symlink, undo_move, MoveRecord, QUARANTINE_DIR_NAME,
 };
 use videoduplicate::report::ReportData;
 use videoduplicate::sample::CliFfmpeg;
 use videoduplicate::scan::{
-    find_partial_clips, media_facts, mtime_millis, scan_roots_with_control, RootIndexer,
-    BrokenMedia, NearDuplicateGroup, PartialClipGroup, ScanControl, ScanProgress, ScanStage,
-    ScannedEntry,
+    find_partial_clips, media_facts, mtime_millis, pair_matches_constraints,
+    scan_roots_with_control, wait_while_paused, RootIndexer, RootProgress, BrokenMedia,
+    NearDuplicateGroup, PartialClipGroup, ScanControl, ScanProgress, ScanStage, ScannedEntry,
 };
 #[cfg(feature = "onnx")]
 use videoduplicate::scan::compare_entries_with_ai;
 #[cfg(not(feature = "onnx"))]
 use videoduplicate::scan::compare_entries_with;
 use videoduplicate::selection::{
-    effective_keeper_protected, folder_state_of, is_under_any, movable_paths_protected,
-    pair_allowed_by_folder_state, select_all_but,
+    auto_keepers, effective_keeper_protected, folder_state_of, is_under_any,
+    movable_paths_protected, pair_allowed_by_folder_state, select_all_but, KeepStrategy,
+    MemberInfo,
 };
 use videoduplicate::session::SessionData;
-use videoduplicate::settings::{GuiSettings, LoadedSettings, SETTINGS_FILE_NAME};
+use videoduplicate::settings::{GuiSettings, LoadedSettings, SelectionPreset, SETTINGS_FILE_NAME};
 use videoduplicate::text::{count_noun, files};
 use videoduplicate::thumbnail::{thumbnail_time, ThumbKey};
 
@@ -64,19 +66,15 @@ enum ScanMessage {
         done: usize,
         total: usize,
         stage: &'static str,
+        /// Per-root progress, filled by the sampling pass only.
+        root: Option<RootProgress>,
     },
     Finished(Result<ScanPayload, String>),
 }
 
 /// Human-readable label of a scan pass, shown in the progress bar.
 pub fn stage_label(stage: ScanStage) -> &'static str {
-    match stage {
-        ScanStage::Sampling => "Scanning",
-        ScanStage::Pdq => "PDQ",
-        ScanStage::Ai => "AI matching",
-        ScanStage::Partial => "Partial matching",
-        ScanStage::Comparing => "Comparing",
-    }
+    stage.label()
 }
 
 /// Progress bar fill for `done` out of `total`, clamped to `0..=1`; an empty
@@ -86,6 +84,37 @@ pub fn progress_fraction(done: usize, total: usize) -> f32 {
         return 0.0;
     }
     (done as f32 / total as f32).clamp(0.0, 1.0)
+}
+
+/// One row per root that has reported progress: its folder name, the
+/// finished/total count and a small bar.
+pub(crate) fn root_progress_rows(
+    ui: &mut egui::Ui,
+    roots: &[PathBuf],
+    progress: &BTreeMap<usize, RootProgress>,
+) {
+    for (index, root) in roots.iter().enumerate() {
+        let Some(root_progress) = progress.get(&index) else {
+            continue;
+        };
+        let name = root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root.display().to_string());
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "{name} {}/{}",
+                root_progress.done, root_progress.total
+            ));
+            ui.add(
+                egui::ProgressBar::new(progress_fraction(
+                    root_progress.done,
+                    root_progress.total,
+                ))
+                .desired_width(60.0),
+            );
+        });
+    }
 }
 
 /// Whether a finished scan may replace the shown results: a cancelled scan is
@@ -101,6 +130,7 @@ fn send_stage(tx: &Sender<ScanMessage>, stage: ScanStage, done: usize, total: us
         done,
         total,
         stage: stage_label(stage),
+        root: None,
     });
 }
 
@@ -194,6 +224,126 @@ pub(crate) fn human_size(bytes: u64) -> String {
     }
 }
 
+/// What the ignored-group manager asked for this frame; the caller applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IgnoredGroupsCommand {
+    None,
+    Clear,
+    Prune,
+}
+
+/// What the keeper-strategy row asked for this frame; the caller applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeepRowResponse {
+    None,
+    Apply,
+}
+
+/// Keeper strategy picker, the auto-apply toggle and the Apply button. The row
+/// has no side effects: the caller applies the strategy, so it can be tested
+/// headlessly.
+pub(crate) fn keep_strategy_row(
+    ui: &mut egui::Ui,
+    strategy: &mut KeepStrategy,
+    auto_apply: &mut bool,
+) -> KeepRowResponse {
+    egui::ComboBox::from_label("Keep")
+        .selected_text(strategy.label())
+        .show_ui(ui, |ui| {
+            for option in [
+                KeepStrategy::Best,
+                KeepStrategy::Smallest,
+                KeepStrategy::Oldest,
+                KeepStrategy::Newest,
+            ] {
+                ui.selectable_value(strategy, option, option.label());
+            }
+        });
+    ui.checkbox(auto_apply, "Auto-apply");
+    if ui.button("Apply").clicked() {
+        KeepRowResponse::Apply
+    } else {
+        KeepRowResponse::None
+    }
+}
+
+/// What the selection-preset row asked for this frame; the caller applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresetCommand {
+    None,
+    Apply,
+    Save,
+    Delete,
+}
+
+/// Named selection presets: the preset picker, the name field and the
+/// apply/save/delete buttons. The row has no side effects; the caller applies
+/// the command, so it can be tested headlessly.
+pub(crate) fn presets_row(
+    ui: &mut egui::Ui,
+    presets: &[SelectionPreset],
+    active: &mut Option<String>,
+    name: &mut String,
+) -> PresetCommand {
+    egui::ComboBox::from_label("Preset")
+        .selected_text(active.as_deref().unwrap_or("(none)"))
+        .show_ui(ui, |ui| {
+            for preset in presets {
+                ui.selectable_value(active, Some(preset.name.clone()), preset.name.as_str());
+            }
+        });
+    ui.add(egui::TextEdit::singleline(name).hint_text("Preset name"));
+    let mut command = PresetCommand::None;
+    if ui.button("Apply preset").clicked() {
+        command = PresetCommand::Apply;
+    }
+    if ui.button("Save preset").clicked() {
+        command = PresetCommand::Save;
+    }
+    if ui.button("Delete preset").clicked() {
+        command = PresetCommand::Delete;
+    }
+    command
+}
+
+/// One ignore entry as a single line: the first two files, then how many more
+/// the entry holds.
+pub(crate) fn ignored_group_summary(entry: &[String]) -> String {
+    let shown: Vec<&str> = entry.iter().take(2).map(String::as_str).collect();
+    let mut summary = shown.join(", ");
+    if entry.len() > 2 {
+        summary.push_str(&format!(", +{} more", entry.len() - 2));
+    }
+    summary
+}
+
+/// The ignored-group manager: one summary line per entry plus the bulk
+/// actions. Returns the action clicked this frame; it has no side effects, so
+/// it can be tested headlessly.
+pub(crate) fn ignored_groups_section(
+    ui: &mut egui::Ui,
+    entries: &[Vec<String>],
+) -> IgnoredGroupsCommand {
+    let mut command = IgnoredGroupsCommand::None;
+    ui.vertical(|ui| {
+        if entries.is_empty() {
+            ui.weak("No ignored groups.");
+        }
+        for entry in entries {
+            ui.label(ignored_group_summary(entry));
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Clear all").clicked() {
+                command = IgnoredGroupsCommand::Clear;
+            }
+            if ui.button("Prune missing").clicked() {
+                command = IgnoredGroupsCommand::Prune;
+            }
+        });
+    });
+    command
+}
+
 /// One status-line note for the files the PDQ pass had to skip: the count
 /// plus the first message, so a long error list cannot flood the toolbar.
 fn pdq_note(errors: &[(PathBuf, String)]) -> Option<String> {
@@ -275,12 +425,20 @@ fn compare_entries_for_gui(
     source: &CliFfmpeg,
     progress: &Sender<ScanMessage>,
     cancel: Option<&AtomicBool>,
+    pause: Option<&AtomicBool>,
 ) -> (Vec<NearDuplicateGroup>, Option<String>) {
     #[cfg(feature = "onnx")]
     {
         let (ai, failure) = if config.enable_ai_similarity {
+            if !wait_while_paused(cancel, pause) {
+                return (Vec::new(), None);
+            }
             send_stage(progress, ScanStage::Ai, 0, entries.len());
-            ai_embeddings_for(config, entries, cache, source, cancel)
+            let result = ai_embeddings_for(config, entries, cache, source, cancel);
+            if !wait_while_paused(cancel, pause) {
+                return (Vec::new(), None);
+            }
+            result
         } else {
             (None, None)
         };
@@ -386,6 +544,8 @@ fn cleanup_label(action: &FileAction) -> &'static str {
         FileAction::Trash => "Recycle bin",
         FileAction::Delete => "Delete permanently",
         FileAction::MoveTo(_) => "Move to folder",
+        FileAction::CopyTo(_) => "Copy to folder",
+        FileAction::Rename => "Rename in place",
     }
 }
 
@@ -402,19 +562,22 @@ fn pair_key(a: &Path, b: &Path) -> (String, String) {
 
 /// Pair filter of a scan: a pair may group only when it is not on the ignore
 /// list, not a pair of two reference (master) files (following inherited
-/// folder states), and, when roots are isolated, under the same root.
+/// folder states), under the same root when roots are isolated, and matching
+/// the configured pair constraints.
 fn pair_filter<'a>(
     ignored: &'a HashSet<(String, String)>,
     folder_states: &'a [FolderStateEntry],
     reference_folders: &'a [PathBuf],
     roots: &'a [PathBuf],
     isolate_roots: bool,
+    config: &'a Config,
 ) -> impl Fn(&Path, &Path) -> bool + 'a {
     let root_indexer = RootIndexer::new(roots);
     move |a, b| {
         !ignored.contains(&pair_key(a, b))
             && pair_allowed_by_folder_state(a, b, folder_states, reference_folders)
             && (!isolate_roots || root_indexer.pair_allowed(a, b))
+            && pair_matches_constraints(a, b, config)
     }
 }
 
@@ -487,12 +650,39 @@ fn spawn_thumb_worker(db: PathBuf, requests: Receiver<ThumbRequest>, out: Sender
     thread::spawn(move || crate::compare_view::run_thumb_worker(db, requests, out));
 }
 
+/// Merges a strategy's keeper picks into the explicit keepers. A group the
+/// strategy could not evaluate (`None`: no scanned member, e.g. after loading
+/// a session) keeps its existing keeper.
+fn merge_keepers(keepers: &mut HashMap<usize, PathBuf>, auto: Vec<Option<PathBuf>>) {
+    for (index, keeper) in auto.into_iter().enumerate() {
+        if let Some(keeper) = keeper {
+            keepers.insert(index, keeper);
+        }
+    }
+}
+
 /// The scanned entries indexed by path, so per-frame lookups of group members
 /// are O(1) instead of a scan of the whole result list.
 pub(crate) fn entries_by_path(entries: &[ScannedEntry]) -> HashMap<&Path, &ScannedEntry> {
     entries
         .iter()
         .map(|entry| (entry.path.as_path(), entry))
+        .collect()
+}
+
+/// What [`auto_keepers`] needs about every scanned entry, keyed by path.
+fn member_infos(entries: &[ScannedEntry]) -> HashMap<PathBuf, MemberInfo> {
+    entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.path.clone(),
+                MemberInfo {
+                    size: entry.size,
+                    media: media_facts(entry),
+                },
+            )
+        })
         .collect()
 }
 
@@ -662,11 +852,17 @@ pub struct GuiApp {
     scan_rx: Option<Receiver<ScanMessage>>,
     /// Token the toolbar's Cancel button sets; the scan worker checks it.
     cancel_flag: Option<Arc<AtomicBool>>,
+    /// Token the toolbar's Pause/Resume button toggles; workers wait while set.
+    pause_flag: Option<Arc<AtomicBool>>,
+    /// Whether the Pause button currently shows Resume.
+    paused: bool,
     /// Latest progress report: done, total and stage label.
     scan_progress: Option<(usize, usize, &'static str)>,
+    /// Per-root progress of the running scan, keyed by root index.
+    root_progress: BTreeMap<usize, RootProgress>,
     confirm_move: bool,
     pub(crate) last_moves: Vec<MoveRecord>,
-    pub(crate) pending_hardlink: Option<(PathBuf, PathBuf)>,
+    pub(crate) pending_link: Option<LinkRequest>,
     /// Action the cleanup dropdown applies to the selection.
     cleanup_action: FileAction,
     /// Plan shown in the cleanup preview window, if any.
@@ -708,11 +904,49 @@ pub struct GuiApp {
     /// Per-member pan in UV units, clamped by `clamp_pan`.
     pub(crate) compare_pan: HashMap<PathBuf, egui::Vec2>,
     pub(crate) compare_show_diff: bool,
+    /// Ignored-group entries shown by the settings manager; `None` until the
+    /// section is first drawn, then reloaded after every command.
+    pub(crate) ignored_groups_view: Option<Vec<Vec<String>>>,
+    /// Draft name typed into the toolbar's preset row.
+    preset_name: String,
 }
 
-/// Hardlink replace is refused when either side is an original, unless forced.
-fn hardlink_allowed(keeper: &Path, member: &Path, originals: &[PathBuf], force: bool) -> bool {
+/// How a duplicate is replaced with a link to its keeper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkKind {
+    Hardlink,
+    Symlink,
+    Reflink,
+}
+
+impl LinkKind {
+    /// Lowercase name used in status lines, buttons and window titles.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            LinkKind::Hardlink => "hardlink",
+            LinkKind::Symlink => "symlink",
+            LinkKind::Reflink => "reflink",
+        }
+    }
+}
+
+/// A link replacement waiting for the user's confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinkRequest {
+    pub(crate) kind: LinkKind,
+    pub(crate) keeper: PathBuf,
+    pub(crate) member: PathBuf,
+}
+
+/// Link replacement is refused when either side is an original, unless forced.
+fn link_allowed(keeper: &Path, member: &Path, originals: &[PathBuf], force: bool) -> bool {
     force || !(is_under_any(keeper, originals) || is_under_any(member, originals))
+}
+
+/// A reflink only writes the member's data: the keeper is just the clone
+/// source, so only the member's originals state is protected.
+fn reflink_allowed(member: &Path, originals: &[PathBuf]) -> bool {
+    !is_under_any(member, originals)
 }
 
 /// Roots typed into the folder field: `;`-separated, trimmed, empty parts
@@ -731,6 +965,19 @@ impl GuiApp {
         let db = std::env::current_dir()
             .unwrap_or_default()
             .join("videoduplicate.db");
+        let mut app = Self::new_with_db(root, db, ctx);
+        app.start_scan();
+        app
+    }
+
+    /// Test-only constructor: an explicit database path and no initial scan, so
+    /// a harness can drive the whole app from a tempdir.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(root: PathBuf, db: PathBuf, ctx: &egui::Context) -> Self {
+        Self::new_with_db(Some(root), db, ctx)
+    }
+
+    fn new_with_db(root: Option<PathBuf>, db: PathBuf, ctx: &egui::Context) -> Self {
         let settings_path = db.with_file_name(SETTINGS_FILE_NAME);
         let LoadedSettings {
             settings,
@@ -757,7 +1004,7 @@ impl GuiApp {
                 egui::Theme::Light
             });
         }
-        let mut app = Self {
+        Self {
             root,
             roots,
             root_input,
@@ -789,10 +1036,13 @@ impl GuiApp {
             scanning: false,
             scan_rx: None,
             cancel_flag: None,
+            pause_flag: None,
+            paused: false,
             scan_progress: None,
+            root_progress: BTreeMap::new(),
             confirm_move: false,
             last_moves: Vec::new(),
-            pending_hardlink: None,
+            pending_link: None,
             cleanup_action: FileAction::MoveToQuarantine,
             action_preview: None,
             action_confirm: false,
@@ -818,9 +1068,9 @@ impl GuiApp {
             compare_zoom: 1.0,
             compare_pan: HashMap::new(),
             compare_show_diff: false,
-        };
-        app.start_scan();
-        app
+            ignored_groups_view: None,
+            preset_name: String::new(),
+        }
     }
 
     /// Copies the live UI state back into the settings file, keeping the
@@ -890,7 +1140,11 @@ impl GuiApp {
         self.scan_rx = Some(rx);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
+        let pause = Arc::new(AtomicBool::new(false));
+        self.pause_flag = Some(pause.clone());
+        self.paused = false;
         self.scan_progress = None;
+        self.root_progress.clear();
         self.scanning = true;
         self.status = "Scanning...".to_string();
 
@@ -908,10 +1162,12 @@ impl GuiApp {
                         done: progress.done,
                         total: progress.total,
                         stage: stage_label(progress.stage),
+                        root: progress.root,
                     });
                 };
                 let control = ScanControl {
                     cancel: Some(cancel.as_ref()),
+                    pause: Some(pause.as_ref()),
                     on_progress: Some(&on_progress),
                 };
                 let outcome = scan_roots_with_control(&roots, &config, &mut cache, &source, &control)
@@ -937,6 +1193,7 @@ impl GuiApp {
                         &reference_folders,
                         &roots,
                         config.isolate_roots,
+                        &config,
                     );
                     // PDQ has its own grouping pipeline: its groups replace the
                     // pair-comparison ones. The normal entries stay, so metadata and
@@ -947,6 +1204,13 @@ impl GuiApp {
                         let mut pdq_errors = Vec::new();
                         for root in &roots {
                             if is_cancelled(Some(cancel.as_ref())) {
+                                cancelled = true;
+                                break;
+                            }
+                            if !wait_while_paused(
+                                Some(cancel.as_ref()),
+                                Some(pause.as_ref()),
+                            ) {
                                 cancelled = true;
                                 break;
                             }
@@ -974,13 +1238,19 @@ impl GuiApp {
                             &source,
                             &tx,
                             Some(cancel.as_ref()),
+                            Some(pause.as_ref()),
                         );
                     }
+                    // Group-level ignores cover groups that shrank since they
+                    // were ignored: drop any group inside one ignore entry.
+                    groups =
+                        filter_ignored_groups(groups, &cache.ignored_groups().unwrap_or_default());
                     if should_run_partial(
                         config.enable_partial_clip_detection,
                         cancelled,
                         Some(cancel.as_ref()),
-                    ) {
+                    ) && wait_while_paused(Some(cancel.as_ref()), Some(pause.as_ref()))
+                    {
                         send_stage(&tx, ScanStage::Partial, 0, outcome.entries.len());
                         partial_groups = find_partial_clips(&outcome.entries, &config, &source);
                     }
@@ -1007,7 +1277,10 @@ impl GuiApp {
         self.scanning = false;
         self.scan_rx = None;
         self.cancel_flag = None;
+        self.pause_flag = None;
+        self.paused = false;
         self.scan_progress = None;
+        self.root_progress.clear();
     }
 
     /// Drains the scan worker's messages: progress updates the bar, a finished
@@ -1023,8 +1296,12 @@ impl GuiApp {
                         done,
                         total,
                         stage,
+                        root,
                     }) => {
                         self.scan_progress = Some((done, total, stage));
+                        if let Some(root) = root {
+                            self.root_progress.insert(root.index, root);
+                        }
                     }
                     Ok(ScanMessage::Finished(result)) => {
                         finished = Some(result);
@@ -1102,6 +1379,13 @@ impl GuiApp {
         });
         self.clamp_focused_group();
         self.keeper_memo.invalidate();
+        // Fresh results get the chosen keeper strategy applied right away when
+        // auto-apply is on; this only re-selects, it never rescans.
+        if self.settings.auto_apply_keep {
+            if let Some(strategy) = self.settings.keep_strategy {
+                self.apply_keep_strategy(strategy);
+            }
+        }
     }
 
     /// Starts the thumbnail worker on first use; one thread serves the app
@@ -1609,38 +1893,65 @@ impl GuiApp {
         }
     }
 
-    fn execute_hardlink(&mut self, keeper: &Path, member: &Path) {
-        self.pending_hardlink = None;
-        if !hardlink_allowed(
+    /// Runs a confirmed link replacement: a hardlink honors the
+    /// `force_hardlink` setting, a symlink is never forced.
+    fn execute_link(&mut self, request: LinkRequest) {
+        self.pending_link = None;
+        let LinkRequest {
+            kind,
             keeper,
             member,
-            &self.config.originals_folders,
-            self.config.force_hardlink,
-        ) {
+        } = request;
+        let force = kind == LinkKind::Hardlink && self.config.force_hardlink;
+        // A reflink only writes the member: the keeper side may be inside an
+        // originals folder (it is only read), but the member must never lose
+        // its original content.
+        let allowed = if kind == LinkKind::Reflink {
+            reflink_allowed(&member, &self.config.originals_folders)
+        } else {
+            link_allowed(&keeper, &member, &self.config.originals_folders, force)
+        };
+        if !allowed {
+            let hint = if kind == LinkKind::Hardlink {
+                " Enable force hardlink to override."
+            } else {
+                ""
+            };
             self.status = format!(
-                "Refusing to replace {} with a hardlink: it is inside an originals folder. Enable force hardlink to override.",
-                member.display()
+                "Refusing to replace {} with a {}: it is inside an originals folder.{hint}",
+                member.display(),
+                kind.label()
             );
             return;
         }
-        let result = if self.config.force_hardlink {
-            replace_with_hardlink_force(keeper, member)
-        } else {
-            replace_with_hardlink(keeper, member)
+        let result = match kind {
+            LinkKind::Hardlink if force => replace_with_hardlink_force(&keeper, &member),
+            LinkKind::Hardlink => replace_with_hardlink(&keeper, &member),
+            LinkKind::Symlink => replace_with_symlink(&keeper, &member),
+            LinkKind::Reflink => reflink_replace(&keeper, &member),
         };
         match result {
             Ok(()) => {
                 self.start_scan();
                 let suffix = if self.scanning { "; rescanning..." } else { "" };
                 self.status = format!(
-                    "{} is now a hardlink to {}{suffix}",
+                    "{} is now a {} to {}{suffix}",
                     member.display(),
+                    kind.label(),
                     keeper.display()
                 );
             }
             Err(err) => {
+                // A reflink can fail after it already changed the duplicate
+                // (a failed tail trim), so it must not claim nothing changed.
+                let suffix = if kind == LinkKind::Reflink {
+                    ""
+                } else {
+                    " Nothing was changed."
+                };
                 self.status = format!(
-                    "Hardlink replace failed for {}: {err}. Nothing was changed.",
+                    "Replace with {} failed for {}: {err}.{suffix}",
+                    kind.label(),
                     member.display()
                 );
             }
@@ -1654,28 +1965,52 @@ impl GuiApp {
         // Ignoring reshuffles the results, so the selection may change with
         // the next scan: keep its current state undoable first.
         self.selection_undo.push(&self.selected);
+        // The settings manager's list is now stale: reload it on next draw.
+        self.ignored_groups_view = None;
         let paths: Vec<String> = group
             .paths
             .iter()
             .map(|path| path.to_string_lossy().to_string())
             .collect();
-        let mut pairs = Vec::new();
-        for i in 0..paths.len() {
-            for j in i + 1..paths.len() {
-                pairs.push((paths[i].clone(), paths[j].clone()));
-            }
-        }
         match Cache::open(&self.db) {
             Ok(cache) => {
-                for (a, b) in &pairs {
-                    let _ = cache.ignore_pair(a, b);
-                }
-                self.status = format!("Ignored {}", count_noun(pairs.len(), "pair", "pairs"));
+                let _ = cache.ignore_group(&paths);
+                self.status = format!("Ignored {}", count_noun(paths.len(), "file", "files"));
                 self.start_scan();
             }
             Err(err) => {
                 self.status = format!("Cannot open cache: {err}. Check the database path.")
             }
+        }
+    }
+
+    /// Reloads the ignored-group list from the cache into `ignored_groups_view`.
+    /// A cache that cannot be opened shows an empty list, like a fresh one.
+    pub(crate) fn refresh_ignored_groups(&mut self) {
+        self.ignored_groups_view = Some(
+            Cache::open(&self.db)
+                .and_then(|cache| cache.ignored_groups())
+                .unwrap_or_default(),
+        );
+    }
+
+    /// Applies a manager command to the cache, reloads the view and rescans:
+    /// the ignore list changes which groups are reported.
+    pub(crate) fn handle_ignored_groups_command(&mut self, command: IgnoredGroupsCommand) {
+        if command == IgnoredGroupsCommand::None {
+            return;
+        }
+        let outcome = Cache::open(&self.db).and_then(|cache| match command {
+            IgnoredGroupsCommand::Clear => cache.clear_ignored_groups(),
+            IgnoredGroupsCommand::Prune => cache.prune_ignored_groups().map(|_| ()),
+            IgnoredGroupsCommand::None => Ok(()),
+        });
+        match outcome {
+            Ok(()) => {
+                self.refresh_ignored_groups();
+                self.start_scan();
+            }
+            Err(err) => self.status = format!("Cannot update ignored groups: {err}"),
         }
     }
 
@@ -1829,6 +2164,29 @@ impl GuiApp {
         self.selection_undo.push(&self.selected);
     }
 
+    /// Re-picks every group's keeper with `strategy` and selects everything
+    /// else. The selection change is undoable with Ctrl+Z.
+    pub(crate) fn apply_keep_strategy(&mut self, strategy: KeepStrategy) {
+        self.refresh_keeper_memo();
+        self.snapshot_selection();
+        let criteria = self.quality_criteria();
+        let infos = member_infos(&self.entries);
+        let keepers = auto_keepers(&self.groups, &infos, &criteria, strategy);
+        merge_keepers(&mut self.keepers, keepers);
+        self.keeper_memo.invalidate();
+        self.refresh_keeper_memo();
+        self.selected = select_all_but(&self.groups, self.keeper_memo.effective());
+    }
+
+    /// Applies one named preset: its keeper strategy and quality criteria,
+    /// then the same keeper re-pick as the strategy row's Apply.
+    pub(crate) fn apply_selection_preset(&mut self, preset: &SelectionPreset) {
+        self.settings.keep_strategy = Some(preset.strategy);
+        self.settings.quality_order = preset.quality_order.clone();
+        self.settings.quality_disabled = preset.quality_disabled.clone();
+        self.apply_keep_strategy(preset.strategy);
+    }
+
     /// Restores the selection from before the last bulk change. Text fields
     /// keep Ctrl+Z for their own editing history.
     fn undo_selection_shortcut(&mut self, ctx: &egui::Context) {
@@ -1953,7 +2311,7 @@ impl eframe::App for GuiApp {
         // back every frame so the checkbox always shows what is displayed.
         self.dark_mode = ui.ctx().theme() == egui::Theme::Dark;
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Folder:");
             ui.add(egui::TextEdit::singleline(&mut self.root_input).desired_width(380.0));
             if ui
@@ -1964,14 +2322,24 @@ impl eframe::App for GuiApp {
             }
             if self.scanning {
                 let (done, total, stage) = self.scan_progress.unwrap_or((0, 0, "Scanning"));
-                ui.add(
-                    egui::ProgressBar::new(progress_fraction(done, total))
-                        .desired_width(180.0)
-                        .text(format!("{stage} {done}/{total}")),
-                );
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(progress_fraction(done, total))
+                            .desired_width(180.0)
+                            .text(format!("{stage} {done}/{total}")),
+                    );
+                    root_progress_rows(ui, &self.roots, &self.root_progress);
+                });
                 if ui.button("Cancel").clicked() {
                     if let Some(cancel) = &self.cancel_flag {
                         cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+                let pause_label = if self.paused { "Resume" } else { "Pause" };
+                if ui.button(pause_label).clicked() {
+                    self.paused = !self.paused;
+                    if let Some(pause) = &self.pause_flag {
+                        pause.store(self.paused, Ordering::SeqCst);
                     }
                 }
             }
@@ -1993,6 +2361,83 @@ impl eframe::App for GuiApp {
                 self.profile.apply(&mut self.config);
                 self.start_scan();
                 self.persist_settings();
+            }
+            let current_strategy = self.settings.keep_strategy.unwrap_or(KeepStrategy::Best);
+            let mut strategy = current_strategy;
+            let mut auto_apply = self.settings.auto_apply_keep;
+            let keep_response = keep_strategy_row(ui, &mut strategy, &mut auto_apply);
+            let keep_changed =
+                strategy != current_strategy || auto_apply != self.settings.auto_apply_keep;
+            if keep_changed {
+                self.settings.keep_strategy = Some(strategy);
+                self.settings.auto_apply_keep = auto_apply;
+            }
+            if keep_response == KeepRowResponse::Apply {
+                self.settings.keep_strategy = Some(strategy);
+                self.apply_keep_strategy(strategy);
+            }
+            if keep_changed || keep_response == KeepRowResponse::Apply {
+                self.persist_settings();
+            }
+            let mut preset_active = self.settings.active_preset.clone();
+            let preset_command = presets_row(
+                ui,
+                &self.settings.selection_presets,
+                &mut preset_active,
+                &mut self.preset_name,
+            );
+            self.settings.active_preset = preset_active;
+            match preset_command {
+                PresetCommand::None => {}
+                PresetCommand::Apply => {
+                    let active = self.settings.active_preset.clone();
+                    if let Some(preset) = self
+                        .settings
+                        .selection_presets
+                        .iter()
+                        .find(|preset| Some(&preset.name) == active.as_ref())
+                        .cloned()
+                    {
+                        self.apply_selection_preset(&preset);
+                        self.persist_settings();
+                    }
+                }
+                PresetCommand::Save => {
+                    // The name field wins when filled; otherwise the active
+                    // preset is overwritten in place.
+                    let name = if self.preset_name.trim().is_empty() {
+                        self.settings.active_preset.clone().unwrap_or_default()
+                    } else {
+                        self.preset_name.trim().to_string()
+                    };
+                    if !name.is_empty() {
+                        let preset = SelectionPreset {
+                            name: name.clone(),
+                            strategy: self.settings.keep_strategy.unwrap_or(KeepStrategy::Best),
+                            quality_order: self.settings.quality_order.clone(),
+                            quality_disabled: self.settings.quality_disabled.clone(),
+                        };
+                        match self
+                            .settings
+                            .selection_presets
+                            .iter_mut()
+                            .find(|existing| existing.name == name)
+                        {
+                            Some(existing) => *existing = preset,
+                            None => self.settings.selection_presets.push(preset),
+                        }
+                        self.settings.active_preset = Some(name);
+                        self.persist_settings();
+                    }
+                }
+                PresetCommand::Delete => {
+                    if let Some(active) = self.settings.active_preset.take() {
+                        self.settings
+                            .selection_presets
+                            .retain(|preset| preset.name != active);
+                        self.persist_settings();
+                    }
+                }
             }
             if ui.checkbox(&mut self.dark_mode, "Dark mode").changed() {
                 self.dark_mode_preference = Some(self.dark_mode);
@@ -2161,30 +2606,31 @@ impl eframe::App for GuiApp {
             }
         }
 
-        if let Some((keeper, member)) = self.pending_hardlink.clone() {
+        if let Some(request) = self.pending_link.clone() {
             let mut open = true;
-            egui::Window::new("Replace with hardlink?")
+            egui::Window::new(format!("Replace with {}?", request.kind.label()))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut open)
                 .show(ui.ctx(), |ui| {
                     ui.label(format!(
-                        "{} will be replaced by a hardlink to {}.",
-                        member.display(),
-                        keeper.display()
+                        "{} will be replaced by a {} to {}.",
+                        request.member.display(),
+                        request.kind.label(),
+                        request.keeper.display()
                     ));
                     ui.label("The duplicate's own copy of the data is removed. This cannot be undone here.");
                     ui.horizontal(|ui| {
                         if ui.button("Replace file").clicked() {
-                            self.execute_hardlink(&keeper, &member);
+                            self.execute_link(request.clone());
                         }
                         if ui.button("Cancel").clicked() {
-                            self.pending_hardlink = None;
+                            self.pending_link = None;
                         }
                     });
                 });
             if !open {
-                self.pending_hardlink = None;
+                self.pending_link = None;
             }
         }
 
@@ -2215,6 +2661,7 @@ impl eframe::App for GuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::kittest::Queryable;
     use videoduplicate::config::TolerancePreset;
     use videoduplicate::pdq::PdqHash;
     use videoduplicate::pdq_scan::{compare_pdq_entries, PdqEntry};
@@ -2437,7 +2884,8 @@ mod tests {
         let entries = vec![pdq_entry("a.mp4", 7), pdq_entry("b.mp4", 7)];
         let ignored: HashSet<(String, String)> =
             HashSet::from([("a.mp4".to_string(), "b.mp4".to_string())]);
-        let pair_allowed = pair_filter(&ignored, &[], &[], &[], false);
+        let config = Config::default();
+        let pair_allowed = pair_filter(&ignored, &[], &[], &[], false, &config);
 
         assert!(
             compare_pdq_entries_with(&entries, &Config::default(), pair_allowed).is_empty(),
@@ -2451,7 +2899,8 @@ mod tests {
     fn reference_folders_filter_pdq_pairs() {
         let masters = [PathBuf::from("C:/library")];
         let ignored = HashSet::new();
-        let pair_allowed = pair_filter(&ignored, &[], &masters, &[], false);
+        let config = Config::default();
+        let pair_allowed = pair_filter(&ignored, &[], &masters, &[], false, &config);
 
         assert!(!pair_allowed(
             Path::new("C:/library/a.mp4"),
@@ -2467,10 +2916,11 @@ mod tests {
     fn isolated_roots_only_group_pairs_under_the_same_root() {
         let ignored = HashSet::new();
         let roots = [PathBuf::from("C:/a"), PathBuf::from("C:/b")];
-        let isolated = pair_filter(&ignored, &[], &[], &roots, true);
+        let config = Config::default();
+        let isolated = pair_filter(&ignored, &[], &[], &roots, true, &config);
         assert!(!isolated(Path::new("C:/a/x.mp4"), Path::new("C:/b/y.mp4")));
         assert!(isolated(Path::new("C:/a/x.mp4"), Path::new("C:/a/y.mp4")));
-        let open = pair_filter(&ignored, &[], &[], &roots, false);
+        let open = pair_filter(&ignored, &[], &[], &roots, false, &config);
         assert!(open(Path::new("C:/a/x.mp4"), Path::new("C:/b/y.mp4")));
     }
 
@@ -2600,32 +3050,41 @@ mod tests {
     }
 
     #[test]
-    fn hardlink_replace_refuses_originals_unless_forced() {
+    fn link_replace_refuses_originals_unless_forced() {
         let originals = [PathBuf::from("backup")];
-        assert!(!hardlink_allowed(
+        assert!(!link_allowed(
             Path::new("backup/a.mp4"),
             Path::new("work/a.mp4"),
             &originals,
             false
         ));
-        assert!(!hardlink_allowed(
+        assert!(!link_allowed(
             Path::new("work/a.mp4"),
             Path::new("backup/a.mp4"),
             &originals,
             false
         ));
-        assert!(hardlink_allowed(
+        assert!(link_allowed(
             Path::new("work/a.mp4"),
             Path::new("work/b.mp4"),
             &originals,
             false
         ));
-        assert!(hardlink_allowed(
+        assert!(link_allowed(
             Path::new("backup/a.mp4"),
             Path::new("work/a.mp4"),
             &originals,
             true
         ));
+    }
+
+    #[test]
+    fn reflink_guard_refuses_originals_members_only() {
+        let originals = [PathBuf::from("backup")];
+        // The member's own content is replaced: an originals member is refused.
+        assert!(!reflink_allowed(Path::new("backup/a.mp4"), &originals));
+        // The keeper is only the clone source, so its folder does not matter.
+        assert!(reflink_allowed(Path::new("work/a.mp4"), &originals));
     }
 
     #[test]
@@ -2711,6 +3170,23 @@ mod tests {
     }
 
     #[test]
+    fn kittest_renders_one_row_per_root() {
+        use egui_kittest::kittest::Queryable;
+
+        let roots = vec![PathBuf::from("videos"), PathBuf::from("backup")];
+        let progress = BTreeMap::from([
+            (0, RootProgress { index: 0, done: 2, total: 2 }),
+            (1, RootProgress { index: 1, done: 1, total: 3 }),
+        ]);
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            root_progress_rows(ui, &roots, &progress);
+        });
+        harness.run();
+        assert!(harness.query_by_label("videos 2/2").is_some());
+        assert!(harness.query_by_label("backup 1/3").is_some());
+    }
+
+    #[test]
     fn cancelled_scans_keep_the_previous_results() {
         assert!(should_replace_results(false));
         assert!(!should_replace_results(true));
@@ -2748,5 +3224,269 @@ mod tests {
         // Disabled stays disabled, and an already-cancelled scan never starts it.
         assert!(!should_run_partial(false, false, None));
         assert!(!should_run_partial(true, true, None));
+    }
+
+    #[test]
+    fn ignored_group_summary_names_the_files() {
+        assert_eq!(ignored_group_summary(&["a.mp4".into()]), "a.mp4");
+        assert_eq!(
+            ignored_group_summary(&["a.mp4".into(), "b.mp4".into()]),
+            "a.mp4, b.mp4"
+        );
+        assert_eq!(
+            ignored_group_summary(&["a.mp4".into(), "b.mp4".into(), "c.mp4".into()]),
+            "a.mp4, b.mp4, +1 more"
+        );
+    }
+
+    #[test]
+    fn kittest_clicks_the_ignored_group_buttons() {
+        use egui_kittest::kittest::Queryable;
+
+        let entries = vec![vec!["a.mp4".to_string(), "b.mp4".to_string()]];
+        let command = std::cell::Cell::new(IgnoredGroupsCommand::None);
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            command.set(ignored_groups_section(ui, &entries));
+        });
+        harness.run();
+        assert!(harness.query_by_label("a.mp4, b.mp4").is_some());
+        // One step processes the queued click events; a full run would settle
+        // extra frames afterwards, each returning a fresh `None`.
+        harness.get_by_label("Clear all").click();
+        harness.step();
+        assert_eq!(command.get(), IgnoredGroupsCommand::Clear);
+        harness.get_by_label("Prune missing").click();
+        harness.step();
+        assert_eq!(command.get(), IgnoredGroupsCommand::Prune);
+    }
+
+    #[test]
+    fn member_infos_collect_size_and_media_facts() {
+        let mut high = entry("high.mp4", 20);
+        high.width = Some(1920);
+        high.height = Some(1080);
+        let entries = vec![entry("low.mp4", 10), high];
+
+        let infos = member_infos(&entries);
+
+        assert_eq!(infos[Path::new("low.mp4")].size, 10);
+        assert_eq!(infos[Path::new("high.mp4")].size, 20);
+        assert_eq!(infos[Path::new("high.mp4")].media.width, Some(1920));
+        assert_eq!(infos[Path::new("high.mp4")].media.modified_millis, Some(1));
+    }
+
+    #[test]
+    fn kittest_clicks_apply_and_auto_apply() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut strategy = KeepStrategy::Best;
+        let mut auto_apply = false;
+        let mut applied = false;
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            applied = keep_strategy_row(ui, &mut strategy, &mut auto_apply) == KeepRowResponse::Apply;
+        });
+        harness.run();
+        // One step processes the queued click events; a full run would settle
+        // extra frames afterwards, each returning a fresh `None`.
+        harness.get_by_label("Auto-apply").click();
+        harness.step();
+        harness.get_by_label("Apply").click();
+        harness.step();
+        drop(harness);
+        assert!(auto_apply);
+        assert!(applied);
+    }
+
+    #[test]
+    fn kittest_clicks_preset_apply_and_save() {
+        use egui_kittest::kittest::Queryable;
+
+        let presets = vec![SelectionPreset {
+            name: "small".into(),
+            strategy: KeepStrategy::Smallest,
+            quality_order: QualityCriteria::default().order,
+            quality_disabled: Vec::new(),
+        }];
+        let mut active = Some("small".to_string());
+        let mut name = String::new();
+        let command = std::cell::Cell::new(PresetCommand::None);
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            command.set(presets_row(ui, &presets, &mut active, &mut name));
+        });
+        harness.step();
+        harness.get_by_label("Apply preset").click();
+        harness.step();
+        assert_eq!(command.get(), PresetCommand::Apply);
+        harness.get_by_label("Save preset").click();
+        harness.step();
+        assert_eq!(command.get(), PresetCommand::Save);
+    }
+
+    #[test]
+    fn applying_a_preset_sets_strategy_and_quality() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = gui_harness(dir.path().to_path_buf(), dir.path().join("cache.db"));
+        let preset = SelectionPreset {
+            name: "smallest".into(),
+            strategy: KeepStrategy::Smallest,
+            quality_order: vec![QualityCriterion::Bitrate],
+            quality_disabled: vec![QualityCriterion::Codec],
+        };
+        harness.state_mut().apply_selection_preset(&preset);
+        let app = harness.state();
+        assert_eq!(app.settings.keep_strategy, Some(KeepStrategy::Smallest));
+        assert_eq!(app.settings.quality_order, vec![QualityCriterion::Bitrate]);
+        assert_eq!(app.settings.quality_disabled, vec![QualityCriterion::Codec]);
+    }
+
+    #[test]
+    fn a_strategy_without_member_info_keeps_the_existing_keepers() {
+        let groups = [NearDuplicateGroup {
+            paths: vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")],
+            difference: 0.0,
+        }];
+        // A loaded session has keepers but no entries: the strategy cannot
+        // evaluate any group.
+        let mut keepers = HashMap::from([(0, PathBuf::from("b.mp4"))]);
+        let auto = auto_keepers(
+            &groups,
+            &member_infos(&[]),
+            &QualityCriteria::default(),
+            KeepStrategy::Best,
+        );
+        assert_eq!(auto, vec![None]);
+
+        merge_keepers(&mut keepers, auto);
+
+        assert_eq!(keepers.get(&0), Some(&PathBuf::from("b.mp4")));
+        // The selection is recomputed from the surviving keeper.
+        assert_eq!(
+            select_all_but(&groups, &[keepers.get(&0).cloned()]),
+            HashSet::from([PathBuf::from("a.mp4")])
+        );
+
+        // A group the strategy can evaluate does get its keeper replaced.
+        let infos = member_infos(&[entry("a.mp4", 10), entry("b.mp4", 20)]);
+        merge_keepers(
+            &mut keepers,
+            auto_keepers(&groups, &infos, &QualityCriteria::default(), KeepStrategy::Smallest),
+        );
+        assert_eq!(keepers.get(&0), Some(&PathBuf::from("a.mp4")));
+    }
+
+    // ---- whole-app flows driven through egui_kittest ----
+
+    /// Generates one short synthetic video with ffmpeg in `dir`.
+    fn generated_video(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "testsrc=size=160x120:rate=10", "-t", "1",
+            ])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg must be installed and on PATH");
+        assert!(status.success(), "ffmpeg failed to generate {name}");
+        path
+    }
+
+    /// The real GuiApp in a headless harness, backed by a tempdir database and
+    /// no initial scan.
+    fn gui_harness(root: PathBuf, db: PathBuf) -> egui_kittest::Harness<'static, GuiApp> {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .allow_missing_glyphs()
+            // The app still has unlabeled inputs (folder fields, some combos):
+            // naming every widget is a separate accessibility pass, not this flow test.
+            .with_accessibility_check(false)
+            .build_eframe(|cc| GuiApp::new_for_test(root, db, &cc.egui_ctx));
+        harness.run_steps(2);
+        harness
+    }
+
+    /// Steps the app until `done`, sleeping so the scan worker can run.
+    fn run_until(
+        harness: &mut egui_kittest::Harness<GuiApp>,
+        mut done: impl FnMut(&GuiApp) -> bool,
+    ) -> bool {
+        for _ in 0..600 {
+            if done(harness.state()) {
+                return true;
+            }
+            harness.step();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        done(harness.state())
+    }
+
+    /// Two byte-identical generated videos in a fresh tempdir.
+    fn two_identical_videos() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        generated_video(&media, "a.mp4");
+        std::fs::copy(media.join("a.mp4"), media.join("b.mp4")).unwrap();
+        (dir, media)
+    }
+
+    #[test]
+    fn flow_scan_then_apply_keep_strategy_selects_all_but_the_keeper() {
+        let (dir, media) = two_identical_videos();
+        let mut harness = gui_harness(media, dir.path().join("cache.db"));
+
+        harness.get_by_label("Scan").click();
+        assert!(
+            run_until(&mut harness, |app| !app.scanning && !app.groups.is_empty()),
+            "the scan did not finish with one group"
+        );
+        harness.run_steps(2);
+
+        harness.get_by_label("Apply").click();
+        harness.run_steps(2);
+
+        let app = harness.state();
+        assert_eq!(app.groups.len(), 1);
+        assert_eq!(app.selected.len(), 1, "all but the keeper is selected");
+        assert!(app.keepers.contains_key(&0), "Apply records the chosen keeper");
+    }
+
+    #[test]
+    fn flow_ignore_group_then_clear_it_from_the_manager() {
+        let (dir, media) = two_identical_videos();
+        let mut harness = gui_harness(media, dir.path().join("cache.db"));
+
+        harness.get_by_label("Scan").click();
+        assert!(
+            run_until(&mut harness, |app| !app.scanning && !app.groups.is_empty()),
+            "the scan did not finish with one group"
+        );
+        harness.run_steps(2);
+
+        harness.get_by_label("⋯").click();
+        harness.run_steps(2);
+        harness.get_by_label("Not a duplicate").click();
+        assert!(
+            run_until(&mut harness, |app| !app.scanning && app.groups.is_empty()),
+            "the ignored group must be filtered out after the rescan"
+        );
+
+        harness.get_by_label("Settings").click();
+        harness.run_steps(2);
+        // The manager sits below the 440px settings scroll area: filter the
+        // settings to its row so the button is on screen, then click it.
+        harness.state_mut().settings_search = "Ignored groups".to_string();
+        harness.run_steps(2);
+        harness.get_by_label("Clear all").click();
+        let came_back =
+            run_until(&mut harness, |app| !app.scanning && !app.groups.is_empty());
+        assert!(
+            came_back,
+            "the group must come back after clearing the ignore list (status: {}, scanning: {}, groups: {}, manager: {:?})",
+            harness.state().status,
+            harness.state().scanning,
+            harness.state().groups.len(),
+            harness.state().ignored_groups_view,
+        );
     }
 }

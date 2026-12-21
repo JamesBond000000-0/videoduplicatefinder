@@ -208,6 +208,9 @@ CREATE TABLE IF NOT EXISTS ignored_pairs(
     path_b TEXT NOT NULL,
     PRIMARY KEY(path_a, path_b)
 );
+CREATE TABLE IF NOT EXISTS ignored_groups(
+    paths TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS pdq_samples(
     path TEXT NOT NULL,
     position REAL NOT NULL,
@@ -700,14 +703,28 @@ impl Cache {
             "UPDATE files SET path = ?2, missing = 0 WHERE path = ?1",
             rusqlite::params![from, to],
         )?;
-        tx.execute(
-            "UPDATE samples SET path = ?2 WHERE path = ?1",
-            rusqlite::params![from, to],
-        )?;
-        tx.execute(
-            "UPDATE ai_embeddings SET path = ?2 WHERE path = ?1",
-            rusqlite::params![from, to],
-        )?;
+        // Dependent tables may already hold rows for `to` under the same key;
+        // move first, keep the destination's rows, then drop the old path.
+        for (columns, table) in [
+            ("path, position, gray, phash", "samples"),
+            ("path, model_id, size, mtime, position, embedding", "ai_embeddings"),
+            ("path, position, rotation, hash", "pdq_samples"),
+            (
+                "path, size, mtime, content_hash, duration, algorithm, version, thumbnail_count",
+                "pdq_files",
+            ),
+            ("path, size, mtime, content_hash, duration, tags, audio_fp", "music_files"),
+            ("path, mtime, size, at_seconds, width, height, rgba", "thumbnails"),
+        ] {
+            let moved = columns.replacen("path", "?2", 1);
+            tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO {table}({columns}) SELECT {moved} FROM {table} WHERE path = ?1"
+                ),
+                rusqlite::params![from, to],
+            )?;
+            tx.execute(&format!("DELETE FROM {table} WHERE path = ?1"), [from])?;
+        }
         tx.commit()
     }
 
@@ -743,6 +760,60 @@ impl Cache {
     pub fn clear_ignored_pairs(&self) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM ignored_pairs", [])?;
         Ok(())
+    }
+
+    /// Remembers a whole group as "not duplicates". Paths are stored sorted,
+    /// so any later group that is a subset of this entry is ignored too.
+    pub fn ignore_group(&self, paths: &[String]) -> rusqlite::Result<()> {
+        let mut paths = paths.to_vec();
+        paths.sort();
+        let text = serde_json::to_string(&paths).expect("a string list always serializes");
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ignored_groups(paths) VALUES (?1)",
+            [text],
+        )?;
+        Ok(())
+    }
+
+    /// All ignored groups, each stored sorted.
+    pub fn ignored_groups(&self) -> rusqlite::Result<Vec<Vec<String>>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT paths FROM ignored_groups ORDER BY paths")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut groups = Vec::new();
+        for row in rows {
+            let text = row?;
+            if let Ok(paths) = serde_json::from_str::<Vec<String>>(&text) {
+                groups.push(paths);
+            }
+        }
+        Ok(groups)
+    }
+
+    pub fn clear_ignored_groups(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM ignored_groups", [])?;
+        Ok(())
+    }
+
+    /// Deletes ignore entries that mention a file no longer on disk; returns
+    /// the number of entries removed.
+    pub fn prune_ignored_groups(&self) -> rusqlite::Result<usize> {
+        let mut stmt = self.conn.prepare("SELECT paths FROM ignored_groups")?;
+        let rows: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        let mut removed = 0usize;
+        for text in rows {
+            let paths: Vec<String> = serde_json::from_str(&text).unwrap_or_default();
+            if paths.iter().any(|path| !Path::new(path).exists()) {
+                self.conn
+                    .execute("DELETE FROM ignored_groups WHERE paths = ?1", [&text])?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Deletes cache entries whose file no longer exists; returns the count.
@@ -1215,6 +1286,51 @@ mod tests {
     }
 
     #[test]
+    fn relink_moves_every_analysis_table() {
+        let (_dir, mut cache) = temp_cache();
+        let old = "C:/media/old.mp4";
+        let new = "C:/media/new.mp4";
+        cache.upsert_file(&file(old, 10, 20, Some("h"))).unwrap();
+        cache.put_samples(old, &[sample(0.5, 1, 7)]).unwrap();
+        cache.put_ai_embeddings(old, "model", 1, 2, &[(0.5, vec![1i8, 2])]).unwrap();
+        cache.upsert_pdq_file(&PdqFileState {
+            path: old.into(), size: 1, mtime: 2, content_hash: None,
+            duration: 3.0, algorithm: 1, version: 1, thumbnail_count: 1,
+        }).unwrap();
+        cache.put_pdq_samples(old, &[(0.5, [1; 4])]).unwrap();
+        cache.upsert_music_file(&music_state(old)).unwrap();
+        let key = ThumbKey { path: old.into(), mtime: 2, size: 1, at_seconds_millis: 500 };
+        cache.put_thumbnail(&key, &CachedThumbnail { width: 1, height: 1, rgba: vec![0; 4] }).unwrap();
+
+        cache.relink(old, new).unwrap();
+
+        assert!(cache.get_file(old).unwrap().is_none());
+        assert_eq!(cache.get_samples(new).unwrap(), vec![sample(0.5, 1, 7)]);
+        assert_eq!(cache.get_ai_embeddings(new, "model", 1, 2).unwrap().len(), 1);
+        assert!(cache.get_pdq_file(new).unwrap().is_some());
+        assert_eq!(cache.get_pdq_samples(new).unwrap().len(), 1);
+        assert!(cache.get_music_file(new).unwrap().is_some());
+        assert!(cache.get_thumbnail(&ThumbKey { path: new.into(), ..key }).unwrap().is_some());
+    }
+
+    #[test]
+    fn relink_keeps_destination_rows_on_key_conflict() {
+        let (_dir, mut cache) = temp_cache();
+        cache.put_samples("old.mp4", &[sample(0.5, 1, 7), sample(0.25, 2, 8)]).unwrap();
+        cache.put_samples("new.mp4", &[sample(0.5, 3, 9)]).unwrap();
+
+        cache.relink("old.mp4", "new.mp4").unwrap();
+
+        // The destination's row for the shared position survives; the old
+        // path's unique row moves over.
+        assert_eq!(
+            cache.get_samples("new.mp4").unwrap(),
+            vec![sample(0.25, 2, 8), sample(0.5, 3, 9)]
+        );
+        assert!(cache.get_samples("old.mp4").unwrap().is_empty());
+    }
+
+    #[test]
     fn identity_roundtrips_and_is_queryable() {
         let (_dir, cache) = temp_cache();
         let entry = CachedFile { identity: Some("1:42".into()), ..file("a.mp4", 10, 1, None) };
@@ -1289,6 +1405,32 @@ mod tests {
         cache.clear_ignored_pairs().unwrap();
         assert!(!cache.is_pair_ignored("a.mp4", "b.mp4").unwrap());
         assert!(cache.ignored_pairs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ignored_groups_roundtrip_and_prune() {
+        let (dir, cache) = temp_cache();
+        cache.ignore_group(&["b".to_string(), "a".to_string()]).unwrap();
+        assert_eq!(
+            cache.ignored_groups().unwrap(),
+            vec![vec!["a".to_string(), "b".to_string()]]
+        );
+        cache.clear_ignored_groups().unwrap();
+        assert!(cache.ignored_groups().unwrap().is_empty());
+
+        let present_a = dir.path().join("present-a.mp4");
+        let present_b = dir.path().join("present-b.mp4");
+        std::fs::write(&present_a, b"x").unwrap();
+        std::fs::write(&present_b, b"y").unwrap();
+        let kept = vec![
+            present_a.to_string_lossy().to_string(),
+            present_b.to_string_lossy().to_string(),
+        ];
+        let gone_key = dir.path().join("gone.mp4").to_string_lossy().to_string();
+        cache.ignore_group(&kept).unwrap();
+        cache.ignore_group(&[gone_key]).unwrap();
+        assert_eq!(cache.prune_ignored_groups().unwrap(), 1);
+        assert_eq!(cache.ignored_groups().unwrap(), vec![kept]);
     }
 
     #[test]

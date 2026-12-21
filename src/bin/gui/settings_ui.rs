@@ -8,6 +8,7 @@ use videoduplicate::config::{parse_date_millis, FingerprintKind, FolderState, To
 #[cfg(feature = "onnx")]
 use videoduplicate::config::AiModelSpec;
 use videoduplicate::quality::{move_criterion, set_criterion_enabled};
+use videoduplicate::selection::KeepStrategy;
 use videoduplicate::settings::{
     add_folder_state_entry, draft_text, format_date_millis, parse_csv_list,
     remove_folder_state_entry,
@@ -104,6 +105,7 @@ const SECTIONS: &[Section] = &[
             ("Modified before", modified_before_row),
             ("Excluded folders", excluded_folders_row),
             ("Excluded patterns", excluded_patterns_row),
+            ("Included patterns", included_patterns_row),
             ("Maximum depth", max_depth_row),
             ("Include hidden folders", include_hidden_folders_row),
             ("Follow symlinks", follow_symlinks_row),
@@ -156,6 +158,7 @@ const SECTIONS: &[Section] = &[
             #[cfg(feature = "onnx")]
             ("AI model std", ai_std_row),
             ("Force hardlink", force_hardlink_row),
+            ("Ignored groups", ignored_groups_row),
             ("Use pHash", use_phashing_row),
             ("Combine grayscale and pHash", combine_grayscale_and_phash_row),
         ],
@@ -172,7 +175,10 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Quality",
-        rows: &[("Quality order", quality_order_row)],
+        rows: &[
+            ("Quality order", quality_order_row),
+            ("Keep strategy", keep_strategy_setting_row),
+        ],
     },
     Section {
         title: "Actions",
@@ -839,6 +845,11 @@ fn excluded_patterns_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Conte
     rescan_on_change(ui, app.scanning, |ui| string_list(ui, &mut app.config.excluded_patterns))
 }
 
+fn included_patterns_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Included patterns");
+    rescan_on_change(ui, app.scanning, |ui| string_list(ui, &mut app.config.included_patterns))
+}
+
 fn max_depth_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     rescan_on_change(ui, app.scanning, |ui| {
         option_depth(ui, "Maximum depth", &mut app.config.max_depth)
@@ -1284,6 +1295,21 @@ fn force_hardlink_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context)
         .changed()
 }
 
+/// Ignored duplicate groups kept in the cache: the list loads on first
+/// display, and each command applies to the cache then rescans.
+fn ignored_groups_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    ui.label("Ignored groups");
+    if app.ignored_groups_view.is_none() {
+        app.refresh_ignored_groups();
+    }
+    let command = {
+        let entries = app.ignored_groups_view.as_deref().unwrap_or(&[]);
+        crate::app::ignored_groups_section(ui, entries)
+    };
+    app.handle_ignored_groups_command(command);
+    false
+}
+
 fn scan_threads_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     ui.label("Scan threads");
     ui.add(egui::DragValue::new(&mut app.config.scan_threads).range(1..=256))
@@ -1556,6 +1582,26 @@ fn quality_order_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) 
         app.keeper_memo.invalidate();
     }
     changed
+}
+
+/// Keeper strategy and auto-apply, mirrored from the toolbar row: a change is
+/// persisted by the caller, Apply re-picks the keepers and selection.
+fn keep_strategy_setting_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let current = app.settings.keep_strategy.unwrap_or(KeepStrategy::Best);
+    let mut strategy = current;
+    let mut auto_apply = app.settings.auto_apply_keep;
+    let response = crate::app::keep_strategy_row(ui, &mut strategy, &mut auto_apply);
+    let changed = strategy != current || auto_apply != app.settings.auto_apply_keep;
+    if changed {
+        app.settings.keep_strategy = Some(strategy);
+        app.settings.auto_apply_keep = auto_apply;
+    }
+    let apply = response == crate::app::KeepRowResponse::Apply;
+    if apply {
+        app.settings.keep_strategy = Some(strategy);
+        app.apply_keep_strategy(strategy);
+    }
+    changed || apply
 }
 
 fn rescan_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
