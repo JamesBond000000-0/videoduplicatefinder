@@ -285,23 +285,24 @@ pub(crate) fn presets_row(
     presets: &[SelectionPreset],
     active: &mut Option<String>,
     name: &mut String,
+    lang: Lang,
 ) -> PresetCommand {
-    egui::ComboBox::from_label("Preset")
-        .selected_text(active.as_deref().unwrap_or("(none)"))
+    egui::ComboBox::from_label(tr(lang, "Preset"))
+        .selected_text(active.as_deref().unwrap_or(tr(lang, "(none)")))
         .show_ui(ui, |ui| {
             for preset in presets {
                 ui.selectable_value(active, Some(preset.name.clone()), preset.name.as_str());
             }
         });
-    ui.add(egui::TextEdit::singleline(name).hint_text("Preset name"));
+    ui.add(egui::TextEdit::singleline(name).hint_text(tr(lang, "Preset name")));
     let mut command = PresetCommand::None;
-    if ui.button("Apply preset").clicked() {
+    if ui.button(tr(lang, "Apply preset")).clicked() {
         command = PresetCommand::Apply;
     }
-    if ui.button("Save preset").clicked() {
+    if ui.button(tr(lang, "Save preset")).clicked() {
         command = PresetCommand::Save;
     }
-    if ui.button("Delete preset").clicked() {
+    if ui.button(tr(lang, "Delete preset")).clicked() {
         command = PresetCommand::Delete;
     }
     command
@@ -2523,6 +2524,7 @@ impl eframe::App for GuiApp {
                 &self.settings.selection_presets,
                 &mut preset_active,
                 &mut self.preset_name,
+                lang,
             );
             self.settings.active_preset = preset_active;
             match preset_command {
@@ -3493,7 +3495,13 @@ mod tests {
         let mut name = String::new();
         let command = std::cell::Cell::new(PresetCommand::None);
         let mut harness = egui_kittest::Harness::new_ui(|ui| {
-            command.set(presets_row(ui, &presets, &mut active, &mut name));
+            command.set(presets_row(
+                ui,
+                &presets,
+                &mut active,
+                &mut name,
+                Lang::English,
+            ));
         });
         harness.step();
         harness.get_by_label("Apply preset").click();

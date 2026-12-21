@@ -29,6 +29,12 @@ pub const KEYS: &[&str] = &[
     "With partial clips",
     "Dark mode",
     "Settings",
+    "Preset",
+    "(none)",
+    "Preset name",
+    "Apply preset",
+    "Save preset",
+    "Delete preset",
     // Scan stages, shown in the progress bar.
     "Scanning",
     "PDQ",
@@ -174,6 +180,12 @@ pub fn tr(lang: Lang, english: &'static str) -> &'static str {
             "With partial clips" => "部分クリップを含む",
             "Dark mode" => "ダークモード",
             "Settings" => "設定",
+            "Preset" => "プリセット",
+            "(none)" => "(なし)",
+            "Preset name" => "プリセット名",
+            "Apply preset" => "プリセットを適用",
+            "Save preset" => "プリセットを保存",
+            "Delete preset" => "プリセットを削除",
             // Scan stages.
             "Scanning" => "スキャン中",
             "AI matching" => "AI 照合",
@@ -244,7 +256,7 @@ pub fn tr(lang: Lang, english: &'static str) -> &'static str {
             "hardlink" => "ハードリンク",
             "symlink" => "シンボリックリンク",
             "reflink" => "リフリンク",
-            "{} will be replaced by a {} to {}." => "{} は {} への {} に置き換えられます。",
+            "{} will be replaced by a {} to {}." => "{} は {} で {} に置き換えられます。",
             "The duplicate's own copy of the data is removed. This cannot be undone here." => {
                 "重複ファイル自身のデータコピーは削除されます。ここでは元に戻せません。"
             }
@@ -437,7 +449,17 @@ mod tests {
             if !IDENTICAL.contains(&key) {
                 assert_ne!(tr(Lang::Japanese, key), key, "missing Japanese for {key:?}");
             }
+            assert_eq!(
+                key.matches("{}").count(),
+                tr(Lang::Japanese, key).matches("{}").count(),
+                "placeholder count differs for {key:?}"
+            );
         }
+    }
+
+    #[test]
+    fn unknown_strings_fall_back_to_english() {
+        assert_eq!(tr(Lang::Japanese, "not a key"), "not a key");
     }
 
     #[test]
