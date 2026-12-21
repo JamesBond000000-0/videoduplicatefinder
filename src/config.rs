@@ -151,6 +151,10 @@ pub struct Config {
     pub comparison_side: usize,
     /// Resampling filter used when downscaling gray frames for comparison.
     pub scale_filter: ScaleFilter,
+    /// Crop uniform borders from gray frames before the grayscale comparison
+    /// (default false). pHash comparison uses hashes cached at scan time, so
+    /// the crop does not apply there.
+    pub crop_borders: bool,
     /// Side of the square hash grid for aHash/dHash/wHash; clamped to 8/16/32
     /// by [`Config::effective_hash_side`]. The default 8 reproduces the legacy
     /// 64-bit hashes.
@@ -320,6 +324,7 @@ impl Default for Config {
             fingerprint: FingerprintKind::Gray,
             comparison_side: 32,
             scale_filter: ScaleFilter::Box,
+            crop_borders: false,
             hash_side: 8,
             tolerance_preset: None,
             percent_duration_difference: 20.0,
@@ -690,6 +695,15 @@ mod tests {
         assert!(!old.verify_media_decode);
         let on: Config = serde_json::from_str(r#"{"verify_media_decode": true}"#).unwrap();
         assert!(on.verify_media_decode);
+    }
+
+    #[test]
+    fn crop_borders_defaults_off_and_old_settings_still_load() {
+        assert!(!Config::default().crop_borders);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(!old.crop_borders);
+        let on: Config = serde_json::from_str(r#"{"crop_borders": true}"#).unwrap();
+        assert!(on.crop_borders);
     }
 
     #[test]

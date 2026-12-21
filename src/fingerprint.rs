@@ -493,6 +493,76 @@ pub fn downscale_gray_with(
     out
 }
 
+/// Uniform-border crop rectangle `(x, y, width, height)` of a square gray
+/// image: trims rows/columns from each edge while their value spread stays
+/// within `tolerance`, at most `side / 4` per edge so the kept region is never
+/// smaller than half the side.
+///
+/// # Panics
+/// When `gray` is not exactly `side * side` bytes.
+pub fn crop_uniform_borders(
+    gray: &[u8],
+    side: usize,
+    tolerance: u8,
+) -> (usize, usize, usize, usize) {
+    assert_eq!(gray.len(), side * side, "gray image must be side x side");
+    let max_trim = side / 4;
+    let spread = |values: &mut dyn Iterator<Item = u8>| {
+        let (min, max) = values.fold((u8::MAX, 0u8), |(min, max), v| (min.min(v), max.max(v)));
+        max - min
+    };
+    let row_uniform =
+        |y: usize| spread(&mut gray[y * side..(y + 1) * side].iter().copied()) <= tolerance;
+    let column_uniform = |x: usize| spread(&mut (0..side).map(|y| gray[y * side + x])) <= tolerance;
+
+    let mut top = 0;
+    while top < max_trim && row_uniform(top) {
+        top += 1;
+    }
+    let mut bottom = 0;
+    while bottom < max_trim && row_uniform(side - 1 - bottom) {
+        bottom += 1;
+    }
+    let mut left = 0;
+    while left < max_trim && column_uniform(left) {
+        left += 1;
+    }
+    let mut right = 0;
+    while right < max_trim && column_uniform(side - 1 - right) {
+        right += 1;
+    }
+    (left, top, side - left - right, side - top - bottom)
+}
+
+/// Nearest-neighbour resample of `rect` `(x, y, width, height)` inside a square
+/// gray image to a `to_side` × `to_side` output: output pixel `(ox, oy)` reads
+/// `(x + ox * width / to_side, y + oy * height / to_side)`.
+///
+/// # Panics
+/// When `gray` is not exactly `from_side * from_side` bytes.
+pub fn resize_region_nearest(
+    gray: &[u8],
+    from_side: usize,
+    rect: (usize, usize, usize, usize),
+    to_side: usize,
+) -> Vec<u8> {
+    assert_eq!(
+        gray.len(),
+        from_side * from_side,
+        "gray image must be from_side x from_side"
+    );
+    let (x0, y0, width, height) = rect;
+    let mut out = vec![0u8; to_side * to_side];
+    for oy in 0..to_side {
+        let sy = y0 + oy * height / to_side;
+        for ox in 0..to_side {
+            let sx = x0 + ox * width / to_side;
+            out[oy * to_side + ox] = gray[sy * from_side + sx];
+        }
+    }
+    out
+}
+
 /// `side` × `side` hash of a 32×32 gray frame as a word sequence: bit `i`
 /// lives in word `i / 64` at bit `i % 64`.
 ///
@@ -1140,5 +1210,45 @@ mod tests {
     #[test]
     fn hash_side_eight_is_a_64_bit_hash() {
         assert_eq!(bit_len(8), 64);
+    }
+
+    // ---- uniform-border crop ----
+
+    fn bars(side: usize, border: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; side * side];
+        for y in border..side - border {
+            for x in border..side - border {
+                frame[y * side + x] = 200;
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn uniform_borders_are_cropped_but_never_below_half() {
+        assert_eq!(crop_uniform_borders(&bars(32, 4), 32, 8), (4, 4, 24, 24));
+        // A featureless frame crops at most side/4 per edge, keeping half the side.
+        let solid = vec![0u8; 32 * 32];
+        let (_, _, width, height) = crop_uniform_borders(&solid, 32, 8);
+        assert_eq!((width, height), (16, 16));
+    }
+
+    #[test]
+    fn cropped_region_resamples_back_to_the_inner_pattern() {
+        // An 8x8 pattern scaled 2x inside 8-pixel uniform borders.
+        let inner: Vec<u8> = (0..64).map(|i| (i * 7 % 251) as u8).collect();
+        let mut framed = vec![0u8; 32 * 32];
+        for y in 0..8 {
+            for x in 0..8 {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        framed[(8 + y * 2 + dy) * 32 + 8 + x * 2 + dx] = inner[y * 8 + x];
+                    }
+                }
+            }
+        }
+        let rect = crop_uniform_borders(&framed, 32, 8);
+        assert_eq!(rect, (8, 8, 16, 16));
+        assert_eq!(resize_region_nearest(&framed, 32, rect, 8), inner);
     }
 }

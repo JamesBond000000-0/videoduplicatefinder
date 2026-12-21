@@ -398,6 +398,7 @@ fn usage() -> ! {
            --phash            compare by perceptual hash instead of grayscale\n\
            --combined         accept grayscale OR perceptual hash matches\n\
            --scale-filter <name>  downscale filter for grayscale comparison: box, nearest or triangle (default: box)\n\
+           --crop-borders     crop uniform borders before the grayscale comparison\n\
            --no-images        skip image files\n\
            --partial          enable partial-clip detection (audio fingerprint)\n\
            --check-broken     fully decode every file and report broken media\n\
@@ -567,6 +568,7 @@ fn main() -> ExitCode {
                     }
                 };
             }
+            "--crop-borders" => config.crop_borders = true,
             "--no-images" => config.include_images = false,
             "--partial" => config.enable_partial_clip_detection = true,
             "--check-broken" => config.verify_media_decode = true,
