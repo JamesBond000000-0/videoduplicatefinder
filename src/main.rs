@@ -431,6 +431,8 @@ fn usage() -> ! {
            --same-name        only group pairs with the same file name\n\
            --different-name   only group pairs with different file names\n\
            --same-dirname     only group pairs from the same folder\n\
+           --name-fuzzy       names mode: match plural and typo token forms\n\
+           --name-ordered     names mode: also score token order\n\
            --mtime-window <seconds>  only group pairs modified within this many seconds\n\
            --require-same-dimensions  only group pairs with the same width and height\n\
            --same-capture-date  only group pairs captured on the same day\n\
@@ -694,6 +696,8 @@ fn main() -> ExitCode {
             "--isolate-roots" => config.isolate_roots = true,
             "--same-name" => config.pair_same_name = true,
             "--different-name" => config.pair_different_name = true,
+            "--name-fuzzy" => config.name_fuzzy_tokens = true,
+            "--name-ordered" => config.name_ordered = true,
             "--same-dirname" => config.pair_same_dirname = true,
             "--mtime-window" => {
                 let value = args.next().unwrap_or_else(|| usage());

@@ -183,6 +183,10 @@ pub struct Config {
     pub name_similarity_threshold: f32,
     /// Allowed size difference in percent for the `names` mode.
     pub name_size_tolerance_percent: f32,
+    /// `names` mode: also match plural/typo token forms.
+    pub name_fuzzy_tokens: bool,
+    /// `names` mode: blend token order into the similarity.
+    pub name_ordered: bool,
     /// Also compare horizontally mirrored frames (rotation/flip tolerance).
     pub compare_horizontally_flipped: bool,
     /// Also compare frames rotated by 90/180/270 degrees.
@@ -330,6 +334,8 @@ impl Default for Config {
             music_compare_content: false,
             name_similarity_threshold: 0.7,
             name_size_tolerance_percent: 25.0,
+            name_fuzzy_tokens: false,
+            name_ordered: false,
             compare_horizontally_flipped: false,
             compare_rotated: false,
             use_ssim_confirmation: false,

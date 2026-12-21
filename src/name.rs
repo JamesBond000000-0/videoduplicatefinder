@@ -132,6 +132,108 @@ fn weighted_similarity(weights_a: &HashMap<String, u32>, weights_b: &HashMap<Str
     }
 }
 
+/// Like [`name_similarity`], with opt-in refinements: `fuzzy` also matches
+/// plural/typo token forms at half weight, `ordered` blends the longest
+/// common subsequence of the token sequences into the score.
+pub fn name_similarity_detailed(a: &str, b: &str, fuzzy: bool, ordered: bool) -> f32 {
+    let tokens_a = tokens(&normalize_name(a));
+    let tokens_b = tokens(&normalize_name(b));
+    let weights_a = token_weights(tokens_a.clone());
+    let weights_b = token_weights(tokens_b.clone());
+    let mut set_score = weighted_similarity(&weights_a, &weights_b);
+    if fuzzy {
+        set_score = (set_score + fuzzy_match_bonus(&weights_a, &weights_b)).min(1.0);
+    }
+    if !ordered {
+        return set_score;
+    }
+    let longest = tokens_a.len().max(tokens_b.len());
+    let order_score = if longest == 0 {
+        1.0
+    } else {
+        ordered_lcs(&tokens_a, &tokens_b) as f32 / longest as f32
+    };
+    (set_score + order_score) / 2.0
+}
+
+/// Half a point of intersection weight per token pair that matches only
+/// fuzzily, each token paired at most once.
+fn fuzzy_match_bonus(weights_a: &HashMap<String, u32>, weights_b: &HashMap<String, u32>) -> f32 {
+    let mut unmatched_b: Vec<&String> = weights_b
+        .keys()
+        .filter(|token| !weights_a.contains_key(*token))
+        .collect();
+    // Sorted so the greedy pairing does not depend on the HashMap order.
+    unmatched_b.sort();
+    let mut unmatched_a: Vec<&String> = weights_a
+        .keys()
+        .filter(|token| !weights_b.contains_key(*token))
+        .collect();
+    unmatched_a.sort();
+    let mut used = vec![false; unmatched_b.len()];
+    let mut bonus = 0.0;
+    for token_a in unmatched_a {
+        for (index, token_b) in unmatched_b.iter().enumerate() {
+            if !used[index] && tokens_match(token_a, token_b) {
+                used[index] = true;
+                bonus += 0.5;
+                break;
+            }
+        }
+    }
+    bonus
+}
+
+/// Exact equality, or near-equality when the shorter token has at least four
+/// characters: a prefix of the other, or at most one edit apart.
+fn tokens_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (shorter, longer) = if a.chars().count() <= b.chars().count() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    shorter.chars().count() >= 4 && (longer.starts_with(shorter) || levenshtein(a, b) <= 1)
+}
+
+/// Levenshtein edit distance over characters, two-row dynamic programming.
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0usize; b.len() + 1];
+    for (i, char_a) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, char_b) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(char_a != char_b);
+            current[j + 1] = (previous[j + 1] + 1)
+                .min(current[j] + 1)
+                .min(substitution);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
+}
+
+/// Length of the longest common subsequence of two token sequences.
+fn ordered_lcs(a: &[String], b: &[String]) -> usize {
+    let mut previous = vec![0usize; b.len() + 1];
+    let mut current = vec![0usize; b.len() + 1];
+    for token_a in a {
+        for (j, token_b) in b.iter().enumerate() {
+            current[j + 1] = if token_a == token_b {
+                previous[j] + 1
+            } else {
+                previous[j + 1].max(current[j])
+            };
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
+}
+
 /// True when two sizes differ by at most `percent` of the larger one.
 fn size_within_tolerance(a: u64, b: u64, percent: f32) -> bool {
     let larger = a.max(b);
@@ -162,6 +264,7 @@ pub fn find_name_duplicates(root: &Path, config: &Config) -> Vec<NameGroup> {
         .iter()
         .map(|(_, _, name)| token_weights(tokens(&normalize_name(name))))
         .collect();
+    let detailed = config.name_fuzzy_tokens || config.name_ordered;
 
     // Pair-score memo: `None` is a compared pair below the threshold. Pairs
     // rejected by the size gate are never scored, so a missing key is no
@@ -173,7 +276,16 @@ pub fn find_name_duplicates(root: &Path, config: &Config) -> Vec<NameGroup> {
             if !size_within_tolerance(a.1, b.1, config.name_size_tolerance_percent) {
                 continue;
             }
-            let similarity = weighted_similarity(&weights[i], &weights[j]);
+            let similarity = if detailed {
+                name_similarity_detailed(
+                    &a.2,
+                    &b.2,
+                    config.name_fuzzy_tokens,
+                    config.name_ordered,
+                )
+            } else {
+                weighted_similarity(&weights[i], &weights[j])
+            };
             let score = (similarity >= config.name_similarity_threshold).then_some(similarity);
             pair_scores.insert((i, j), score);
         }
@@ -248,6 +360,37 @@ mod tests {
         let other = name_similarity("Movie 2020 Final", "Totally Different");
         assert!(one > 0.9);
         assert!(other < 0.3);
+    }
+
+    #[test]
+    fn fuzzy_tokens_match_plural_and_typo_forms() {
+        assert_eq!(tokens_match("video", "video"), true);
+        assert_eq!(tokens_match("video", "videos"), true);
+        assert_eq!(tokens_match("clip", "clop"), true);
+        assert_eq!(tokens_match("abc", "abcd"), false, "short tokens need an exact match");
+        let base = name_similarity("holiday video 2020", "holiday videos 2020");
+        let fuzzy = name_similarity_detailed("holiday video 2020", "holiday videos 2020", true, false);
+        assert!(fuzzy > base);
+    }
+
+    #[test]
+    fn ordered_similarity_punishes_reordered_tokens() {
+        let in_order = name_similarity_detailed("final cut 01", "final cut 01", false, true);
+        let swapped = name_similarity_detailed("final cut 01", "cut final 01", false, true);
+        assert_eq!(in_order, 1.0);
+        assert!(swapped < in_order);
+        // Numeric weights are unchanged by the detailed path.
+        assert_eq!(weighted_similarity(&token_weights(tokens("2020")), &token_weights(tokens("2020"))), 1.0);
+    }
+
+    #[test]
+    fn fuzzy_flag_changes_name_grouping() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("holiday video 2020.mp4"), vec![0u8; 100]).unwrap();
+        std::fs::write(dir.path().join("holiday videos 2020.mp4"), vec![0u8; 100]).unwrap();
+        assert!(find_name_duplicates(dir.path(), &Config::default()).is_empty());
+        let fuzzy = Config { name_fuzzy_tokens: true, ..Config::default() };
+        assert_eq!(find_name_duplicates(dir.path(), &fuzzy).len(), 1);
     }
 
     #[test]
