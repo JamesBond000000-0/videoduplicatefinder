@@ -298,6 +298,16 @@ pub const KEYS: &[&str] = &[
     "Use YYYY-MM-DD",
     "Use three numbers",
     "Add entry",
+    // Shortcut remapping.
+    "Shortcuts",
+    "Previous group",
+    "Next group",
+    "Keep group",
+    "Request delete",
+    "Undo selection",
+    "Change",
+    "Press a key…",
+    "Escape cancels",
     // Results table.
     "Path",
     "Size",
@@ -728,6 +738,16 @@ pub fn tr(lang: Lang, english: &'static str) -> &'static str {
             "Use YYYY-MM-DD" => "YYYY-MM-DD 形式で入力してください",
             "Use three numbers" => "数値を3つ入力してください",
             "Add entry" => "項目を追加",
+            // Shortcut remapping.
+            "Shortcuts" => "ショートカット",
+            "Previous group" => "前のグループ",
+            "Next group" => "次のグループ",
+            "Keep group" => "グループを保持",
+            "Request delete" => "削除を要求",
+            "Undo selection" => "選択を元に戻す",
+            "Change" => "変更",
+            "Press a key…" => "キーを押してください…",
+            "Escape cancels" => "Escape でキャンセル",
             // Keeper row.
             "Keep" => "保持",
             "Auto-apply" => "自動適用",
