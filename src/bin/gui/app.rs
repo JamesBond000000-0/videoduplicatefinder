@@ -11,6 +11,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::compare_view::{ThumbFrame, ThumbMessage, ThumbRequest};
+use crate::i18n::{fill, tr};
 use crate::results_view::{next_group_index, SortColumn};
 use crate::state::SelectionUndoStack;
 use videoduplicate::actions::{self, ActionPlan, FileAction};
@@ -41,7 +42,7 @@ use videoduplicate::selection::{
 };
 use videoduplicate::session::SessionData;
 use videoduplicate::settings::{GuiSettings, LoadedSettings, SelectionPreset, SETTINGS_FILE_NAME};
-use videoduplicate::text::{count_noun, files};
+use videoduplicate::text::{count_noun, Lang};
 use videoduplicate::thumbnail::{thumbnail_time, ThumbKey};
 
 /// Everything one scan sends back to the UI thread.
@@ -346,26 +347,29 @@ pub(crate) fn ignored_groups_section(
 
 /// One status-line note for the files the PDQ pass had to skip: the count
 /// plus the first message, so a long error list cannot flood the toolbar.
-fn pdq_note(errors: &[(PathBuf, String)]) -> Option<String> {
+fn pdq_note(errors: &[(PathBuf, String)], lang: Lang) -> Option<String> {
     let (path, message) = errors.first()?;
-    Some(format!(
-        "PDQ skipped {} (first: {}: {message})",
-        count_noun(errors.len(), "file", "files"),
-        path.display()
+    Some(fill(
+        tr(lang, "PDQ skipped {} (first: {}: {})"),
+        &[
+            &count_noun(errors.len(), tr(lang, "file"), tr(lang, "files")),
+            &path.display().to_string(),
+            message,
+        ],
     ))
 }
 
 /// Note for the AI similarity setting: why the pass cannot run (PDQ groups on
 /// its own hashes, or a load/embedding failure), or `None` when it is off or
 /// ran cleanly.
-fn ai_status_note(config: &Config, failure: Option<&str>) -> Option<String> {
+fn ai_status_note(config: &Config, failure: Option<&str>, lang: Lang) -> Option<String> {
     if !config.enable_ai_similarity {
         return None;
     }
     if config.fingerprint == FingerprintKind::PDQ {
-        return Some("AI similarity is not used with the PDQ fingerprint".to_string());
+        return Some(tr(lang, "AI similarity is not used with the PDQ fingerprint").to_string());
     }
-    failure.map(|reason| format!("AI similarity skipped: {reason}"))
+    failure.map(|reason| fill(tr(lang, "AI similarity skipped: {}"), &[reason]))
 }
 
 /// The ONNX model the AI similarity pass loads, relative to the working
@@ -426,6 +430,7 @@ fn compare_entries_for_gui(
     progress: &Sender<ScanMessage>,
     cancel: Option<&AtomicBool>,
     pause: Option<&AtomicBool>,
+    lang: Lang,
 ) -> (Vec<NearDuplicateGroup>, Option<String>) {
     #[cfg(feature = "onnx")]
     {
@@ -448,7 +453,7 @@ fn compare_entries_for_gui(
         send_stage(progress, ScanStage::Comparing, 0, entries.len());
         (
             compare_entries_with_ai(entries, config, pair_allowed, ai.as_ref()),
-            ai_status_note(config, failure.as_deref()),
+            ai_status_note(config, failure.as_deref(), lang),
         )
     }
     #[cfg(not(feature = "onnx"))]
@@ -1030,7 +1035,7 @@ impl GuiApp {
             sort_column: SortColumn::Group,
             sort_descending: false,
             focused_group: None,
-            status: "Ready".to_string(),
+            status: tr(settings.language, "Ready").to_string(),
             settings_warning: warning,
             preserve_settings_file: preserve_file,
             scanning: false,
@@ -1086,10 +1091,14 @@ impl GuiApp {
         // A file from a newer build or one that failed to parse is backed up
         // before the first save overwrites it, so its fields are not lost.
         let preserve = std::mem::take(&mut self.preserve_settings_file);
+        let lang = self.settings.language;
         // A save problem becomes a warning: the scan status line stays intact.
         match self.settings.save_preserving(&self.settings_path, preserve) {
             Ok(Some(backup)) => {
-                let note = format!("Previous settings backed up to {}", backup.display());
+                let note = fill(
+                    tr(lang, "Previous settings backed up to {}"),
+                    &[&backup.display().to_string()],
+                );
                 self.settings_warning = Some(match self.settings_warning.take() {
                     Some(warning) => format!("{warning} {note}"),
                     None => note,
@@ -1097,7 +1106,10 @@ impl GuiApp {
             }
             Ok(None) => {}
             Err(err) => {
-                self.settings_warning = Some(format!("Cannot save settings: {err}"));
+                self.settings_warning = Some(fill(
+                    tr(lang, "Cannot save settings: {}"),
+                    &[&err.to_string()],
+                ));
             }
         }
     }
@@ -1115,14 +1127,15 @@ impl GuiApp {
             return;
         }
         let roots = split_roots(&self.root_input);
+        let lang = self.settings.language;
         let Some(root) = roots.first().cloned() else {
-            self.status = "Enter at least one folder path.".to_string();
+            self.status = tr(lang, "Enter at least one folder path.").to_string();
             return;
         };
         if let Some(missing) = roots.iter().find(|root| !root.is_dir()) {
-            self.status = format!(
-                "Not a folder: {}. Choose a folder that exists.",
-                missing.display()
+            self.status = fill(
+                tr(lang, "Not a folder: {}. Choose a folder that exists."),
+                &[&missing.display().to_string()],
             );
             return;
         }
@@ -1146,14 +1159,15 @@ impl GuiApp {
         self.scan_progress = None;
         self.root_progress.clear();
         self.scanning = true;
-        self.status = "Scanning...".to_string();
+        self.status = tr(lang, "Scanning...").to_string();
 
         thread::spawn(move || {
             let result = (|| -> Result<ScanPayload, String> {
                 let source = CliFfmpeg::default();
                 let mut cache = Cache::open(&db).map_err(|err| {
-                    format!(
-                        "Cannot open the cache database: {err}. Check that the file is writable."
+                    fill(
+                        tr(lang, "Cannot open the cache database: {}. Check that the file is writable."),
+                        &[&err.to_string()],
                     )
                 })?;
                 let progress_tx = tx.clone();
@@ -1171,7 +1185,12 @@ impl GuiApp {
                     on_progress: Some(&on_progress),
                 };
                 let outcome = scan_roots_with_control(&roots, &config, &mut cache, &source, &control)
-                    .map_err(|err| format!("Scan failed: {err:#}. Check the folder and try again."))?;
+                    .map_err(|err| {
+                        fill(
+                            tr(lang, "Scan failed: {}. Check the folder and try again."),
+                            &[&format!("{err:#}")],
+                        )
+                    })?;
                 let mut cancelled = outcome.cancelled;
                 let mut groups = Vec::new();
                 let mut partial_groups = Vec::new();
@@ -1217,7 +1236,9 @@ impl GuiApp {
                             let pdq = scan_pdq_collect_with_control(
                                 root, &config, &mut cache, &source, &control,
                             )
-                            .map_err(|err| format!("PDQ scan failed: {err:#}"))?;
+                            .map_err(|err| {
+                                fill(tr(lang, "PDQ scan failed: {}"), &[&format!("{err:#}")])
+                            })?;
                             pdq_entries.extend(pdq.entries);
                             pdq_errors.extend(pdq.errors);
                             if pdq.cancelled {
@@ -1227,7 +1248,7 @@ impl GuiApp {
                         }
                         if !cancelled {
                             groups = compare_pdq_entries_with(&pdq_entries, &config, pair_allowed);
-                            note = pdq_note(&pdq_errors);
+                            note = pdq_note(&pdq_errors, lang);
                         }
                     } else {
                         (groups, note) = compare_entries_for_gui(
@@ -1239,6 +1260,7 @@ impl GuiApp {
                             &tx,
                             Some(cancel.as_ref()),
                             Some(pause.as_ref()),
+                            lang,
                         );
                     }
                     // Group-level ignores cover groups that shrank since they
@@ -1316,7 +1338,9 @@ impl GuiApp {
             }
         }
         if disconnected {
-            self.status = "Scan worker stopped unexpectedly. Press Scan to retry.".to_string();
+            let lang = self.settings.language;
+            self.status = tr(lang, "Scan worker stopped unexpectedly. Press Scan to retry.")
+                .to_string();
             self.finish_scan();
             return;
         }
@@ -1331,8 +1355,9 @@ impl GuiApp {
                 return;
             }
         };
+        let lang = self.settings.language;
         if !should_replace_results(payload.cancelled) {
-            self.status = "Scan cancelled".to_string();
+            self.status = tr(lang, "Scan cancelled").to_string();
             return;
         }
         let ScanPayload {
@@ -1344,18 +1369,24 @@ impl GuiApp {
             note,
             ..
         } = payload;
-        let mut status = format!(
-            "{}, {}, {}",
-            files(entries.len()),
-            count_noun(groups.len(), "duplicate group", "duplicate groups"),
-            count_noun(
-                partial_groups.len(),
-                "partial clip group",
-                "partial clip groups"
-            )
+        let mut status = fill(
+            tr(lang, "{}, {}, {}"),
+            &[
+                &count_noun(entries.len(), tr(lang, "file"), tr(lang, "files")),
+                &count_noun(
+                    groups.len(),
+                    tr(lang, "duplicate group"),
+                    tr(lang, "duplicate groups"),
+                ),
+                &count_noun(
+                    partial_groups.len(),
+                    tr(lang, "partial clip group"),
+                    tr(lang, "partial clip groups"),
+                ),
+            ],
         );
         if let Some(note) = note {
-            status.push_str("; ");
+            status.push_str(if lang == Lang::Japanese { "。" } else { "; " });
             status.push_str(&note);
         }
         self.status = status;
@@ -1590,7 +1621,9 @@ impl GuiApp {
             &self.config.originals_folders,
         );
         if plan.actions.is_empty() {
-            self.status = "Nothing to move: every group keeps at least one file.".to_string();
+            let lang = self.settings.language;
+            self.status = tr(lang, "Nothing to move: every group keeps at least one file.")
+                .to_string();
             return;
         }
 
@@ -1613,15 +1646,16 @@ impl GuiApp {
         }
         let records = pair_moved_files_per_root(&self.roots, &quarantines, &report.done, &facts);
 
+        let lang = self.settings.language;
         let mut errors: Vec<String> = report
             .failed
             .iter()
             .map(|(path, err)| format!("{}: {err}", path.display()))
             .collect();
         if records.len() < report.done.len() {
-            errors.push(format!(
-                "{} moved file(s) could not be recorded for undo",
-                report.done.len() - records.len()
+            errors.push(fill(
+                tr(lang, "{} moved file(s) could not be recorded for undo"),
+                &[&(report.done.len() - records.len()).to_string()],
             ));
         }
         if !records.is_empty() {
@@ -1631,17 +1665,17 @@ impl GuiApp {
                 .map(|parent| parent.join("videoduplicate_moves.csv"))
                 .unwrap_or_else(|| PathBuf::from("videoduplicate_moves.csv"));
             if let Err(err) = append_move_log(&log, &records) {
-                errors.push(format!("audit log: {err}"));
+                errors.push(fill(tr(lang, "audit log: {}"), &[&err.to_string()]));
             }
         }
 
+        let moved = count_noun(records.len(), tr(lang, "file"), tr(lang, "files"));
         self.status = if errors.is_empty() {
-            format!("Moved {} to .duplicates", files(records.len()))
+            fill(tr(lang, "Moved {} to .duplicates"), &[&moved])
         } else {
-            format!(
-                "Moved {}; problems: {}",
-                files(records.len()),
-                errors.join("; ")
+            fill(
+                tr(lang, "Moved {}; problems: {}"),
+                &[&moved, &errors.join("; ")],
             )
         };
         self.last_moves = records;
@@ -1679,26 +1713,29 @@ impl GuiApp {
         let mut open = true;
         let mut execute = false;
         let mut back = false;
-        egui::Window::new("Cleanup plan")
+        let lang = self.settings.language;
+        egui::Window::new(tr(lang, "Cleanup plan"))
             .collapsible(false)
             .resizable(true)
             .open(&mut open)
             .show(ctx, |ui| {
                 if plan.actions.is_empty() {
-                    ui.label("Nothing to do: every group keeps at least one file.");
+                    ui.label(tr(lang, "Nothing to do: every group keeps at least one file."));
                     return;
                 }
-                ui.label(format!(
-                    "{} file(s), {} reclaimable",
-                    plan.actions.len(),
-                    human_size(plan.reclaimed_bytes)
+                ui.label(fill(
+                    tr(lang, "{} file(s), {} reclaimable"),
+                    &[
+                        &plan.actions.len().to_string(),
+                        &human_size(plan.reclaimed_bytes),
+                    ],
                 ));
                 egui::ScrollArea::vertical()
                     .max_height(240.0)
                     .show(ui, |ui| {
                         for planned in &plan.actions {
                             ui.horizontal(|ui| {
-                                ui.small(cleanup_label(&planned.action));
+                                ui.small(tr(lang, cleanup_label(&planned.action)));
                                 ui.monospace(planned.path.display().to_string());
                                 ui.weak(human_size(planned.size));
                             });
@@ -1710,26 +1747,29 @@ impl GuiApp {
                     .iter()
                     .any(|planned| planned.action == FileAction::Delete);
                 if self.action_confirm {
-                    ui.label(format!("Run these {} action(s)?", plan.actions.len()));
+                    ui.label(fill(
+                        tr(lang, "Run these {} action(s)?"),
+                        &[&plan.actions.len().to_string()],
+                    ));
                     if deleting {
                         ui.checkbox(
                             &mut self.delete_confirmed,
-                            "Permanently delete these files (cannot be undone)",
+                            tr(lang, "Permanently delete these files (cannot be undone)"),
                         );
                     }
                     let can_run = !deleting || self.delete_confirmed;
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(can_run, egui::Button::new("Confirm"))
+                            .add_enabled(can_run, egui::Button::new(tr(lang, "Confirm")))
                             .clicked()
                         {
                             execute = true;
                         }
-                        if ui.button("Back").clicked() {
+                        if ui.button(tr(lang, "Back")).clicked() {
                             back = true;
                         }
                     });
-                } else if ui.button("Execute").clicked() {
+                } else if ui.button(tr(lang, "Execute")).clicked() {
                     self.action_confirm = true;
                 }
             });
@@ -1757,9 +1797,11 @@ impl GuiApp {
         // selection or criteria after the preview must never delete the newly
         // chosen keeper. Only the fresh plan is executed.
         let plan = self.plan_cleanup();
+        let lang = self.settings.language;
         if !preview_is_current(&preview, &plan) {
             self.delete_confirmed = false;
-            self.status = "The cleanup plan changed since the preview; preview again.".to_string();
+            self.status =
+                tr(lang, "The cleanup plan changed since the preview; preview again.").to_string();
             return;
         }
         let deleting = plan
@@ -1771,10 +1813,12 @@ impl GuiApp {
             return;
         }
         let report = actions::execute_in_roots(&self.roots, &plan, false);
-        let mut status = format!(
-            "{} action(s) done, {} reclaimed",
-            report.done.len(),
-            human_size(report.reclaimed_bytes)
+        let mut status = fill(
+            tr(lang, "{} action(s) done, {} reclaimed"),
+            &[
+                &report.done.len().to_string(),
+                &human_size(report.reclaimed_bytes),
+            ],
         );
         if !report.failed.is_empty() {
             let failures: Vec<String> = report
@@ -1782,7 +1826,7 @@ impl GuiApp {
                 .iter()
                 .map(|(path, err)| format!("{}: {err}", path.display()))
                 .collect();
-            status.push_str(&format!("; problems: {}", failures.join("; ")));
+            status.push_str(&fill(tr(lang, "; problems: {}"), &[&failures.join("; ")]));
         }
         self.status = status;
         if !report.done.is_empty() {
@@ -1816,10 +1860,20 @@ impl GuiApp {
         };
         match result {
             Ok(()) => {
-                self.status = format!("Report written to {}", path.display());
+                let lang = self.settings.language;
+                self.status = fill(
+                    tr(lang, "Report written to {}"),
+                    &[&path.display().to_string()],
+                );
                 self.persist_settings();
             }
-            Err(err) => self.status = format!("Cannot write {}: {err}", path.display()),
+            Err(err) => {
+                let lang = self.settings.language;
+                self.status = fill(
+                    tr(lang, "Cannot write {}: {}"),
+                    &[&path.display().to_string(), &err.to_string()],
+                )
+            }
         }
     }
 
@@ -1831,10 +1885,11 @@ impl GuiApp {
                 errors.push(format!("{}: {err}", record.original.display()));
             }
         }
+        let lang = self.settings.language;
         self.status = if errors.is_empty() {
-            "Move undone".to_string()
+            tr(lang, "Move undone").to_string()
         } else {
-            format!("Undo problems: {}", errors.join("; "))
+            fill(tr(lang, "Undo problems: {}"), &[&errors.join("; ")])
         };
         self.start_scan();
     }
@@ -1852,10 +1907,18 @@ impl GuiApp {
             }
         }
         match session.save(std::path::Path::new(&self.session_path)) {
-            Ok(()) => self.status = format!("Session saved to {}", self.session_path),
+            Ok(()) => {
+                let lang = self.settings.language;
+                self.status = fill(tr(lang, "Session saved to {}"), &[&self.session_path]);
+            }
             Err(err) => {
-                self.status = format!(
-                    "Cannot save session: {err}. Check that the folder exists and is writable."
+                let lang = self.settings.language;
+                self.status = fill(
+                    tr(
+                        lang,
+                        "Cannot save session: {}. Check that the folder exists and is writable.",
+                    ),
+                    &[&err.to_string()],
                 )
             }
         }
@@ -1879,15 +1942,23 @@ impl GuiApp {
                 self.action_preview = None;
                 self.keeper_memo.invalidate();
                 self.clamp_focused_group();
-                self.status = format!(
-                    "Loaded {} from {}",
-                    count_noun(self.groups.len(), "group", "groups"),
-                    self.session_path
+                let lang = self.settings.language;
+                self.status = fill(
+                    tr(lang, "Loaded {} from {}"),
+                    &[
+                        &count_noun(self.groups.len(), tr(lang, "group"), tr(lang, "groups")),
+                        &self.session_path,
+                    ],
                 );
             }
             Err(err) => {
-                self.status = format!(
-                    "Cannot load session: {err}. Check the path and that the file is valid JSON."
+                let lang = self.settings.language;
+                self.status = fill(
+                    tr(
+                        lang,
+                        "Cannot load session: {}. Check the path and that the file is valid JSON.",
+                    ),
+                    &[&err.to_string()],
                 )
             }
         }
@@ -1912,15 +1983,22 @@ impl GuiApp {
             link_allowed(&keeper, &member, &self.config.originals_folders, force)
         };
         if !allowed {
+            let lang = self.settings.language;
             let hint = if kind == LinkKind::Hardlink {
-                " Enable force hardlink to override."
+                tr(lang, " Enable force hardlink to override.")
             } else {
                 ""
             };
-            self.status = format!(
-                "Refusing to replace {} with a {}: it is inside an originals folder.{hint}",
-                member.display(),
-                kind.label()
+            self.status = fill(
+                tr(
+                    lang,
+                    "Refusing to replace {} with a {}: it is inside an originals folder.{}",
+                ),
+                &[
+                    &member.display().to_string(),
+                    tr(lang, kind.label()),
+                    hint,
+                ],
             );
             return;
         }
@@ -1933,26 +2011,39 @@ impl GuiApp {
         match result {
             Ok(()) => {
                 self.start_scan();
-                let suffix = if self.scanning { "; rescanning..." } else { "" };
-                self.status = format!(
-                    "{} is now a {} to {}{suffix}",
-                    member.display(),
-                    kind.label(),
-                    keeper.display()
+                let lang = self.settings.language;
+                let suffix = if self.scanning {
+                    tr(lang, "; rescanning...")
+                } else {
+                    ""
+                };
+                self.status = fill(
+                    tr(lang, "{} is now a {} to {}{}"),
+                    &[
+                        &member.display().to_string(),
+                        tr(lang, kind.label()),
+                        &keeper.display().to_string(),
+                        suffix,
+                    ],
                 );
             }
             Err(err) => {
                 // A reflink can fail after it already changed the duplicate
                 // (a failed tail trim), so it must not claim nothing changed.
+                let lang = self.settings.language;
                 let suffix = if kind == LinkKind::Reflink {
                     ""
                 } else {
-                    " Nothing was changed."
+                    tr(lang, " Nothing was changed.")
                 };
-                self.status = format!(
-                    "Replace with {} failed for {}: {err}.{suffix}",
-                    kind.label(),
-                    member.display()
+                self.status = fill(
+                    tr(lang, "Replace with {} failed for {}: {}.{}"),
+                    &[
+                        tr(lang, kind.label()),
+                        &member.display().to_string(),
+                        &err.to_string(),
+                        suffix,
+                    ],
                 );
             }
         }
@@ -1975,11 +2066,19 @@ impl GuiApp {
         match Cache::open(&self.db) {
             Ok(cache) => {
                 let _ = cache.ignore_group(&paths);
-                self.status = format!("Ignored {}", count_noun(paths.len(), "file", "files"));
+                let lang = self.settings.language;
+                self.status = fill(
+                    tr(lang, "Ignored {}"),
+                    &[&count_noun(paths.len(), tr(lang, "file"), tr(lang, "files"))],
+                );
                 self.start_scan();
             }
             Err(err) => {
-                self.status = format!("Cannot open cache: {err}. Check the database path.")
+                let lang = self.settings.language;
+                self.status = fill(
+                    tr(lang, "Cannot open cache: {}. Check the database path."),
+                    &[&err.to_string()],
+                )
             }
         }
     }
@@ -2010,29 +2109,42 @@ impl GuiApp {
                 self.refresh_ignored_groups();
                 self.start_scan();
             }
-            Err(err) => self.status = format!("Cannot update ignored groups: {err}"),
+            Err(err) => {
+                let lang = self.settings.language;
+                self.status = fill(
+                    tr(lang, "Cannot update ignored groups: {}"),
+                    &[&err.to_string()],
+                )
+            }
         }
     }
 
     /// Reference folders hold master copies: a pair with both files inside
     /// them is never reported. They are saved with the other settings.
     fn reference_section(&mut self, ui: &mut egui::Ui) {
+        let lang = self.settings.language;
         ui.horizontal(|ui| {
-            ui.label("Reference folder:");
+            ui.label(tr(lang, "Reference folder:"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.reference_input)
                     .desired_width(380.0)
-                    .hint_text("Folder with master copies"),
+                    .hint_text(tr(lang, "Folder with master copies")),
             );
             let can_add = !self.scanning && !self.reference_input.trim().is_empty();
             if ui
-                .add_enabled(can_add, egui::Button::new("Add reference folder"))
-                .on_disabled_hover_text("Enter a folder path first, and wait for the scan to finish")
+                .add_enabled(can_add, egui::Button::new(tr(lang, "Add reference folder")))
+                .on_disabled_hover_text(tr(
+                    lang,
+                    "Enter a folder path first, and wait for the scan to finish",
+                ))
                 .clicked()
             {
                 let path = PathBuf::from(self.reference_input.trim());
                 if self.config.reference_folders.contains(&path) {
-                    self.status = format!("Already a reference folder: {}", path.display());
+                    self.status = fill(
+                        tr(lang, "Already a reference folder: {}"),
+                        &[&path.display().to_string()],
+                    );
                 } else {
                     self.config.reference_folders.push(path);
                     self.reference_input.clear();
@@ -2042,7 +2154,7 @@ impl GuiApp {
             }
         });
         if self.config.reference_folders.is_empty() {
-            ui.label("No reference folders: every pair is compared.");
+            ui.label(tr(lang, "No reference folders: every pair is compared."));
             return;
         }
         // Snapshot the flag and defer the removal: the list closure only
@@ -2050,13 +2162,13 @@ impl GuiApp {
         let scanning = self.scanning;
         let mut remove: Option<usize> = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label("Reference folders:");
+            ui.label(tr(lang, "Reference folders:"));
             for (index, folder) in self.config.reference_folders.iter().enumerate() {
                 ui.group(|ui| {
                     ui.label(folder.display().to_string());
                     if ui
-                        .add_enabled(!scanning, egui::Button::new("Remove"))
-                        .on_disabled_hover_text("Wait for the scan to finish")
+                        .add_enabled(!scanning, egui::Button::new(tr(lang, "Remove")))
+                        .on_disabled_hover_text(tr(lang, "Wait for the scan to finish"))
                         .clicked()
                     {
                         remove = Some(index);
@@ -2075,22 +2187,29 @@ impl GuiApp {
     /// keeper choice and are never cleanup targets. Mirrors the reference
     /// section; changing the list invalidates the keeper memo.
     fn originals_section(&mut self, ui: &mut egui::Ui) {
+        let lang = self.settings.language;
         ui.horizontal(|ui| {
-            ui.label("Originals folder:");
+            ui.label(tr(lang, "Originals folder:"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.originals_input)
                     .desired_width(380.0)
-                    .hint_text("Folder with the original copies"),
+                    .hint_text(tr(lang, "Folder with the original copies")),
             );
             let can_add = !self.scanning && !self.originals_input.trim().is_empty();
             if ui
-                .add_enabled(can_add, egui::Button::new("Add originals folder"))
-                .on_disabled_hover_text("Enter a folder path first, and wait for the scan to finish")
+                .add_enabled(can_add, egui::Button::new(tr(lang, "Add originals folder")))
+                .on_disabled_hover_text(tr(
+                    lang,
+                    "Enter a folder path first, and wait for the scan to finish",
+                ))
                 .clicked()
             {
                 let path = PathBuf::from(self.originals_input.trim());
                 if self.config.originals_folders.contains(&path) {
-                    self.status = format!("Already an originals folder: {}", path.display());
+                    self.status = fill(
+                        tr(lang, "Already an originals folder: {}"),
+                        &[&path.display().to_string()],
+                    );
                 } else {
                     self.config.originals_folders.push(path);
                     self.originals_input.clear();
@@ -2101,7 +2220,10 @@ impl GuiApp {
             }
         });
         if self.config.originals_folders.is_empty() {
-            ui.label("No originals folders: the best-quality member is the keeper.");
+            ui.label(tr(
+                lang,
+                "No originals folders: the best-quality member is the keeper.",
+            ));
             return;
         }
         // Snapshot the flag and defer the removal: the list closure borrows
@@ -2109,13 +2231,13 @@ impl GuiApp {
         let scanning = self.scanning;
         let mut remove: Option<usize> = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label("Originals folders:");
+            ui.label(tr(lang, "Originals folders:"));
             for (index, folder) in self.config.originals_folders.iter().enumerate() {
                 ui.group(|ui| {
                     ui.label(folder.display().to_string());
                     if ui
-                        .add_enabled(!scanning, egui::Button::new("Remove"))
-                        .on_disabled_hover_text("Wait for the scan to finish")
+                        .add_enabled(!scanning, egui::Button::new(tr(lang, "Remove")))
+                        .on_disabled_hover_text(tr(lang, "Wait for the scan to finish"))
                         .clicked()
                     {
                         remove = Some(index);
@@ -2254,25 +2376,34 @@ impl GuiApp {
     }
 
     fn partial_section(&self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new(format!("Partial clips ({})", self.partial_groups.len()))
-            .show(ui, |ui| {
-                if self.partial_groups.is_empty() {
-                    ui.label("No partial clips found in this folder.");
-                }
-                for group in &self.partial_groups {
-                    ui.group(|ui| {
-                        ui.label(format!("Source: {}", group.source.display()));
-                        for clip in &group.clips {
-                            ui.label(format!(
-                                "  {}  offset {:.0}s  similarity {:.1}%",
-                                clip.path.display(),
-                                clip.offset_seconds,
-                                clip.similarity * 100.0
-                            ));
-                        }
-                    });
-                }
-            });
+        let lang = self.settings.language;
+        egui::CollapsingHeader::new(fill(
+            tr(lang, "Partial clips ({})"),
+            &[&self.partial_groups.len().to_string()],
+        ))
+        .show(ui, |ui| {
+            if self.partial_groups.is_empty() {
+                ui.label(tr(lang, "No partial clips found in this folder."));
+            }
+            for group in &self.partial_groups {
+                ui.group(|ui| {
+                    ui.label(fill(
+                        tr(lang, "Source: {}"),
+                        &[&group.source.display().to_string()],
+                    ));
+                    for clip in &group.clips {
+                        ui.label(fill(
+                            tr(lang, "  {}  offset {}s  similarity {}%"),
+                            &[
+                                &clip.path.display().to_string(),
+                                &format!("{:.0}", clip.offset_seconds),
+                                &format!("{:.1}", clip.similarity * 100.0),
+                            ],
+                        ));
+                    }
+                });
+            }
+        });
     }
 
     /// Files the last scan found broken, shown below the results. Hidden while
@@ -2282,20 +2413,22 @@ impl GuiApp {
         if !self.config.verify_media_decode && self.broken_media.is_empty() {
             return;
         }
-        egui::CollapsingHeader::new(format!("Broken media ({})", self.broken_media.len())).show(
-            ui,
-            |ui| {
-                if self.broken_media.is_empty() {
-                    ui.label("No broken media found in this folder.");
-                }
-                for broken in &self.broken_media {
-                    ui.group(|ui| {
-                        ui.monospace(broken.path.display().to_string());
-                        ui.weak(&broken.reason);
-                    });
-                }
-            },
-        );
+        let lang = self.settings.language;
+        egui::CollapsingHeader::new(fill(
+            tr(lang, "Broken media ({})"),
+            &[&self.broken_media.len().to_string()],
+        ))
+        .show(ui, |ui| {
+            if self.broken_media.is_empty() {
+                ui.label(tr(lang, "No broken media found in this folder."));
+            }
+            for broken in &self.broken_media {
+                ui.group(|ui| {
+                    ui.monospace(broken.path.display().to_string());
+                    ui.weak(&broken.reason);
+                });
+            }
+        });
     }
 }
 
@@ -2310,12 +2443,13 @@ impl eframe::App for GuiApp {
         // The active theme follows the OS until the user picks one: read it
         // back every frame so the checkbox always shows what is displayed.
         self.dark_mode = ui.ctx().theme() == egui::Theme::Dark;
+        let lang = self.settings.language;
 
         ui.horizontal_wrapped(|ui| {
-            ui.label("Folder:");
+            ui.label(tr(lang, "Folder:"));
             ui.add(egui::TextEdit::singleline(&mut self.root_input).desired_width(380.0));
             if ui
-                .add_enabled(!self.scanning, egui::Button::new("Scan"))
+                .add_enabled(!self.scanning, egui::Button::new(tr(lang, "Scan")))
                 .clicked()
             {
                 self.start_scan();
@@ -2326,16 +2460,20 @@ impl eframe::App for GuiApp {
                     ui.add(
                         egui::ProgressBar::new(progress_fraction(done, total))
                             .desired_width(180.0)
-                            .text(format!("{stage} {done}/{total}")),
+                            .text(format!("{} {done}/{total}", tr(lang, stage))),
                     );
                     root_progress_rows(ui, &self.roots, &self.root_progress);
                 });
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr(lang, "Cancel")).clicked() {
                     if let Some(cancel) = &self.cancel_flag {
                         cancel.store(true, Ordering::SeqCst);
                     }
                 }
-                let pause_label = if self.paused { "Resume" } else { "Pause" };
+                let pause_label = if self.paused {
+                    tr(lang, "Resume")
+                } else {
+                    tr(lang, "Pause")
+                };
                 if ui.button(pause_label).clicked() {
                     self.paused = !self.paused;
                     if let Some(pause) = &self.pause_flag {
@@ -2344,8 +2482,8 @@ impl eframe::App for GuiApp {
                 }
             }
             let mut chosen = self.profile;
-            egui::ComboBox::from_label("Profile")
-                .selected_text(self.profile.label())
+            egui::ComboBox::from_label(tr(lang, "Profile"))
+                .selected_text(tr(lang, self.profile.label()))
                 .show_ui(ui, |ui| {
                     for profile in [
                         Profile::Default,
@@ -2353,7 +2491,7 @@ impl eframe::App for GuiApp {
                         Profile::Combined,
                         Profile::PartialClips,
                     ] {
-                        ui.selectable_value(&mut chosen, profile, profile.label());
+                        ui.selectable_value(&mut chosen, profile, tr(lang, profile.label()));
                     }
                 });
             if chosen != self.profile {
@@ -2439,7 +2577,10 @@ impl eframe::App for GuiApp {
                     }
                 }
             }
-            if ui.checkbox(&mut self.dark_mode, "Dark mode").changed() {
+            if ui
+                .checkbox(&mut self.dark_mode, tr(lang, "Dark mode"))
+                .changed()
+            {
                 self.dark_mode_preference = Some(self.dark_mode);
                 ui.ctx().set_theme(if self.dark_mode {
                     egui::Theme::Dark
@@ -2448,7 +2589,7 @@ impl eframe::App for GuiApp {
                 });
                 self.persist_settings();
             }
-            if ui.button("Settings").clicked() {
+            if ui.button(tr(lang, "Settings")).clicked() {
                 self.settings_open = !self.settings_open;
             }
         });
@@ -2457,23 +2598,29 @@ impl eframe::App for GuiApp {
         let mut dismiss_warning = false;
         ui.horizontal(|ui| {
             let can_move = !self.selected.is_empty() && !self.scanning;
-            ui.label("Cleanup:");
+            ui.label(tr(lang, "Cleanup:"));
             egui::ComboBox::from_id_salt("cleanup_action")
-                .selected_text(cleanup_label(&self.cleanup_action))
+                .selected_text(tr(lang, cleanup_label(&self.cleanup_action)))
                 .show_ui(ui, |ui| {
                     for action in [
                         FileAction::MoveToQuarantine,
                         FileAction::Trash,
                         FileAction::Delete,
                     ] {
-                        let label = cleanup_label(&action);
+                        let label = tr(lang, cleanup_label(&action));
                         ui.selectable_value(&mut self.cleanup_action, action, label);
                     }
                 });
             if ui
-                .add_enabled(can_move, egui::Button::new("Preview plan"))
-                .on_disabled_hover_text("Select at least one file, and wait for the scan to finish")
-                .on_hover_text("Show what the cleanup would do to the selected files")
+                .add_enabled(can_move, egui::Button::new(tr(lang, "Preview plan")))
+                .on_disabled_hover_text(tr(
+                    lang,
+                    "Select at least one file, and wait for the scan to finish",
+                ))
+                .on_hover_text(tr(
+                    lang,
+                    "Show what the cleanup would do to the selected files",
+                ))
                 .clicked()
             {
                 let plan = self.plan_cleanup();
@@ -2482,8 +2629,14 @@ impl eframe::App for GuiApp {
                 self.delete_confirmed = false;
             }
             if ui
-                .add_enabled(can_move, egui::Button::new("Move selected to .duplicates"))
-                .on_disabled_hover_text("Select at least one file, and wait for the scan to finish")
+                .add_enabled(
+                    can_move,
+                    egui::Button::new(tr(lang, "Move selected to .duplicates")),
+                )
+                .on_disabled_hover_text(tr(
+                    lang,
+                    "Select at least one file, and wait for the scan to finish",
+                ))
                 .clicked()
             {
                 self.confirm_move = true;
@@ -2491,9 +2644,12 @@ impl eframe::App for GuiApp {
             if ui
                 .add_enabled(
                     !self.groups.is_empty() && !self.scanning,
-                    egui::Button::new("Select all but keeper"),
+                    egui::Button::new(tr(lang, "Select all but keeper")),
                 )
-                .on_hover_text("Select every copy except the keeper of each group")
+                .on_hover_text(tr(
+                    lang,
+                    "Select every copy except the keeper of each group",
+                ))
                 .clicked()
             {
                 self.refresh_keeper_memo();
@@ -2504,7 +2660,9 @@ impl eframe::App for GuiApp {
                 }
             }
             if !self.last_moves.is_empty()
-                && ui.add_enabled(!self.scanning, egui::Button::new("Undo")).clicked()
+                && ui
+                    .add_enabled(!self.scanning, egui::Button::new(tr(lang, "Undo")))
+                    .clicked()
             {
                 self.undo_last_move();
             }
@@ -2514,14 +2672,14 @@ impl eframe::App for GuiApp {
             // the current status when navigating to it. No request_repaint is
             // needed: a changed label is painted on the next frame anyway.
             ui.label(&self.status);
-            if let Some(note) = ai_status_note(&self.config, None) {
+            if let Some(note) = ai_status_note(&self.config, None, lang) {
                 ui.separator();
                 ui.weak(note);
             }
             if let Some(warning) = &self.settings_warning {
                 ui.separator();
                 ui.colored_label(egui::Color32::from_rgb(230, 170, 60), warning);
-                if ui.small_button("Dismiss").clicked() {
+                if ui.small_button(tr(lang, "Dismiss")).clicked() {
                     dismiss_warning = true;
                 }
             }
@@ -2530,17 +2688,17 @@ impl eframe::App for GuiApp {
             self.settings_warning = None;
         }
         ui.horizontal(|ui| {
-            ui.label("Session:");
+            ui.label(tr(lang, "Session:"));
             ui.add(egui::TextEdit::singleline(&mut self.session_path).desired_width(240.0));
-            if ui.button("Save session").clicked() {
+            if ui.button(tr(lang, "Save session")).clicked() {
                 self.save_session();
             }
-            if ui.button("Load session").clicked() {
+            if ui.button(tr(lang, "Load session")).clicked() {
                 self.load_session();
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Export:");
+            ui.label(tr(lang, "Export:"));
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.export_path)
                     .desired_width(240.0)
@@ -2551,15 +2709,15 @@ impl eframe::App for GuiApp {
             }
             let can_export = !self.groups.is_empty() || !self.partial_groups.is_empty();
             if ui
-                .add_enabled(can_export, egui::Button::new("Export JSON"))
-                .on_disabled_hover_text("Run a scan with results first")
+                .add_enabled(can_export, egui::Button::new(tr(lang, "Export JSON")))
+                .on_disabled_hover_text(tr(lang, "Run a scan with results first"))
                 .clicked()
             {
                 self.export_report(false);
             }
             if ui
-                .add_enabled(can_export, egui::Button::new("Export CSV"))
-                .on_disabled_hover_text("Run a scan with results first")
+                .add_enabled(can_export, egui::Button::new(tr(lang, "Export CSV")))
+                .on_disabled_hover_text(tr(lang, "Run a scan with results first"))
                 .clicked()
             {
                 self.export_report(true);
@@ -2576,27 +2734,34 @@ impl eframe::App for GuiApp {
                 &self.config.originals_folders,
             );
             let mut open = true;
-            egui::Window::new("Move to quarantine?")
+            egui::Window::new(tr(lang, "Move to quarantine?"))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut open)
                 .show(ui.ctx(), |ui| {
                     let quarantine_dir = videoduplicate::quarantine::QUARANTINE_DIR_NAME;
                     let destination = if self.roots.len() > 1 {
-                        format!("the {quarantine_dir} folder of each root")
+                        fill(tr(lang, "the {} folder of each root"), &[quarantine_dir])
                     } else {
                         format!("{}\\{quarantine_dir}", self.root.display())
                     };
-                    ui.label(format!(
-                        "Move {} to {destination}?",
-                        files(movable.len())
+                    ui.label(fill(
+                        tr(lang, "Move {} to {}?"),
+                        &[
+                            &count_noun(
+                                movable.len(),
+                                tr(lang, "file"),
+                                tr(lang, "files"),
+                            ),
+                            &destination,
+                        ],
                     ));
-                    ui.label("The files are kept on disk and this can be undone.");
+                    ui.label(tr(lang, "The files are kept on disk and this can be undone."));
                     ui.horizontal(|ui| {
-                        if ui.button("Move files").clicked() {
+                        if ui.button(tr(lang, "Move files")).clicked() {
                             self.execute_move();
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tr(lang, "Cancel")).clicked() {
                             self.confirm_move = false;
                         }
                     });
@@ -2608,27 +2773,35 @@ impl eframe::App for GuiApp {
 
         if let Some(request) = self.pending_link.clone() {
             let mut open = true;
-            egui::Window::new(format!("Replace with {}?", request.kind.label()))
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ui.ctx(), |ui| {
-                    ui.label(format!(
-                        "{} will be replaced by a {} to {}.",
-                        request.member.display(),
-                        request.kind.label(),
-                        request.keeper.display()
-                    ));
-                    ui.label("The duplicate's own copy of the data is removed. This cannot be undone here.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Replace file").clicked() {
-                            self.execute_link(request.clone());
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.pending_link = None;
-                        }
-                    });
+            egui::Window::new(fill(
+                tr(lang, "Replace with {}?"),
+                &[tr(lang, request.kind.label())],
+            ))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ui.ctx(), |ui| {
+                ui.label(fill(
+                    tr(lang, "{} will be replaced by a {} to {}."),
+                    &[
+                        &request.member.display().to_string(),
+                        tr(lang, request.kind.label()),
+                        &request.keeper.display().to_string(),
+                    ],
+                ));
+                ui.label(tr(
+                    lang,
+                    "The duplicate's own copy of the data is removed. This cannot be undone here.",
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button(tr(lang, "Replace file")).clicked() {
+                        self.execute_link(request.clone());
+                    }
+                    if ui.button(tr(lang, "Cancel")).clicked() {
+                        self.pending_link = None;
+                    }
                 });
+            });
             if !open {
                 self.pending_link = None;
             }
@@ -2783,9 +2956,14 @@ mod tests {
             enable_ai_similarity: true,
             ..Config::default()
         };
-        assert_eq!(ai_status_note(&config, None), None, "the gray pipeline uses AI");
+        let english = Lang::English;
         assert_eq!(
-            ai_status_note(&config, Some("boom")).as_deref(),
+            ai_status_note(&config, None, english),
+            None,
+            "the gray pipeline uses AI"
+        );
+        assert_eq!(
+            ai_status_note(&config, Some("boom"), english).as_deref(),
             Some("AI similarity skipped: boom")
         );
         let config = Config {
@@ -2793,24 +2971,28 @@ mod tests {
             ..config
         };
         assert_eq!(
-            ai_status_note(&config, None).as_deref(),
+            ai_status_note(&config, None, english).as_deref(),
             Some("AI similarity is not used with the PDQ fingerprint")
         );
         let config = Config {
             enable_ai_similarity: false,
             ..config
         };
-        assert_eq!(ai_status_note(&config, Some("boom")), None, "off wins");
+        assert_eq!(
+            ai_status_note(&config, Some("boom"), english),
+            None,
+            "off wins"
+        );
     }
 
     #[test]
     fn pdq_errors_collapse_into_one_status_note() {
-        assert_eq!(pdq_note(&[]), None);
+        assert_eq!(pdq_note(&[], Lang::English), None);
         let errors = vec![
             (PathBuf::from("a.mp4"), "boom".to_string()),
             (PathBuf::from("b.mp4"), "bang".to_string()),
         ];
-        let note = pdq_note(&errors).unwrap();
+        let note = pdq_note(&errors, Lang::English).unwrap();
         assert!(note.contains("2"), "count: {note}");
         assert!(note.contains("a.mp4"), "first path: {note}");
         assert!(note.contains("boom"), "first message: {note}");

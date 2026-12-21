@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{Config, FolderState, FolderStateEntry};
 use crate::quality::{QualityCriteria, QualityCriterion};
 use crate::selection::KeepStrategy;
+use crate::text::Lang;
 
 /// File name of the GUI settings file, next to `videoduplicate.db`.
 pub const SETTINGS_FILE_NAME: &str = "videoduplicate_gui.json";
@@ -150,6 +151,9 @@ pub struct GuiSettings {
     pub selection_presets: Vec<SelectionPreset>,
     /// Preset picked in the toolbar; `None` until the user picks one.
     pub active_preset: Option<String>,
+    /// UI language; English strings are the translation keys.
+    #[serde(default)]
+    pub language: Lang,
 }
 
 impl Default for GuiSettings {
@@ -177,6 +181,7 @@ impl Default for GuiSettings {
             auto_apply_keep: false,
             selection_presets: Vec::new(),
             active_preset: None,
+            language: Lang::default(),
         }
     }
 }
@@ -489,6 +494,32 @@ mod tests {
         assert!(loaded.settings.selection_presets.is_empty());
         assert_eq!(loaded.settings.active_preset, None);
         assert_eq!(loaded.settings.keep_strategy, Some(KeepStrategy::Newest));
+    }
+
+    #[test]
+    fn language_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            language: Lang::Japanese,
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.language, Lang::Japanese);
+        assert_eq!(loaded.settings, settings);
+    }
+
+    #[test]
+    fn old_settings_without_language_default_to_english() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        std::fs::write(&path, r#"{"compact_rows": true}"#).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.language, Lang::English);
+        assert_eq!(Lang::default(), Lang::English);
     }
 
     #[test]
