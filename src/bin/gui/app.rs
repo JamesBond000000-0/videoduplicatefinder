@@ -247,9 +247,10 @@ pub(crate) fn keep_strategy_row(
     ui: &mut egui::Ui,
     strategy: &mut KeepStrategy,
     auto_apply: &mut bool,
+    lang: Lang,
 ) -> KeepRowResponse {
-    egui::ComboBox::from_label("Keep")
-        .selected_text(strategy.label())
+    egui::ComboBox::from_label(tr(lang, "Keep"))
+        .selected_text(tr(lang, strategy.label()))
         .show_ui(ui, |ui| {
             for option in [
                 KeepStrategy::Best,
@@ -257,11 +258,11 @@ pub(crate) fn keep_strategy_row(
                 KeepStrategy::Oldest,
                 KeepStrategy::Newest,
             ] {
-                ui.selectable_value(strategy, option, option.label());
+                ui.selectable_value(strategy, option, tr(lang, option.label()));
             }
         });
-    ui.checkbox(auto_apply, "Auto-apply");
-    if ui.button("Apply").clicked() {
+    ui.checkbox(auto_apply, tr(lang, "Auto-apply"));
+    if ui.button(tr(lang, "Apply")).clicked() {
         KeepRowResponse::Apply
     } else {
         KeepRowResponse::None
@@ -2504,7 +2505,7 @@ impl eframe::App for GuiApp {
             let current_strategy = self.settings.keep_strategy.unwrap_or(KeepStrategy::Best);
             let mut strategy = current_strategy;
             let mut auto_apply = self.settings.auto_apply_keep;
-            let keep_response = keep_strategy_row(ui, &mut strategy, &mut auto_apply);
+            let keep_response = keep_strategy_row(ui, &mut strategy, &mut auto_apply, lang);
             let keep_changed =
                 strategy != current_strategy || auto_apply != self.settings.auto_apply_keep;
             if keep_changed {
@@ -3467,7 +3468,8 @@ mod tests {
         let mut auto_apply = false;
         let mut applied = false;
         let mut harness = egui_kittest::Harness::new_ui(|ui| {
-            applied = keep_strategy_row(ui, &mut strategy, &mut auto_apply) == KeepRowResponse::Apply;
+            applied = keep_strategy_row(ui, &mut strategy, &mut auto_apply, Lang::English)
+                == KeepRowResponse::Apply;
         });
         harness.run();
         // One step processes the queued click events; a full run would settle

@@ -15,14 +15,24 @@ use videoduplicate::settings::{
 };
 #[cfg(feature = "onnx")]
 use videoduplicate::settings::parse_triplet;
+use videoduplicate::text::Lang;
 
 use crate::app::GuiApp;
+use crate::i18n::tr;
+#[cfg(feature = "onnx")]
+use crate::i18n::fill;
 
 /// Whether a settings row labelled `label` should be shown for `query`.
 /// Matching is case-insensitive and ignores surrounding spaces.
 pub fn matches_search(label: &str, query: &str) -> bool {
     let query = query.trim().to_lowercase();
     query.is_empty() || label.to_lowercase().contains(&query)
+}
+
+/// Whether a row is shown for `query`: both the English catalog key and its
+/// translation match, so searching in either language finds the row.
+fn row_matches(label: &'static str, lang: Lang, query: &str) -> bool {
+    matches_search(label, query) || matches_search(tr(lang, label), query)
 }
 
 /// One settings row: the widget draws the row and returns whether it changed
@@ -196,21 +206,22 @@ const SECTIONS: &[Section] = &[
 pub fn settings_window(app: &mut GuiApp) {
     // The window is drawn from the root UI; the context handle is a cheap clone.
     let ctx = app.ctx.clone();
+    let lang = app.settings.language;
     let mut open = app.settings_open;
     let mut changed = false;
-    egui::Window::new("Settings")
+    egui::Window::new(tr(lang, "Settings"))
         .open(&mut open)
         .resizable(true)
         .default_width(460.0)
         .show(&ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Search:");
+                ui.label(tr(lang, "Search:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut app.settings_search)
-                        .hint_text("Filter settings")
+                        .hint_text(tr(lang, "Filter settings"))
                         .desired_width(260.0),
                 );
-                if ui.button("Clear").clicked() {
+                if ui.button(tr(lang, "Clear")).clicked() {
                     app.settings_search.clear();
                 }
             });
@@ -252,18 +263,19 @@ fn section_ui(
     app: &mut GuiApp,
     ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     if !section
         .rows
         .iter()
-        .any(|(label, _)| matches_search(label, query))
+        .any(|(label, _)| row_matches(label, lang, query))
     {
         return false;
     }
     ui.add_space(4.0);
-    ui.heading(section.title);
+    ui.heading(tr(lang, section.title));
     let mut changed = false;
     for &(label, draw) in section.rows {
-        if matches_search(label, query) {
+        if row_matches(label, lang, query) {
             ui.horizontal(|ui| changed |= draw(ui, app, ctx));
         }
     }
@@ -275,10 +287,11 @@ fn section_ui(
 fn enabled_unless_scanning(
     ui: &mut egui::Ui,
     scanning: bool,
+    lang: Lang,
     add: impl FnOnce(&mut egui::Ui) -> bool,
 ) -> bool {
     let egui::InnerResponse { inner, response } = ui.add_enabled_ui(!scanning, add);
-    response.on_disabled_hover_text("Wait for the scan to finish");
+    response.on_disabled_hover_text(tr(lang, "Wait for the scan to finish"));
     inner
 }
 
@@ -287,9 +300,10 @@ fn enabled_unless_scanning(
 fn rescan_on_change(
     ui: &mut egui::Ui,
     scanning: bool,
+    lang: Lang,
     add: impl FnOnce(&mut egui::Ui) -> bool,
 ) -> bool {
-    let changed = enabled_unless_scanning(ui, scanning, add);
+    let changed = enabled_unless_scanning(ui, scanning, lang, add);
     if changed {
         request_rescan();
     }
@@ -300,14 +314,15 @@ fn rescan_on_change(
 fn numeric_row<T: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     scanning: bool,
-    label: &str,
+    lang: Lang,
+    label: &'static str,
     value: &mut T,
     range: std::ops::RangeInclusive<T>,
     speed: f64,
     suffix: &str,
 ) -> bool {
-    ui.label(label);
-    rescan_on_change(ui, scanning, |ui| {
+    ui.label(tr(lang, label));
+    rescan_on_change(ui, scanning, lang, |ui| {
         ui.add(
             egui::DragValue::new(value)
                 .range(range)
@@ -319,35 +334,47 @@ fn numeric_row<T: egui::emath::Numeric>(
 }
 
 /// A checkbox for a boolean Config field; toggling it rescans.
-fn bool_row(ui: &mut egui::Ui, scanning: bool, label: &str, value: &mut bool) -> bool {
-    rescan_on_change(ui, scanning, |ui| ui.checkbox(value, label).changed())
+fn bool_row(
+    ui: &mut egui::Ui,
+    scanning: bool,
+    lang: Lang,
+    label: &'static str,
+    value: &mut bool,
+) -> bool {
+    rescan_on_change(ui, scanning, lang, |ui| {
+        ui.checkbox(value, tr(lang, label)).changed()
+    })
 }
 
 fn dark_mode_row(ui: &mut egui::Ui, app: &mut GuiApp, ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     let mut changed = false;
-    if ui.checkbox(&mut app.dark_mode, "Dark mode").changed() {
+    if ui.checkbox(&mut app.dark_mode, tr(lang, "Dark mode")).changed() {
         app.dark_mode_preference = Some(app.dark_mode);
         ctx.set_theme(egui::Theme::from_dark_mode(app.dark_mode));
         changed = true;
     }
     if app.dark_mode_preference.is_none() {
-        ui.weak("(following the system theme)");
+        ui.weak(tr(lang, "(following the system theme)"));
     }
     changed
 }
 
 fn compact_rows_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.checkbox(&mut app.settings.compact_rows, "Compact rows")
+    let lang = app.settings.language;
+    ui.checkbox(&mut app.settings.compact_rows, tr(lang, "Compact rows"))
         .changed()
 }
 
 fn show_delta_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.checkbox(&mut app.settings.show_delta, "Show delta")
+    let lang = app.settings.language;
+    ui.checkbox(&mut app.settings.show_delta, tr(lang, "Show delta"))
         .changed()
 }
 
 fn dupes_only_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.checkbox(&mut app.settings.dupes_only, "Dupes only")
+    let lang = app.settings.language;
+    ui.checkbox(&mut app.settings.dupes_only, tr(lang, "Dupes only"))
         .changed()
 }
 
@@ -373,21 +400,26 @@ fn fingerprint_label(kind: FingerprintKind) -> &'static str {
 }
 
 fn fingerprint_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Visual fingerprint");
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Visual fingerprint"));
     let mut chosen = app.config.fingerprint;
     // The running scan already grouped with the old fingerprint: a change
     // now would silently disagree with the results on screen.
     ui.add_enabled_ui(!app.scanning, |ui| {
         egui::ComboBox::from_id_salt("fingerprint_kind")
-            .selected_text(fingerprint_label(chosen))
+            .selected_text(tr(lang, fingerprint_label(chosen)))
             .show_ui(ui, |ui| {
                 for kind in FINGERPRINTS {
-                    ui.selectable_value(&mut chosen, kind, fingerprint_label(kind));
+                    ui.selectable_value(
+                        &mut chosen,
+                        kind,
+                        tr(lang, fingerprint_label(kind)),
+                    );
                 }
             });
     })
     .response
-    .on_disabled_hover_text("Wait for the scan to finish");
+    .on_disabled_hover_text(tr(lang, "Wait for the scan to finish"));
     if chosen == app.config.fingerprint {
         return false;
     }
@@ -402,7 +434,8 @@ fn fingerprint_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) ->
 const COMPARISON_SIDES: [usize; 3] = [8, 16, 32];
 
 fn comparison_side_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Comparison side");
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Comparison side"));
     let mut chosen = app.config.effective_comparison_side();
     ui.add_enabled_ui(!app.scanning, |ui| {
         egui::ComboBox::from_id_salt("comparison_side")
@@ -414,7 +447,7 @@ fn comparison_side_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context
             });
     })
     .response
-    .on_disabled_hover_text("Wait for the scan to finish");
+    .on_disabled_hover_text(tr(lang, "Wait for the scan to finish"));
     if chosen == app.config.effective_comparison_side() {
         return false;
     }
@@ -442,19 +475,24 @@ const TOLERANCE_PRESETS: [Option<TolerancePreset>; 4] = [
 ];
 
 fn tolerance_preset_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Tolerance preset");
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Tolerance preset"));
     let mut chosen = app.config.tolerance_preset;
     ui.add_enabled_ui(!app.scanning, |ui| {
         egui::ComboBox::from_id_salt("tolerance_preset")
-            .selected_text(tolerance_preset_label(chosen))
+            .selected_text(tr(lang, tolerance_preset_label(chosen)))
             .show_ui(ui, |ui| {
                 for preset in TOLERANCE_PRESETS {
-                    ui.selectable_value(&mut chosen, preset, tolerance_preset_label(preset));
+                    ui.selectable_value(
+                        &mut chosen,
+                        preset,
+                        tr(lang, tolerance_preset_label(preset)),
+                    );
                 }
             });
     })
     .response
-    .on_disabled_hover_text("Wait for the scan to finish");
+    .on_disabled_hover_text(tr(lang, "Wait for the scan to finish"));
     if chosen == app.config.tolerance_preset {
         return false;
     }
@@ -469,9 +507,10 @@ fn tolerance_preset_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Contex
 }
 
 fn hash_side_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Hash side");
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Hash side"));
     let mut chosen = app.config.effective_hash_side();
-    enabled_unless_scanning(ui, app.scanning, |ui| {
+    enabled_unless_scanning(ui, app.scanning, lang, |ui| {
         egui::ComboBox::from_id_salt("hash_side")
             .selected_text(chosen.to_string())
             .show_ui(ui, |ui| {
@@ -492,8 +531,9 @@ fn hash_side_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> b
 }
 
 fn similarity_percent_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Similarity percent");
-    rescan_on_change(ui, app.scanning, |ui| {
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Similarity percent"));
+    rescan_on_change(ui, app.scanning, lang, |ui| {
         ui.add(
             egui::Slider::new(&mut app.config.percent, 0.0..=100.0)
                 .suffix("%")
@@ -504,23 +544,29 @@ fn similarity_percent_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Cont
 }
 
 fn phash_quorum_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("pHash quorum");
-    rescan_on_change(ui, app.scanning, |ui| {
+    let lang = app.settings.language;
+    ui.label(tr(lang, "pHash quorum"));
+    rescan_on_change(ui, app.scanning, lang, |ui| {
         ui.add(
             egui::DragValue::new(&mut app.config.phash_required_matching_sample_ratio)
                 .range(0.01..=1.0)
                 .speed(0.01)
                 .max_decimals(2),
         )
-        .on_hover_text("Share of sampled positions that must pass in pHash mode")
+        .on_hover_text(tr(
+            lang,
+            "Share of sampled positions that must pass in pHash mode",
+        ))
         .changed()
     })
 }
 
 fn duration_tolerance_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Duration tolerance",
         &mut app.config.percent_duration_difference,
         0.0..=100.0,
@@ -534,9 +580,11 @@ fn min_duration_difference_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Min duration difference",
         &mut app.config.duration_difference_min_seconds,
         0.0..=86_400.0,
@@ -550,9 +598,11 @@ fn max_duration_difference_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Max duration difference",
         &mut app.config.duration_difference_max_seconds,
         0.0..=86_400.0,
@@ -562,18 +612,22 @@ fn max_duration_difference_row(
 }
 
 fn ignore_black_pixels_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     bool_row(
         ui,
         app.scanning,
+        lang,
         "Ignore black pixels",
         &mut app.config.ignore_black_pixels,
     )
 }
 
 fn ignore_white_pixels_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     bool_row(
         ui,
         app.scanning,
+        lang,
         "Ignore white pixels",
         &mut app.config.ignore_white_pixels,
     )
@@ -584,9 +638,11 @@ fn max_sampling_duration_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Max sampling duration",
         &mut app.config.max_sampling_duration_seconds,
         0.0..=86_400.0,
@@ -596,9 +652,13 @@ fn max_sampling_duration_row(
 }
 
 fn ssim_confirmation_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    rescan_on_change(ui, app.scanning, |ui| {
+    let lang = app.settings.language;
+    rescan_on_change(ui, app.scanning, lang, |ui| {
         let mut changed = ui
-            .checkbox(&mut app.config.use_ssim_confirmation, "SSIM confirmation")
+            .checkbox(
+                &mut app.config.use_ssim_confirmation,
+                tr(lang, "SSIM confirmation"),
+            )
             .changed();
         changed |= ui
             .add_enabled(
@@ -615,8 +675,9 @@ fn ssim_confirmation_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Conte
 /// The profiles write these legacy flags, so a manual edit is only shown with
 /// a note: the next profile switch overwrites it.
 fn use_phashing_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    let changed = bool_row(ui, app.scanning, "Use pHash", &mut app.config.use_phashing);
-    ui.weak("(set by Profile)");
+    let lang = app.settings.language;
+    let changed = bool_row(ui, app.scanning, lang, "Use pHash", &mut app.config.use_phashing);
+    ui.weak(tr(lang, "(set by Profile)"));
     changed
 }
 
@@ -625,29 +686,35 @@ fn combine_grayscale_and_phash_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     let changed = bool_row(
         ui,
         app.scanning,
+        lang,
         "Combine grayscale and pHash",
         &mut app.config.combine_grayscale_and_phash,
     );
-    ui.weak("(set by Profile)");
+    ui.weak(tr(lang, "(set by Profile)"));
     changed
 }
 
 fn partial_clip_detection_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     bool_row(
         ui,
         app.scanning,
+        lang,
         "Partial clip detection",
         &mut app.config.enable_partial_clip_detection,
     )
 }
 
 fn partial_clip_min_ratio_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Partial clip min ratio",
         &mut app.config.partial_clip_min_ratio,
         0.0..=1.0,
@@ -661,9 +728,11 @@ fn partial_clip_similarity_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Partial clip similarity",
         &mut app.config.partial_clip_similarity_threshold,
         0.0..=1.0,
@@ -677,9 +746,11 @@ fn partial_clip_visual_match_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     bool_row(
         ui,
         app.scanning,
+        lang,
         "Partial clip requires visual match",
         &mut app.config.partial_clip_require_visual_match,
     )
@@ -690,9 +761,11 @@ fn partial_clip_visual_threshold_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Partial clip visual threshold",
         &mut app.config.partial_clip_visual_threshold,
         0.0..=1.0,
@@ -705,11 +778,15 @@ fn partial_clip_visual_threshold_row(
 /// so the row only exists in a build with the `onnx` feature.
 #[cfg(feature = "onnx")]
 fn ai_similarity_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    rescan_on_change(ui, app.scanning, |ui| {
-        ui.checkbox(&mut app.config.enable_ai_similarity, "AI similarity")
-            .on_hover_text(format!(
-                "Compare whole videos with the AI embedding model ({}) as an extra pair source",
-                crate::app::AI_MODEL_PATH
+    let lang = app.settings.language;
+    rescan_on_change(ui, app.scanning, lang, |ui| {
+        ui.checkbox(&mut app.config.enable_ai_similarity, tr(lang, "AI similarity"))
+            .on_hover_text(fill(
+                tr(
+                    lang,
+                    "Compare whole videos with the AI embedding model ({}) as an extra pair source",
+                ),
+                &[crate::app::AI_MODEL_PATH],
             ))
             .changed()
     })
@@ -721,9 +798,11 @@ fn ai_similarity_threshold_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "AI similarity threshold",
         &mut app.config.ai_similarity_threshold,
         0.0..=1.0,
@@ -734,10 +813,11 @@ fn ai_similarity_threshold_row(
 
 #[cfg(feature = "onnx")]
 fn ai_partial_detection_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    rescan_on_change(ui, app.scanning, |ui| {
+    let lang = app.settings.language;
+    rescan_on_change(ui, app.scanning, lang, |ui| {
         ui.checkbox(
             &mut app.config.enable_ai_partial_detection,
-            "AI partial detection",
+            tr(lang, "AI partial detection"),
         )
         .changed()
     })
@@ -745,9 +825,11 @@ fn ai_partial_detection_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Co
 
 #[cfg(feature = "onnx")]
 fn ai_partial_hit_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "AI partial hit percent",
         &mut app.config.ai_partial_hit_percent,
         0.0..=100.0,
@@ -757,47 +839,68 @@ fn ai_partial_hit_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context)
 }
 
 fn check_broken_media_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    rescan_on_change(ui, app.scanning, |ui| {
-        ui.checkbox(&mut app.config.verify_media_decode, "Check broken media")
-            .on_hover_text("Fully decode every file to report broken media (slower)")
-            .changed()
+    let lang = app.settings.language;
+    rescan_on_change(ui, app.scanning, lang, |ui| {
+        ui.checkbox(
+            &mut app.config.verify_media_decode,
+            tr(lang, "Check broken media"),
+        )
+        .on_hover_text(tr(
+            lang,
+            "Fully decode every file to report broken media (slower)",
+        ))
+        .changed()
     })
 }
 
 fn rotated_compare_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     bool_row(
         ui,
         app.scanning,
+        lang,
         "Rotated compare",
         &mut app.config.compare_rotated,
     )
 }
 
 fn mirror_compare_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     bool_row(
         ui,
         app.scanning,
+        lang,
         "Mirror compare",
         &mut app.config.compare_horizontally_flipped,
     )
 }
 
 fn min_file_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    rescan_on_change(ui, app.scanning, |ui| {
-        option_size(ui, "Minimum file size", &mut app.config.min_file_size, 0)
+    let lang = app.settings.language;
+    rescan_on_change(ui, app.scanning, lang, |ui| {
+        option_size(ui, lang, "Minimum file size", &mut app.config.min_file_size, 0)
     })
 }
 
 fn max_file_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
     // A newly enabled maximum must not start at 0 B, which would exclude every file.
-    rescan_on_change(ui, app.scanning, |ui| {
-        option_size(ui, "Maximum file size", &mut app.config.max_file_size, 1 << 30)
+    let lang = app.settings.language;
+    rescan_on_change(ui, app.scanning, lang, |ui| {
+        option_size(
+            ui,
+            lang,
+            "Maximum file size",
+            &mut app.config.max_file_size,
+            1 << 30,
+        )
     })
 }
 
 fn include_extensions_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     csv_list_row(
         ui,
+        lang,
         "Include extensions",
         app.scanning,
         &mut app.settings.drafts.include_extensions,
@@ -806,8 +909,10 @@ fn include_extensions_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Cont
 }
 
 fn exclude_extensions_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     csv_list_row(
         ui,
+        lang,
         "Exclude extensions",
         app.scanning,
         &mut app.settings.drafts.exclude_extensions,
@@ -816,8 +921,10 @@ fn exclude_extensions_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Cont
 }
 
 fn modified_after_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     date_row(
         ui,
+        lang,
         "Modified after",
         app.scanning,
         &mut app.settings.drafts.modified_after,
@@ -826,8 +933,10 @@ fn modified_after_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context)
 }
 
 fn modified_before_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     date_row(
         ui,
+        lang,
         "Modified before",
         app.scanning,
         &mut app.settings.drafts.modified_before,
@@ -836,83 +945,141 @@ fn modified_before_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context
 }
 
 fn excluded_folders_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Excluded folders");
-    rescan_on_change(ui, app.scanning, |ui| string_list(ui, &mut app.config.excluded_dirs))
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Excluded folders"));
+    rescan_on_change(ui, app.scanning, lang, |ui| {
+        string_list(ui, lang, &mut app.config.excluded_dirs)
+    })
 }
 
 fn excluded_patterns_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Excluded patterns");
-    rescan_on_change(ui, app.scanning, |ui| string_list(ui, &mut app.config.excluded_patterns))
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Excluded patterns"));
+    rescan_on_change(ui, app.scanning, lang, |ui| {
+        string_list(ui, lang, &mut app.config.excluded_patterns)
+    })
 }
 
 fn included_patterns_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Included patterns");
-    rescan_on_change(ui, app.scanning, |ui| string_list(ui, &mut app.config.included_patterns))
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Included patterns"));
+    rescan_on_change(ui, app.scanning, lang, |ui| {
+        string_list(ui, lang, &mut app.config.included_patterns)
+    })
 }
 
 fn max_depth_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    rescan_on_change(ui, app.scanning, |ui| {
-        option_depth(ui, "Maximum depth", &mut app.config.max_depth)
+    let lang = app.settings.language;
+    rescan_on_change(ui, app.scanning, lang, |ui| {
+        option_depth(ui, lang, "Maximum depth", &mut app.config.max_depth)
     })
 }
 
 fn include_hidden_folders_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    bool_row(ui, app.scanning, "Include hidden folders", &mut app.config.include_hidden_dirs)
-}
-
-fn follow_symlinks_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    bool_row(ui, app.scanning, "Follow symlinks", &mut app.config.follow_symlinks)
-}
-
-fn include_symlinks_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     bool_row(
         ui,
         app.scanning,
+        lang,
+        "Include hidden folders",
+        &mut app.config.include_hidden_dirs,
+    )
+}
+
+fn follow_symlinks_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
+    bool_row(
+        ui,
+        app.scanning,
+        lang,
+        "Follow symlinks",
+        &mut app.config.follow_symlinks,
+    )
+}
+
+fn include_symlinks_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
+    bool_row(
+        ui,
+        app.scanning,
+        lang,
         "Include symlinked files",
         &mut app.config.include_symlinks,
     )
 }
 
 fn isolate_roots_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    bool_row(ui, app.scanning, "Isolate roots", &mut app.config.isolate_roots)
+    let lang = app.settings.language;
+    bool_row(ui, app.scanning, lang, "Isolate roots", &mut app.config.isolate_roots)
 }
 
 fn one_file_system_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    bool_row(ui, app.scanning, "One file system", &mut app.config.one_file_system)
+    let lang = app.settings.language;
+    bool_row(
+        ui,
+        app.scanning,
+        lang,
+        "One file system",
+        &mut app.config.one_file_system,
+    )
 }
 
 fn skip_unreadable_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    bool_row(ui, app.scanning, "Skip unreadable", &mut app.config.skip_unreadable)
+    let lang = app.settings.language;
+    bool_row(
+        ui,
+        app.scanning,
+        lang,
+        "Skip unreadable",
+        &mut app.config.skip_unreadable,
+    )
 }
 
 fn skip_readonly_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    bool_row(ui, app.scanning, "Skip read-only", &mut app.config.skip_readonly)
+    let lang = app.settings.language;
+    bool_row(
+        ui,
+        app.scanning,
+        lang,
+        "Skip read-only",
+        &mut app.config.skip_readonly,
+    )
 }
 
 fn allowed_uids_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    csv_u32_row(ui, "Allowed UIDs", app.scanning, &mut app.config.allowed_uids)
+    let lang = app.settings.language;
+    csv_u32_row(ui, lang, "Allowed UIDs", app.scanning, &mut app.config.allowed_uids)
 }
 
 fn allowed_gids_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    csv_u32_row(ui, "Allowed GIDs", app.scanning, &mut app.config.allowed_gids)
+    let lang = app.settings.language;
+    csv_u32_row(ui, lang, "Allowed GIDs", app.scanning, &mut app.config.allowed_gids)
 }
 
 fn include_images_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    bool_row(ui, app.scanning, "Include images", &mut app.config.include_images)
+    let lang = app.settings.language;
+    bool_row(
+        ui,
+        app.scanning,
+        lang,
+        "Include images",
+        &mut app.config.include_images,
+    )
 }
 
 /// A CSV text field for one extension list. The raw text stays in `draft`
 /// while typing; Enter or leaving the field parses it with `parse_csv_list`.
 fn csv_list_row(
     ui: &mut egui::Ui,
-    label: &str,
+    lang: Lang,
+    label: &'static str,
     scanning: bool,
     draft: &mut Option<String>,
     list: &mut Vec<String>,
 ) -> bool {
-    ui.label(label);
+    ui.label(tr(lang, label));
     let current = list.join(", ");
-    rescan_on_change(ui, scanning, |ui| {
+    rescan_on_change(ui, scanning, lang, |ui| {
         let mut text = draft_text(draft, &current).to_string();
         let response = ui.add(
             egui::TextEdit::singleline(&mut text)
@@ -938,15 +1105,21 @@ fn csv_list_row(
 /// A CSV text field for a list of numeric ids (UIDs/GIDs). The raw text stays
 /// in egui's temporary data while typing; leaving the field parses it with
 /// `parse_csv_list`, dropping entries that are not `u32` numbers.
-fn csv_u32_row(ui: &mut egui::Ui, label: &str, scanning: bool, list: &mut Vec<u32>) -> bool {
-    ui.label(label);
+fn csv_u32_row(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    label: &'static str,
+    scanning: bool,
+    list: &mut Vec<u32>,
+) -> bool {
+    ui.label(tr(lang, label));
     let id = egui::Id::new(("csv_u32_row", label));
     let current = list
         .iter()
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    rescan_on_change(ui, scanning, |ui| {
+    rescan_on_change(ui, scanning, lang, |ui| {
         let draft = ui.ctx().data(|data| data.get_temp::<String>(id));
         let mut text = draft.unwrap_or_else(|| current.clone());
         let response = ui.add(
@@ -991,14 +1164,15 @@ fn apply_date_text(text: &str, value: &mut Option<i64>) -> bool {
 /// until it parses or is cleared.
 fn date_row(
     ui: &mut egui::Ui,
-    label: &str,
+    lang: Lang,
+    label: &'static str,
     scanning: bool,
     draft: &mut Option<String>,
     value: &mut Option<i64>,
 ) -> bool {
-    ui.label(label);
+    ui.label(tr(lang, label));
     let current = value.map(format_date_millis).unwrap_or_default();
-    rescan_on_change(ui, scanning, |ui| {
+    rescan_on_change(ui, scanning, lang, |ui| {
         let mut text = draft_text(draft, &current).to_string();
         let response = ui.add(
             egui::TextEdit::singleline(&mut text)
@@ -1019,7 +1193,7 @@ fn date_row(
         if draft.as_deref().is_some_and(|text| {
             !text.trim().is_empty() && parse_date_millis(text.trim()).is_none()
         }) {
-            ui.colored_label(ui.visuals().error_fg_color, "Use YYYY-MM-DD");
+            ui.colored_label(ui.visuals().error_fg_color, tr(lang, "Use YYYY-MM-DD"));
         }
         changed
     })
@@ -1052,15 +1226,16 @@ fn apply_triplet_text(text: &str, values: &mut [f32; 3], default: [f32; 3]) -> b
 #[cfg(feature = "onnx")]
 fn triplet_row(
     ui: &mut egui::Ui,
-    label: &str,
+    lang: Lang,
+    label: &'static str,
     scanning: bool,
     draft: &mut Option<String>,
     values: &mut [f32; 3],
     default: [f32; 3],
 ) -> bool {
-    ui.label(label);
+    ui.label(tr(lang, label));
     let current = format_triplet(*values);
-    rescan_on_change(ui, scanning, |ui| {
+    rescan_on_change(ui, scanning, lang, |ui| {
         let mut text = draft_text(draft, &current).to_string();
         let response = ui.add(
             egui::TextEdit::singleline(&mut text)
@@ -1077,7 +1252,7 @@ fn triplet_row(
             };
         }
         if draft.as_deref().is_some_and(|text| parse_triplet(text).is_none()) {
-            ui.colored_label(ui.visuals().error_fg_color, "Use three numbers");
+            ui.colored_label(ui.visuals().error_fg_color, tr(lang, "Use three numbers"));
         }
         changed
     })
@@ -1100,17 +1275,21 @@ fn folder_state_label(state: FolderState) -> &'static str {
 
 /// State picked for the next added folder; transient UI state, kept across
 /// frames in egui's temporary data instead of the settings file.
-fn folder_state_add_choice(ui: &mut egui::Ui) -> FolderState {
+fn folder_state_add_choice(ui: &mut egui::Ui, lang: Lang) -> FolderState {
     let id = egui::Id::unique("folder_state_add_choice");
     let mut state = ui
         .ctx()
         .data(|data| data.get_temp::<FolderState>(id))
         .unwrap_or_default();
     egui::ComboBox::from_id_salt("folder_state_add")
-        .selected_text(folder_state_label(state))
+        .selected_text(tr(lang, folder_state_label(state)))
         .show_ui(ui, |ui| {
             for option in FOLDER_STATES {
-                ui.selectable_value(&mut state, option, folder_state_label(option));
+                ui.selectable_value(
+                    &mut state,
+                    option,
+                    tr(lang, folder_state_label(option)),
+                );
             }
         });
     ui.ctx().data_mut(|data| data.insert_temp(id, state));
@@ -1120,8 +1299,9 @@ fn folder_state_add_choice(ui: &mut egui::Ui) -> FolderState {
 /// One line per configured folder (path, state picker, Remove) plus a line
 /// adding a folder from the path draft. Any change rescans.
 fn folder_states_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Folder states");
-    rescan_on_change(ui, app.scanning, |ui| {
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Folder states"));
+    rescan_on_change(ui, app.scanning, lang, |ui| {
         let mut changed = false;
         let mut remove = None;
         let mut add = None;
@@ -1131,17 +1311,21 @@ fn folder_states_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) 
                     ui.label(entry.path.display().to_string());
                     let mut state = entry.state;
                     egui::ComboBox::from_id_salt(("folder_state", index))
-                        .selected_text(folder_state_label(state))
+                        .selected_text(tr(lang, folder_state_label(state)))
                         .show_ui(ui, |ui| {
                             for option in FOLDER_STATES {
-                                ui.selectable_value(&mut state, option, folder_state_label(option));
+                                ui.selectable_value(
+                                    &mut state,
+                                    option,
+                                    tr(lang, folder_state_label(option)),
+                                );
                             }
                         });
                     if state != entry.state {
                         entry.state = state;
                         changed = true;
                     }
-                    if ui.small_button("Remove").clicked() {
+                    if ui.small_button(tr(lang, "Remove")).clicked() {
                         remove = Some(index);
                     }
                 });
@@ -1149,11 +1333,11 @@ fn folder_states_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) 
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut app.settings.drafts.folder_state_path)
-                        .hint_text("Folder path")
+                        .hint_text(tr(lang, "Folder path"))
                         .desired_width(180.0),
                 );
-                let state = folder_state_add_choice(ui);
-                if ui.button("Add").clicked() {
+                let state = folder_state_add_choice(ui, lang);
+                if ui.button(tr(lang, "Add")).clicked() {
                     add = Some(state);
                 }
             });
@@ -1176,13 +1360,21 @@ fn folder_states_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) 
 
 /// Pointer rows: originals and reference folders are edited from the toolbar
 /// chips in the main window, so settings only says where to find them.
-fn originals_folders_hint_row(ui: &mut egui::Ui, _app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.weak("Set originals folders from the toolbar in the main window.");
+fn originals_folders_hint_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
+    ui.weak(tr(
+        lang,
+        "Set originals folders from the toolbar in the main window.",
+    ));
     false
 }
 
-fn reference_folders_hint_row(ui: &mut egui::Ui, _app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.weak("Set reference folders from the toolbar in the main window.");
+fn reference_folders_hint_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
+    ui.weak(tr(
+        lang,
+        "Set reference folders from the toolbar in the main window.",
+    ));
     false
 }
 
@@ -1198,9 +1390,10 @@ fn apply_output_name_text(text: &str, value: &mut Option<String>) -> bool {
 
 #[cfg(feature = "onnx")]
 fn ai_input_name_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("AI model input name");
+    let lang = app.settings.language;
+    ui.label(tr(lang, "AI model input name"));
     let current = app.config.ai_model_spec.input_name.clone();
-    rescan_on_change(ui, app.scanning, |ui| {
+    rescan_on_change(ui, app.scanning, lang, |ui| {
         // The field edits a draft and commits when it is left, so the scan
         // does not restart for every typed character.
         let mut text = draft_text(&app.settings.drafts.ai_input_name, &current).to_string();
@@ -1227,14 +1420,15 @@ fn ai_input_name_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) 
 
 #[cfg(feature = "onnx")]
 fn ai_output_name_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("AI model output name");
+    let lang = app.settings.language;
+    ui.label(tr(lang, "AI model output name"));
     let current = app
         .config
         .ai_model_spec
         .output_name
         .clone()
         .unwrap_or_default();
-    rescan_on_change(ui, app.scanning, |ui| {
+    rescan_on_change(ui, app.scanning, lang, |ui| {
         let mut text = draft_text(&app.settings.drafts.ai_output_name, &current).to_string();
         let response = ui.add(
             egui::TextEdit::singleline(&mut text)
@@ -1255,9 +1449,11 @@ fn ai_output_name_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context)
 
 #[cfg(feature = "onnx")]
 fn ai_input_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "AI model input size",
         &mut app.config.ai_model_spec.input_size,
         8..=4096,
@@ -1268,8 +1464,10 @@ fn ai_input_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) 
 
 #[cfg(feature = "onnx")]
 fn ai_mean_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     triplet_row(
         ui,
+        lang,
         "AI model mean",
         app.scanning,
         &mut app.settings.drafts.ai_mean,
@@ -1280,8 +1478,10 @@ fn ai_mean_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> boo
 
 #[cfg(feature = "onnx")]
 fn ai_std_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     triplet_row(
         ui,
+        lang,
         "AI model std",
         app.scanning,
         &mut app.settings.drafts.ai_std,
@@ -1291,14 +1491,16 @@ fn ai_std_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool
 }
 
 fn force_hardlink_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.checkbox(&mut app.config.force_hardlink, "Force hardlink")
+    let lang = app.settings.language;
+    ui.checkbox(&mut app.config.force_hardlink, tr(lang, "Force hardlink"))
         .changed()
 }
 
 /// Ignored duplicate groups kept in the cache: the list loads on first
 /// display, and each command applies to the cache then rescans.
 fn ignored_groups_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Ignored groups");
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Ignored groups"));
     if app.ignored_groups_view.is_none() {
         app.refresh_ignored_groups();
     }
@@ -1311,17 +1513,28 @@ fn ignored_groups_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context)
 }
 
 fn scan_threads_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Scan threads");
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Scan threads"));
     ui.add(egui::DragValue::new(&mut app.config.scan_threads).range(1..=256))
-        .on_hover_text("Worker threads for scanning; the storage device can lower it")
+        .on_hover_text(tr(
+            lang,
+            "Worker threads for scanning; the storage device can lower it",
+        ))
         .changed()
 }
 
 fn treat_hardlinks_as_one_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    rescan_on_change(ui, app.scanning, |ui| {
-        ui.checkbox(&mut app.config.treat_hardlinks_as_one, "Treat hardlinks as one")
-            .on_hover_text("Report hard links to the same file as one file instead of duplicates")
-            .changed()
+    let lang = app.settings.language;
+    rescan_on_change(ui, app.scanning, lang, |ui| {
+        ui.checkbox(
+            &mut app.config.treat_hardlinks_as_one,
+            tr(lang, "Treat hardlinks as one"),
+        )
+        .on_hover_text(tr(
+            lang,
+            "Report hard links to the same file as one file instead of duplicates",
+        ))
+        .changed()
     })
 }
 
@@ -1330,9 +1543,11 @@ fn thumbnails_per_video_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Thumbnails per video",
         &mut app.config.thumbnail_count,
         1..=100,
@@ -1342,17 +1557,26 @@ fn thumbnails_per_video_row(
 }
 
 fn exact_all_files_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    rescan_on_change(ui, app.scanning, |ui| {
-        ui.checkbox(&mut app.config.exact_include_all_files, "Exact all files")
-            .on_hover_text("In exact mode compare every file, not only video extensions")
-            .changed()
+    let lang = app.settings.language;
+    rescan_on_change(ui, app.scanning, lang, |ui| {
+        ui.checkbox(
+            &mut app.config.exact_include_all_files,
+            tr(lang, "Exact all files"),
+        )
+        .on_hover_text(tr(
+            lang,
+            "In exact mode compare every file, not only video extensions",
+        ))
+        .changed()
     })
 }
 
 fn music_tag_threshold_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Music tag threshold",
         &mut app.config.music_tag_threshold,
         0.0..=1.0,
@@ -1366,9 +1590,11 @@ fn music_content_threshold_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Music content threshold",
         &mut app.config.music_content_threshold,
         0.0..=1.0,
@@ -1378,9 +1604,11 @@ fn music_content_threshold_row(
 }
 
 fn music_compare_content_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     bool_row(
         ui,
         app.scanning,
+        lang,
         "Music compare content",
         &mut app.config.music_compare_content,
     )
@@ -1391,9 +1619,11 @@ fn music_duration_tolerance_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Music duration tolerance",
         &mut app.config.music_duration_tolerance_percent,
         0.0..=100.0,
@@ -1407,9 +1637,11 @@ fn name_similarity_threshold_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Name similarity threshold",
         &mut app.config.name_similarity_threshold,
         0.0..=1.0,
@@ -1419,9 +1651,11 @@ fn name_similarity_threshold_row(
 }
 
 fn name_size_tolerance_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     numeric_row(
         ui,
         app.scanning,
+        lang,
         "Name size tolerance",
         &mut app.config.name_size_tolerance_percent,
         0.0..=100.0,
@@ -1431,10 +1665,15 @@ fn name_size_tolerance_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Con
 }
 
 /// An optional depth limit: a checkbox enables it, a drag value edits it.
-fn option_depth(ui: &mut egui::Ui, label: &str, value: &mut Option<usize>) -> bool {
+fn option_depth(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    label: &'static str,
+    value: &mut Option<usize>,
+) -> bool {
     let mut changed = false;
     let mut enabled = value.is_some();
-    if ui.checkbox(&mut enabled, label).changed() {
+    if ui.checkbox(&mut enabled, tr(lang, label)).changed() {
         *value = enabled.then_some(1);
         changed = true;
     }
@@ -1451,7 +1690,8 @@ fn thumbnail_position_row(
     app: &mut GuiApp,
     _ctx: &egui::Context,
 ) -> bool {
-    ui.label("Thumbnail position");
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Thumbnail position"));
     ui.add(
         egui::Slider::new(&mut app.settings.thumbnail_position_percent, 0.0..=100.0)
             .suffix("%")
@@ -1461,7 +1701,8 @@ fn thumbnail_position_row(
 }
 
 fn thumbnail_cache_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Thumbnail cache limit");
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Thumbnail cache limit"));
     ui.add(
         egui::DragValue::new(&mut app.settings.thumbnail_cache_limit)
             .range(1..=100_000)
@@ -1471,18 +1712,20 @@ fn thumbnail_cache_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context
 }
 
 fn path_contains_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Path contains");
-    string_list(ui, &mut app.settings.filter.path_contains)
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Path contains"));
+    string_list(ui, lang, &mut app.settings.filter.path_contains)
 }
 
 fn path_excludes_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    ui.label("Path excludes");
-    string_list(ui, &mut app.settings.filter.path_not_contains)
+    let lang = app.settings.language;
+    ui.label(tr(lang, "Path excludes"));
+    string_list(ui, lang, &mut app.settings.filter.path_not_contains)
 }
 
 /// Edits a list of substrings: one text field per entry, plus add/remove.
 /// Returns whether the list changed.
-fn string_list(ui: &mut egui::Ui, list: &mut Vec<String>) -> bool {
+fn string_list(ui: &mut egui::Ui, lang: Lang, list: &mut Vec<String>) -> bool {
     let mut changed = false;
     let mut remove = None;
     ui.vertical(|ui| {
@@ -1495,12 +1738,12 @@ fn string_list(ui: &mut egui::Ui, list: &mut Vec<String>) -> bool {
                 if response.lost_focus() && entry.trim().is_empty() {
                     remove = Some(index);
                 }
-                if ui.small_button("Remove").clicked() {
+                if ui.small_button(tr(lang, "Remove")).clicked() {
                     remove = Some(index);
                 }
             });
         }
-        if ui.small_button("Add entry").clicked() {
+        if ui.small_button(tr(lang, "Add entry")).clicked() {
             list.push(String::new());
         }
     });
@@ -1512,11 +1755,19 @@ fn string_list(ui: &mut egui::Ui, list: &mut Vec<String>) -> bool {
 }
 
 fn min_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    option_size(ui, "Minimum size", &mut app.settings.filter.min_size, 0)
+    let lang = app.settings.language;
+    option_size(ui, lang, "Minimum size", &mut app.settings.filter.min_size, 0)
 }
 
 fn max_size_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    option_size(ui, "Maximum size", &mut app.settings.filter.max_size, 1 << 30)
+    let lang = app.settings.language;
+    option_size(
+        ui,
+        lang,
+        "Maximum size",
+        &mut app.settings.filter.max_size,
+        1 << 30,
+    )
 }
 
 /// The value a byte bound gets when its checkbox is toggled: the row's
@@ -1526,10 +1777,16 @@ fn enabled_value(enabled: bool, default: u64) -> Option<u64> {
 }
 
 /// An optional byte count: a checkbox enables the limit, a drag value edits it.
-fn option_size(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>, default: u64) -> bool {
+fn option_size(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    label: &'static str,
+    value: &mut Option<u64>,
+    default: u64,
+) -> bool {
     let mut changed = false;
     let mut enabled = value.is_some();
-    if ui.checkbox(&mut enabled, label).changed() {
+    if ui.checkbox(&mut enabled, tr(lang, label)).changed() {
         *value = enabled_value(enabled, default);
         changed = true;
     }
@@ -1545,6 +1802,7 @@ fn option_size(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>, default:
 /// Any change invalidates the keeper memo so the BEST badge and recommended
 /// keeper follow on the next frame.
 fn quality_order_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     let mut moved = None;
     let mut toggled = None;
     let len = app.settings.quality_order.len();
@@ -1552,14 +1810,20 @@ fn quality_order_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) 
         for (index, &criterion) in app.settings.quality_order.iter().enumerate() {
             ui.horizontal(|ui| {
                 let mut enabled = !app.settings.quality_disabled.contains(&criterion);
-                if ui.checkbox(&mut enabled, criterion.label()).changed() {
+                if ui
+                    .checkbox(&mut enabled, tr(lang, criterion.label()))
+                    .changed()
+                {
                     toggled = Some((criterion, enabled));
                 }
-                if ui.add_enabled(index > 0, egui::Button::new("Up")).clicked() {
+                if ui
+                    .add_enabled(index > 0, egui::Button::new(tr(lang, "Up")))
+                    .clicked()
+                {
                     moved = Some((index, true));
                 }
                 if ui
-                    .add_enabled(index + 1 < len, egui::Button::new("Down"))
+                    .add_enabled(index + 1 < len, egui::Button::new(tr(lang, "Down")))
                     .clicked()
                 {
                     moved = Some((index, false));
@@ -1590,7 +1854,8 @@ fn keep_strategy_setting_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::C
     let current = app.settings.keep_strategy.unwrap_or(KeepStrategy::Best);
     let mut strategy = current;
     let mut auto_apply = app.settings.auto_apply_keep;
-    let response = crate::app::keep_strategy_row(ui, &mut strategy, &mut auto_apply);
+    let response =
+        crate::app::keep_strategy_row(ui, &mut strategy, &mut auto_apply, app.settings.language);
     let changed = strategy != current || auto_apply != app.settings.auto_apply_keep;
     if changed {
         app.settings.keep_strategy = Some(strategy);
@@ -1605,16 +1870,18 @@ fn keep_strategy_setting_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::C
 }
 
 fn rescan_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    if ui.button("Rescan").clicked() {
+    let lang = app.settings.language;
+    if ui.button(tr(lang, "Rescan")).clicked() {
         app.start_scan();
     }
     false
 }
 
 fn undo_move_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
     let can_undo = !app.last_moves.is_empty();
     if ui
-        .add_enabled(can_undo, egui::Button::new("Undo last move"))
+        .add_enabled(can_undo, egui::Button::new(tr(lang, "Undo last move")))
         .clicked()
     {
         app.undo_last_move();
@@ -1623,7 +1890,8 @@ fn undo_move_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> b
 }
 
 fn clear_filter_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    if ui.button("Clear results filter").clicked() {
+    let lang = app.settings.language;
+    if ui.button(tr(lang, "Clear results filter")).clicked() {
         app.settings.filter = Default::default();
         return true;
     }
@@ -1631,7 +1899,8 @@ fn clear_filter_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -
 }
 
 fn close_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
-    if ui.button("Close").clicked() {
+    let lang = app.settings.language;
+    if ui.button(tr(lang, "Close")).clicked() {
         app.settings_open = false;
     }
     false
@@ -1640,6 +1909,25 @@ fn close_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_match_in_either_language() {
+        assert!(row_matches("Scan threads", Lang::English, "threads"));
+        assert!(row_matches("Scan threads", Lang::Japanese, "スレッド"));
+        // The English key stays searchable after the UI switches language.
+        assert!(row_matches("Scan threads", Lang::Japanese, "threads"));
+        assert!(!row_matches("Scan threads", Lang::Japanese, "存在しない"));
+    }
+
+    #[test]
+    fn every_row_title_is_in_the_catalog() {
+        for &(label, _) in SECTIONS.iter().flat_map(|section| section.rows.iter()) {
+            assert!(
+                crate::i18n::KEYS.contains(&label),
+                "row title {label:?} is missing from KEYS"
+            );
+        }
+    }
 
     #[test]
     fn search_is_case_insensitive_and_matches_substrings() {
