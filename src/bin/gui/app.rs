@@ -360,21 +360,6 @@ pub enum DbViewerCommand {
     PruneMissing,
 }
 
-/// egui temporary-data key holding the UI language for sections that take no
-/// language argument (the database viewer's signature is fixed by its brief).
-const DB_VIEWER_LANG_ID: &str = "db_viewer_lang";
-
-/// Stores the current UI language where [`db_viewer_section`] reads it.
-fn set_db_viewer_lang(ctx: &egui::Context, lang: Lang) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(DB_VIEWER_LANG_ID), lang));
-}
-
-fn db_viewer_lang(ui: &egui::Ui) -> Lang {
-    ui.ctx()
-        .data(|data| data.get_temp::<Lang>(egui::Id::unique(DB_VIEWER_LANG_ID)))
-        .unwrap_or(Lang::English)
-}
-
 /// The cache database viewer: a path filter, refresh/prune actions, one row
 /// per cached file and per-row delete/relink buttons. It has no side effects;
 /// the caller applies the returned command to the cache.
@@ -383,8 +368,8 @@ pub fn db_viewer_section(
     rows: &[CachedFile],
     search: &mut String,
     edit_path: &mut String,
+    lang: Lang,
 ) -> DbViewerCommand {
-    let lang = db_viewer_lang(ui);
     let mut command = DbViewerCommand::None;
     ui.vertical(|ui| {
         ui.weak(tr(lang, "Editing the cache does not move files on disk."));
@@ -2467,6 +2452,7 @@ impl GuiApp {
                     &self.db_rows,
                     &mut self.db_search,
                     &mut self.db_edit_path,
+                    lang,
                 );
                 if !self.db_status.is_empty() {
                     ui.separator();
@@ -2840,8 +2826,6 @@ impl eframe::App for GuiApp {
         // back every frame so the checkbox always shows what is displayed.
         self.dark_mode = ui.ctx().theme() == egui::Theme::Dark;
         let lang = self.settings.language;
-        // Sections without a language argument (the database viewer) read it here.
-        set_db_viewer_lang(ui.ctx(), lang);
 
         ui.horizontal_wrapped(|ui| {
             ui.label(tr(lang, "Folder:"));
@@ -3877,7 +3861,7 @@ mod tests {
         let mut edit = String::from("C:/media/new.mp4");
         let command = std::cell::Cell::new(DbViewerCommand::None);
         let mut harness = egui_kittest::Harness::new_ui(|ui| {
-            command.set(db_viewer_section(ui, &rows, &mut search, &mut edit));
+            command.set(db_viewer_section(ui, &rows, &mut search, &mut edit, Lang::English));
         });
         harness.step();
         harness.get_all_by_label("Delete").next().unwrap().click();
