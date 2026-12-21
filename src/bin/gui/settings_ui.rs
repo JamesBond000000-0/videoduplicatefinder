@@ -170,6 +170,7 @@ const SECTIONS: &[Section] = &[
             ("AI model std", ai_std_row),
             ("Force hardlink", force_hardlink_row),
             ("Ignored groups", ignored_groups_row),
+            ("Database", database_row),
             ("Use pHash", use_phashing_row),
             ("Combine grayscale and pHash", combine_grayscale_and_phash_row),
         ],
@@ -1586,6 +1587,19 @@ fn ignored_groups_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context)
         crate::app::ignored_groups_section(ui, entries, lang)
     };
     app.handle_ignored_groups_command(command);
+    false
+}
+
+/// Opens (or closes) the cache database viewer. Its rows load when it opens,
+/// then reload after every operation applied from the viewer.
+fn database_row(ui: &mut egui::Ui, app: &mut GuiApp, _ctx: &egui::Context) -> bool {
+    let lang = app.settings.language;
+    if ui.button(tr(lang, "Database")).clicked() {
+        app.db_viewer_open = !app.db_viewer_open;
+        if app.db_viewer_open {
+            app.refresh_db_rows();
+        }
+    }
     false
 }
 

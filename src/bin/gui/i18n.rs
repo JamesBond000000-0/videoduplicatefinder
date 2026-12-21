@@ -268,6 +268,23 @@ pub const KEYS: &[&str] = &[
     "No ignored groups.",
     "Clear all",
     "Prune missing",
+    // Database viewer.
+    "Database",
+    "Editing the cache does not move files on disk.",
+    "Filter paths",
+    "Refresh",
+    "Relink to:",
+    "New path",
+    "Delete",
+    "Relink to {}",
+    "No cached files.",
+    "Already in the cache: {}",
+    "Enter the new path first.",
+    "Relinked {} to {}",
+    "Removed {} from the cache",
+    "Pruned {} missing file(s)",
+    "Cannot read the cache database: {}",
+    "Cannot update the cache database: {}",
     "Use pHash",
     "Combine grayscale and pHash",
     "(set by Profile)",
@@ -709,6 +726,29 @@ pub fn tr(lang: Lang, english: &'static str) -> &'static str {
             "No ignored groups." => "無視したグループはありません。",
             "Clear all" => "すべてクリア",
             "Prune missing" => "見つからない項目を削除",
+            // Database viewer.
+            "Database" => "データベース",
+            "Editing the cache does not move files on disk." => {
+                "キャッシュを編集してもディスク上のファイルは移動しません。"
+            }
+            "Filter paths" => "パスを絞り込む",
+            "Refresh" => "更新",
+            "Relink to:" => "再リンク先:",
+            "New path" => "新しいパス",
+            "Delete" => "削除",
+            "Relink to {}" => "{} に再リンク",
+            "No cached files." => "キャッシュされたファイルはありません。",
+            "Already in the cache: {}" => "既にキャッシュにあります: {}",
+            "Enter the new path first." => "先に新しいパスを入力してください。",
+            "Relinked {} to {}" => "{} を {} に再リンクしました",
+            "Removed {} from the cache" => "{} をキャッシュから削除しました",
+            "Pruned {} missing file(s)" => "見つからないファイルを {} 個削除しました",
+            "Cannot read the cache database: {}" => {
+                "キャッシュデータベースを読み込めません: {}"
+            }
+            "Cannot update the cache database: {}" => {
+                "キャッシュデータベースを更新できません: {}"
+            }
             "Use pHash" => "pHash を使用",
             "Combine grayscale and pHash" => "グレースケールと pHash を併用",
             "(set by Profile)" => "(プロファイルで設定)",

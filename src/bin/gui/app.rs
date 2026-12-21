@@ -15,7 +15,7 @@ use crate::i18n::{fill, tr};
 use crate::results_view::{next_group_index, SortColumn};
 use crate::state::SelectionUndoStack;
 use videoduplicate::actions::{self, ActionPlan, FileAction};
-use videoduplicate::cache::Cache;
+use videoduplicate::cache::{Cache, CachedFile};
 use videoduplicate::config::{Config, FingerprintKind, FolderState, FolderStateEntry};
 use videoduplicate::group::filter_ignored_groups;
 use videoduplicate::pdq_scan::{compare_pdq_entries_with, scan_pdq_collect_with_control};
@@ -346,6 +346,98 @@ pub(crate) fn ignored_groups_section(
                 command = IgnoredGroupsCommand::Prune;
             }
         });
+    });
+    command
+}
+
+/// What the database viewer asked for this frame; the caller applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbViewerCommand {
+    None,
+    Refresh,
+    Delete(usize),
+    Relink(usize),
+    PruneMissing,
+}
+
+/// egui temporary-data key holding the UI language for sections that take no
+/// language argument (the database viewer's signature is fixed by its brief).
+const DB_VIEWER_LANG_ID: &str = "db_viewer_lang";
+
+/// Stores the current UI language where [`db_viewer_section`] reads it.
+fn set_db_viewer_lang(ctx: &egui::Context, lang: Lang) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(DB_VIEWER_LANG_ID), lang));
+}
+
+fn db_viewer_lang(ui: &egui::Ui) -> Lang {
+    ui.ctx()
+        .data(|data| data.get_temp::<Lang>(egui::Id::unique(DB_VIEWER_LANG_ID)))
+        .unwrap_or(Lang::English)
+}
+
+/// The cache database viewer: a path filter, refresh/prune actions, one row
+/// per cached file and per-row delete/relink buttons. It has no side effects;
+/// the caller applies the returned command to the cache.
+pub fn db_viewer_section(
+    ui: &mut egui::Ui,
+    rows: &[CachedFile],
+    search: &mut String,
+    edit_path: &mut String,
+) -> DbViewerCommand {
+    let lang = db_viewer_lang(ui);
+    let mut command = DbViewerCommand::None;
+    ui.vertical(|ui| {
+        ui.weak(tr(lang, "Editing the cache does not move files on disk."));
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(search)
+                        .hint_text(tr(lang, "Filter paths"))
+                        .desired_width(240.0),
+                )
+                .changed()
+            {
+                command = DbViewerCommand::Refresh;
+            }
+            if ui.button(tr(lang, "Refresh")).clicked() {
+                command = DbViewerCommand::Refresh;
+            }
+            if ui.button(tr(lang, "Prune missing")).clicked() {
+                command = DbViewerCommand::PruneMissing;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(tr(lang, "Relink to:"));
+            ui.add(
+                egui::TextEdit::singleline(edit_path)
+                    .hint_text(tr(lang, "New path"))
+                    .desired_width(360.0),
+            );
+        });
+        ui.separator();
+        if rows.is_empty() {
+            ui.weak(tr(lang, "No cached files."));
+        }
+        egui::ScrollArea::vertical()
+            .max_height(360.0)
+            .show(ui, |ui| {
+                for (index, row) in rows.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.monospace(&row.path);
+                        ui.weak(human_size(row.size));
+                        ui.weak(format_timestamp(row.mtime));
+                        if ui.button(tr(lang, "Delete")).clicked() {
+                            command = DbViewerCommand::Delete(index);
+                        }
+                        if ui
+                            .button(fill(tr(lang, "Relink to {}"), &[edit_path]))
+                            .clicked()
+                        {
+                            command = DbViewerCommand::Relink(index);
+                        }
+                    });
+                }
+            });
     });
     command
 }
@@ -927,6 +1019,16 @@ pub struct GuiApp {
     /// Ignored-group entries shown by the settings manager; `None` until the
     /// section is first drawn, then reloaded after every command.
     pub(crate) ignored_groups_view: Option<Vec<Vec<String>>>,
+    /// Whether the cache database viewer window is open.
+    pub(crate) db_viewer_open: bool,
+    /// Rows shown by the database viewer, reloaded from the cache.
+    pub(crate) db_rows: Vec<CachedFile>,
+    /// Path filter of the database viewer.
+    pub(crate) db_search: String,
+    /// Destination path typed into the database viewer's relink field.
+    pub(crate) db_edit_path: String,
+    /// Outcome of the last database viewer operation.
+    pub(crate) db_status: String,
     /// Draft name typed into the toolbar's preset row.
     preset_name: String,
 }
@@ -1179,6 +1281,11 @@ impl GuiApp {
             compare_pinned: false,
             compare_pinned_group: None,
             ignored_groups_view: None,
+            db_viewer_open: false,
+            db_rows: Vec::new(),
+            db_search: String::new(),
+            db_edit_path: String::new(),
+            db_status: String::new(),
             preset_name: String::new(),
         }
     }
@@ -2224,6 +2331,152 @@ impl GuiApp {
         }
     }
 
+    /// Reloads the viewer rows from the cache, filtered by `db_search`.
+    fn reload_db_rows(&mut self) -> rusqlite::Result<()> {
+        let cache = Cache::open(&self.db)?;
+        self.db_rows = if self.db_search.trim().is_empty() {
+            cache.list_files(None)?
+        } else {
+            cache.search_files(&self.db_search)?
+        };
+        Ok(())
+    }
+
+    /// Reloads the database viewer rows from the cache: the search text
+    /// filters by path, an empty search lists every cached file.
+    pub(crate) fn refresh_db_rows(&mut self) {
+        let lang = self.settings.language;
+        match self.reload_db_rows() {
+            Ok(()) => {
+                self.db_status = count_noun(self.db_rows.len(), tr(lang, "file"), tr(lang, "files"))
+            }
+            Err(err) => self.db_read_error(err),
+        }
+    }
+
+    /// Shows a cache read error in the database viewer's status line.
+    fn db_read_error(&mut self, err: rusqlite::Error) {
+        let lang = self.settings.language;
+        self.db_rows.clear();
+        self.db_status = fill(
+            tr(lang, "Cannot read the cache database: {}"),
+            &[&err.to_string()],
+        );
+    }
+
+    /// Applies one database viewer command to the cache, then reloads the
+    /// rows so indices always refer to what is shown.
+    pub(crate) fn handle_db_viewer_command(&mut self, command: DbViewerCommand) {
+        let lang = self.settings.language;
+        match command {
+            DbViewerCommand::None => return,
+            DbViewerCommand::Refresh => {
+                self.refresh_db_rows();
+                return;
+            }
+            DbViewerCommand::PruneMissing => {
+                match Cache::open(&self.db).and_then(|cache| cache.prune_missing()) {
+                    Ok(removed) => {
+                        self.db_status = fill(
+                            tr(lang, "Pruned {} missing file(s)"),
+                            &[&removed.to_string()],
+                        )
+                    }
+                    Err(err) => self.db_error(err),
+                }
+            }
+            DbViewerCommand::Delete(index) => {
+                let Some(path) = self.db_rows.get(index).map(|row| row.path.clone()) else {
+                    return;
+                };
+                match Cache::open(&self.db).and_then(|cache| cache.delete_file(&path)) {
+                    Ok(()) => {
+                        self.db_status = fill(tr(lang, "Removed {} from the cache"), &[&path])
+                    }
+                    Err(err) => self.db_error(err),
+                }
+            }
+            DbViewerCommand::Relink(index) => {
+                let Some(old) = self.db_rows.get(index).map(|row| row.path.clone()) else {
+                    return;
+                };
+                let new = self.db_edit_path.trim().to_string();
+                if new.is_empty() {
+                    self.db_status = tr(lang, "Enter the new path first.").to_string();
+                    return;
+                }
+                match Cache::open(&self.db) {
+                    Ok(mut cache) => {
+                        // Paths compare case-insensitively on Windows, so a
+                        // differently-cased path is still the same cached file.
+                        let clash = cache.list_files(None).map(|rows| {
+                            rows.iter()
+                                .any(|other| other.path.eq_ignore_ascii_case(&new))
+                        });
+                        match clash {
+                            Ok(true) => {
+                                self.db_status = fill(tr(lang, "Already in the cache: {}"), &[&new])
+                            }
+                            Ok(false) => match cache.relink(&old, &new) {
+                                Ok(()) => {
+                                    self.db_status =
+                                        fill(tr(lang, "Relinked {} to {}"), &[&old, &new])
+                                }
+                                Err(err) => self.db_error(err),
+                            },
+                            Err(err) => self.db_error(err),
+                        }
+                    }
+                    Err(err) => self.db_error(err),
+                }
+            }
+        }
+        // The list may have changed: reload it, but keep the operation's
+        // message unless the reload itself fails.
+        if let Err(err) = self.reload_db_rows() {
+            self.db_read_error(err);
+        }
+    }
+
+    /// Shows a cache error in the database viewer's status line.
+    fn db_error(&mut self, err: rusqlite::Error) {
+        let lang = self.settings.language;
+        self.db_status = fill(
+            tr(lang, "Cannot update the cache database: {}"),
+            &[&err.to_string()],
+        );
+    }
+
+    /// Draws the cache database viewer window when it is open, applying the
+    /// command its section returned.
+    fn show_db_viewer_window(&mut self) {
+        if !self.db_viewer_open {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let lang = self.settings.language;
+        let mut open = self.db_viewer_open;
+        let mut command = DbViewerCommand::None;
+        egui::Window::new(tr(lang, "Database"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(780.0)
+            .show(&ctx, |ui| {
+                command = db_viewer_section(
+                    ui,
+                    &self.db_rows,
+                    &mut self.db_search,
+                    &mut self.db_edit_path,
+                );
+                if !self.db_status.is_empty() {
+                    ui.separator();
+                    ui.label(&self.db_status);
+                }
+            });
+        self.db_viewer_open = open;
+        self.handle_db_viewer_command(command);
+    }
+
     /// Reference folders hold master copies: a pair with both files inside
     /// them is never reported. They are saved with the other settings.
     fn reference_section(&mut self, ui: &mut egui::Ui) {
@@ -2587,6 +2840,8 @@ impl eframe::App for GuiApp {
         // back every frame so the checkbox always shows what is displayed.
         self.dark_mode = ui.ctx().theme() == egui::Theme::Dark;
         let lang = self.settings.language;
+        // Sections without a language argument (the database viewer) read it here.
+        set_db_viewer_lang(ui.ctx(), lang);
 
         ui.horizontal_wrapped(|ui| {
             ui.label(tr(lang, "Folder:"));
@@ -2952,6 +3207,7 @@ impl eframe::App for GuiApp {
         }
 
         self.show_settings_window();
+        self.show_db_viewer_window();
         self.show_cleanup_window(ui.ctx());
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -3002,6 +3258,31 @@ mod tests {
             codec: None,
             fps: None,
             captured_millis: None,
+        }
+    }
+
+    /// A cache row, shaped like the helper in cache.rs tests.
+    fn file(path: &str, size: u64, mtime: i64, hash: Option<&str>) -> CachedFile {
+        CachedFile {
+            path: path.to_string(),
+            size,
+            mtime,
+            content_hash: hash.map(str::to_string),
+            duration: 10.0,
+            kind: EntryKind::Video,
+            flags: 0,
+            audio_fingerprint: None,
+            fp_algorithm: 0,
+            fp_version: 0,
+            thumbnail_count: 0,
+            width: None,
+            height: None,
+            bitrate: None,
+            codec: None,
+            fps: None,
+            captured_millis: None,
+            identity: None,
+            missing: false,
         }
     }
 
@@ -3585,6 +3866,73 @@ mod tests {
         harness.get_by_label("Prune missing").click();
         harness.step();
         assert_eq!(command.get(), IgnoredGroupsCommand::Prune);
+    }
+
+    #[test]
+    fn kittest_clicks_a_db_row_action() {
+        use egui_kittest::kittest::Queryable;
+
+        let rows = vec![file("C:/media/a.mp4", 10, 20, Some("h")), file("C:/media/b.mp4", 11, 21, None)];
+        let mut search = String::new();
+        let mut edit = String::from("C:/media/new.mp4");
+        let command = std::cell::Cell::new(DbViewerCommand::None);
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            command.set(db_viewer_section(ui, &rows, &mut search, &mut edit));
+        });
+        harness.step();
+        harness.get_all_by_label("Delete").next().unwrap().click();
+        harness.step();
+        assert_eq!(command.get(), DbViewerCommand::Delete(0));
+    }
+
+    #[test]
+    fn db_viewer_relink_validates_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.db");
+        {
+            let cache = Cache::open(&db).unwrap();
+            cache.upsert_file(&file("C:/media/a.mp4", 10, 20, Some("h"))).unwrap();
+            cache.upsert_file(&file("C:/media/b.mp4", 11, 21, None)).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = GuiApp::new_for_test(dir.path().to_path_buf(), db.clone(), &ctx);
+        app.refresh_db_rows();
+        assert_eq!(app.db_rows.len(), 2);
+
+        app.db_edit_path = "  ".into();
+        app.handle_db_viewer_command(DbViewerCommand::Relink(0));
+        assert!(app.db_status.contains("Enter the new path"), "{}", app.db_status);
+
+        // Windows paths compare case-insensitively: b is already cached.
+        app.db_edit_path = "c:/MEDIA/B.MP4".into();
+        app.handle_db_viewer_command(DbViewerCommand::Relink(0));
+        assert!(app.db_status.contains("Already in the cache"), "{}", app.db_status);
+        assert!(Cache::open(&db).unwrap().get_file("C:/media/a.mp4").unwrap().is_some());
+
+        app.db_edit_path = "C:/media/new.mp4".into();
+        app.handle_db_viewer_command(DbViewerCommand::Relink(0));
+        let cache = Cache::open(&db).unwrap();
+        assert!(cache.get_file("C:/media/a.mp4").unwrap().is_none());
+        assert!(cache.get_file("C:/media/new.mp4").unwrap().is_some());
+    }
+
+    #[test]
+    fn db_viewer_prunes_missing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.db");
+        Cache::open(&db)
+            .unwrap()
+            .upsert_file(&file("C:/media/gone.mp4", 10, 20, None))
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = GuiApp::new_for_test(dir.path().to_path_buf(), db, &ctx);
+        app.refresh_db_rows();
+        assert_eq!(app.db_rows.len(), 1);
+
+        app.handle_db_viewer_command(DbViewerCommand::PruneMissing);
+
+        assert!(app.db_rows.is_empty());
+        assert!(app.db_status.contains('1'), "{}", app.db_status);
     }
 
     #[test]
