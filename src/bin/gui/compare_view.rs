@@ -104,6 +104,20 @@ fn mode_label(lang: Lang, mode: CompareMode) -> &'static str {
     )
 }
 
+/// Pin state after the window draws `group`: a pin that belongs to another
+/// group is dropped so it never leaks into a different group's previews.
+fn pinned_in_group(
+    pinned: bool,
+    pinned_group: Option<usize>,
+    group: usize,
+) -> (bool, Option<usize>) {
+    if pinned_group == Some(group) {
+        (pinned, pinned_group)
+    } else {
+        (false, Some(group))
+    }
+}
+
 /// Expands RGB24 into the RGBA layout egui textures use.
 fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
     let (pixels, _) = rgb.as_chunks::<3>();
@@ -195,6 +209,12 @@ pub fn compare_window(app: &mut GuiApp, ui: &mut egui::Ui, group_index: usize) {
         return;
     };
     let mut open = true;
+    // A pin belongs to the group it was set in: never show it on another.
+    (app.compare_pinned, app.compare_pinned_group) = pinned_in_group(
+        app.compare_pinned,
+        app.compare_pinned_group,
+        group_index,
+    );
     egui::Window::new(fill(
         tr(lang, "Compare group {}"),
         &[&(group_index + 1).to_string()],
@@ -369,7 +389,7 @@ fn swipe_view(app: &mut GuiApp, ui: &mut egui::Ui, lang: Lang, paths: &[PathBuf]
     let (Some(base), Some(other)) = (paths.first(), paths.get(1)) else {
         return;
     };
-    ui.small(format!("{} vs {}", file_label(base), file_label(other)));
+    ui.small(format!("{} / {}", file_label(base), file_label(other)));
     app.ensure_thumbnail(base);
     app.ensure_thumbnail(other);
     let (rect, response) = ui.allocate_exact_size(PREVIEW_SIZE, egui::Sense::click());
@@ -462,5 +482,12 @@ mod tests {
         let (left, right) = swipe_rects(full, 2.0);
         assert_eq!(left.width(), 100.0);
         assert_eq!(right.width(), 0.0);
+    }
+
+    #[test]
+    fn a_pin_does_not_leak_into_another_group() {
+        assert_eq!(pinned_in_group(true, Some(3), 3), (true, Some(3)));
+        assert_eq!(pinned_in_group(true, Some(3), 4), (false, Some(4)));
+        assert_eq!(pinned_in_group(false, None, 1), (false, Some(1)));
     }
 }

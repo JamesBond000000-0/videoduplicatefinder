@@ -918,6 +918,8 @@ pub struct GuiApp {
     pub(crate) compare_swipe: f32,
     /// Keeps the diff overlay on without hovering.
     pub(crate) compare_pinned: bool,
+    /// Group the pin belongs to; the pin is cleared when another group is drawn.
+    pub(crate) compare_pinned_group: Option<usize>,
     /// Ignored-group entries shown by the settings manager; `None` until the
     /// section is first drawn, then reloaded after every command.
     pub(crate) ignored_groups_view: Option<Vec<Vec<String>>>,
@@ -1085,6 +1087,7 @@ impl GuiApp {
             compare_focus: 0,
             compare_swipe: 0.5,
             compare_pinned: false,
+            compare_pinned_group: None,
             ignored_groups_view: None,
             preset_name: String::new(),
         }
