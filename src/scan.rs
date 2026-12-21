@@ -12,7 +12,7 @@ use crate::audio::fingerprint_from_pcm;
 use crate::cache::{decide, Cache, CacheDecision, CachedFile, CachedSample};
 use crate::compare::{compare_with_confirmation, derived_hash_words, duration_matches, SampleSet};
 use crate::config::{Config, FingerprintKind, FolderState};
-use crate::fingerprint::{phash, sample_positions, sample_timestamp, verify_gray_scale};
+use crate::fingerprint::{phash, sample_positions_in_range, sample_timestamp, verify_gray_scale};
 use crate::group::{connected_components, daisy_chain_split};
 use crate::partial::{
     assign_partial_clip_groups, is_silent_fingerprint, sliding_window_compare,
@@ -1287,7 +1287,11 @@ pub fn scan_roots_with_control(
     control: &ScanControl<'_>,
 ) -> anyhow::Result<ScanOutcome> {
     let mut outcome = ScanOutcome::default();
-    let positions = sample_positions(config.thumbnail_count);
+    let positions = sample_positions_in_range(
+        config.thumbnail_count,
+        config.sample_position_start,
+        config.sample_position_end,
+    );
 
     let walk = walk_roots(roots, config);
     outcome.errors.extend(walk.skipped);
@@ -1495,7 +1499,11 @@ pub fn compare_entries_with_ai(
     pair_allowed: impl Fn(&Path, &Path) -> bool,
     ai: Option<&AiEmbeddings>,
 ) -> Vec<NearDuplicateGroup> {
-    let expected = sample_positions(config.thumbnail_count).len();
+    let expected = sample_positions_in_range(
+        config.thumbnail_count,
+        config.sample_position_start,
+        config.sample_position_end,
+    ).len();
     let usable: Vec<&ScannedEntry> = entries
         .iter()
         .filter(|entry| !entry.too_dark)
@@ -1687,7 +1695,11 @@ struct DbCandidate {
 /// Reads every untombstoned cache row whose samples still match the current
 /// pipeline, rebuilding the entry the scan would have produced.
 fn db_candidates(cache: &Cache, config: &Config) -> rusqlite::Result<(Vec<DbCandidate>, usize)> {
-    let positions = sample_positions(config.thumbnail_count);
+    let positions = sample_positions_in_range(
+        config.thumbnail_count,
+        config.sample_position_start,
+        config.sample_position_end,
+    );
     let mut candidates = Vec::new();
     let mut skipped_incompatible = 0usize;
     for file in cache.list_files(None)? {
@@ -1932,7 +1944,11 @@ pub fn embed_ai_frames_with_control(
     embedder: &mut crate::ai_onnx::OnnxEmbedder,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<(AiEmbeddings, Vec<(PathBuf, String)>)> {
-    let positions = sample_positions(config.thumbnail_count);
+    let positions = sample_positions_in_range(
+        config.thumbnail_count,
+        config.sample_position_start,
+        config.sample_position_end,
+    );
     let size = embedder.input_side();
     let model_id = embedder.model_id().to_string();
     let mut embeddings = AiEmbeddings::new();

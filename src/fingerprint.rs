@@ -16,11 +16,21 @@ pub const BRIGHTNESS_SCALE_PER_PIXEL: f32 = 256.0;
 /// video: evenly spaced, never the very first or last frame. Accumulated in f32
 /// exactly like VDF, because the values key the cached gray frames.
 pub fn sample_positions(thumbnail_count: usize) -> Vec<f32> {
+    sample_positions_in_range(thumbnail_count, 0.0, 1.0)
+}
+
+/// Like [`sample_positions`], but squashed into the relative range `start..end`
+/// of the video (both clamped to 0..1, swapped when `start > end`). Positions
+/// key the cache, so a different range naturally resamples.
+pub fn sample_positions_in_range(thumbnail_count: usize, start: f32, end: f32) -> Vec<f32> {
+    let (start, end) = if start <= end { (start, end) } else { (end, start) };
+    let start = start.clamp(0.0, 1.0);
+    let end = end.clamp(0.0, 1.0);
     let mut positions = Vec::with_capacity(thumbnail_count);
     let mut position_counter = 0f32;
     for _ in 0..thumbnail_count {
         position_counter += 1.0f32 / (thumbnail_count + 1) as f32;
-        positions.push(position_counter);
+        positions.push(start + position_counter * (end - start));
     }
     positions
 }
@@ -636,6 +646,15 @@ mod tests {
             assert_eq!(*position, expected, "position {i} differs from f32 accumulation");
         }
         assert!(positions[0] > 0.0 && positions[49] < 1.0);
+    }
+
+    #[test]
+    fn sample_range_maps_positions_and_defaults_to_the_whole_video() {
+        assert_eq!(sample_positions_in_range(2, 0.0, 1.0), sample_positions(2));
+        let middle = sample_positions_in_range(2, 0.25, 0.75);
+        assert!((middle[0] - (0.25 + (1.0 / 3.0) * 0.5)).abs() < 1e-6);
+        assert!((middle[1] - (0.25 + (2.0 / 3.0) * 0.5)).abs() < 1e-6);
+        assert!(sample_positions_in_range(2, 0.6, 0.6).iter().all(|p| (*p - 0.6).abs() < 1e-6));
     }
 
     #[test]

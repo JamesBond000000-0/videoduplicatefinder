@@ -132,6 +132,10 @@ impl Default for AiModelSpec {
 #[serde(default)]
 pub struct Config {
     pub thumbnail_count: usize,
+    /// First relative position sampled per video (0..1, default 0).
+    pub sample_position_start: f32,
+    /// Last relative position sampled per video (0..1, default 1).
+    pub sample_position_end: f32,
     /// Similarity threshold in percent (VDF `Percent`, default 96).
     pub percent: f32,
     /// Quorum of sampled positions that must pass in pHash mode (default 0.6).
@@ -307,6 +311,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             thumbnail_count: 1,
+            sample_position_start: 0.0,
+            sample_position_end: 1.0,
             percent: 96.0,
             phash_required_matching_sample_ratio: 0.6,
             use_phashing: false,

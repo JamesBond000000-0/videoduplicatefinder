@@ -393,6 +393,8 @@ fn usage() -> ! {
            --db <path>        cache database (default: videoduplicate.db)\n\
            --percent <n>      similarity threshold (default: 96; music: tag threshold, default 85)\n\
            --thumbnails <n>   samples per video (default: 1)\n\
+           --sample-start <0..1>  first relative position sampled per video (default: 0)\n\
+           --sample-end <0..1>    last relative position sampled per video (default: 1)\n\
            --phash            compare by perceptual hash instead of grayscale\n\
            --combined         accept grayscale OR perceptual hash matches\n\
            --scale-filter <name>  downscale filter for grayscale comparison: box, nearest or triangle (default: box)\n\
@@ -535,6 +537,18 @@ fn main() -> ExitCode {
             }
             "--thumbnails" => {
                 config.thumbnail_count = args
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or_else(|| usage())
+            }
+            "--sample-start" => {
+                config.sample_position_start = args
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or_else(|| usage())
+            }
+            "--sample-end" => {
+                config.sample_position_end = args
                     .next()
                     .and_then(|value| value.parse().ok())
                     .unwrap_or_else(|| usage())

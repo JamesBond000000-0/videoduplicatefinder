@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use crate::cache::{decide, Cache, CacheDecision, CachedFile, PdqFileState};
 use crate::compare::duration_matches;
 use crate::config::Config;
-use crate::fingerprint::{rotate_gray, sample_positions, sample_timestamp};
+use crate::fingerprint::{rotate_gray, sample_positions_in_range, sample_timestamp};
 use crate::group::{connected_components, daisy_chain_split};
 use crate::pdq::{pdq_hash, PdqHash};
 use crate::probe::EntryKind;
@@ -115,7 +115,11 @@ pub fn scan_pdq_collect_with_control(
     source: &dyn FrameSource,
     control: &ScanControl<'_>,
 ) -> anyhow::Result<PdqOutcome> {
-    let positions = sample_positions(config.thumbnail_count);
+    let positions = sample_positions_in_range(
+        config.thumbnail_count,
+        config.sample_position_start,
+        config.sample_position_end,
+    );
     let expected: Vec<f64> = positions.iter().map(|&p| p as f64).collect();
     let rotations_enabled = config.compare_rotated;
     let mut outcome = PdqOutcome::default();
