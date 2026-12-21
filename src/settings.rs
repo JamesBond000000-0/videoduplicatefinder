@@ -45,6 +45,20 @@ impl Default for ColumnVisibility {
     }
 }
 
+/// Layout of the comparison window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompareMode {
+    /// One column per member, wrapped side by side.
+    #[default]
+    SideBySide,
+    /// One member at a time, with previous/next buttons.
+    Single,
+    /// The first member under the second, split by a slider.
+    Swipe,
+    /// One member per row.
+    Stacked,
+}
+
 /// User filter applied to the results list.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -147,6 +161,10 @@ pub struct GuiSettings {
     pub dupes_only: bool,
     pub thumbnail_position_percent: f32,
     pub thumbnail_cache_limit: usize,
+    /// Layout of the comparison window.
+    pub compare_mode: CompareMode,
+    /// Diff amplification; clamped to 1..=16 where it is applied.
+    pub diff_amplify: u8,
     /// Keeper strategy picked in the toolbar; `None` until the user picks one.
     pub keep_strategy: Option<KeepStrategy>,
     /// Re-apply the keeper strategy after every scan.
@@ -183,6 +201,8 @@ impl Default for GuiSettings {
             dupes_only: false,
             thumbnail_position_percent: 0.0,
             thumbnail_cache_limit: 256,
+            compare_mode: CompareMode::SideBySide,
+            diff_amplify: 4,
             keep_strategy: None,
             auto_apply_keep: false,
             selection_presets: Vec::new(),
@@ -592,6 +612,25 @@ mod tests {
             None
         );
         assert!(!path.with_extension("json.bak").exists());
+    }
+
+    #[test]
+    fn compare_mode_and_diff_amplify_roundtrip() {
+        assert_eq!(GuiSettings::default().compare_mode, CompareMode::SideBySide);
+        assert_eq!(GuiSettings::default().diff_amplify, 4);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            compare_mode: CompareMode::Swipe,
+            diff_amplify: 9,
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.compare_mode, CompareMode::Swipe);
+        assert_eq!(loaded.settings.diff_amplify, 9);
+        assert_eq!(loaded.settings, settings);
     }
 
     #[test]

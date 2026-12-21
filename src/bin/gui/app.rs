@@ -912,6 +912,12 @@ pub struct GuiApp {
     /// Per-member pan in UV units, clamped by `clamp_pan`.
     pub(crate) compare_pan: HashMap<PathBuf, egui::Vec2>,
     pub(crate) compare_show_diff: bool,
+    /// Member index shown by Single compare mode.
+    pub(crate) compare_focus: usize,
+    /// Swipe split position (0..=1) in Swipe compare mode.
+    pub(crate) compare_swipe: f32,
+    /// Keeps the diff overlay on without hovering.
+    pub(crate) compare_pinned: bool,
     /// Ignored-group entries shown by the settings manager; `None` until the
     /// section is first drawn, then reloaded after every command.
     pub(crate) ignored_groups_view: Option<Vec<Vec<String>>>,
@@ -1076,6 +1082,9 @@ impl GuiApp {
             compare_zoom: 1.0,
             compare_pan: HashMap::new(),
             compare_show_diff: false,
+            compare_focus: 0,
+            compare_swipe: 0.5,
+            compare_pinned: false,
             ignored_groups_view: None,
             preset_name: String::new(),
         }
