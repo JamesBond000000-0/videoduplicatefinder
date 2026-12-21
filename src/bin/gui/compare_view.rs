@@ -91,6 +91,19 @@ pub fn swipe_rects(full: egui::Rect, fraction: f32) -> (egui::Rect, egui::Rect) 
     )
 }
 
+/// Splits the group members into rows of at most `columns` thumbnails; 0
+/// means every member goes in one row. Empty input gives no rows.
+pub fn member_rows(paths: &[PathBuf], columns: usize) -> Vec<Vec<PathBuf>> {
+    if columns == 0 {
+        return if paths.is_empty() {
+            Vec::new()
+        } else {
+            vec![paths.to_vec()]
+        };
+    }
+    paths.chunks(columns).map(<[PathBuf]>::to_vec).collect()
+}
+
 /// Menu text of a compare mode.
 fn mode_label(lang: Lang, mode: CompareMode) -> &'static str {
     tr(
@@ -258,6 +271,15 @@ pub fn compare_window(app: &mut GuiApp, ui: &mut egui::Ui, group_index: usize) {
                     }
                 }
             }
+            if app.settings.compare_mode == CompareMode::SideBySide {
+                ui.label(tr(lang, "Columns"));
+                if ui
+                    .add(egui::DragValue::new(&mut app.settings.compare_columns).range(0..=8))
+                    .changed()
+                {
+                    app.persist_settings();
+                }
+            }
             ui.label(tr(
                 lang,
                 "The diff is against the first file; hover a preview to peek.",
@@ -266,12 +288,14 @@ pub fn compare_window(app: &mut GuiApp, ui: &mut egui::Ui, group_index: usize) {
         let first = paths.first().cloned();
         match app.settings.compare_mode {
             CompareMode::SideBySide => {
-                ui.horizontal_wrapped(|ui| {
-                    for path in &paths {
-                        let is_first = first.as_deref() == Some(path.as_path());
-                        member_column(app, ui, path, first.as_deref(), is_first);
-                    }
-                });
+                for row in member_rows(&paths, app.settings.compare_columns) {
+                    ui.horizontal_wrapped(|ui| {
+                        for path in &row {
+                            let is_first = first.as_deref() == Some(path.as_path());
+                            member_column(app, ui, path, first.as_deref(), is_first);
+                        }
+                    });
+                }
             }
             CompareMode::Stacked => {
                 egui::ScrollArea::vertical()
@@ -482,6 +506,21 @@ mod tests {
         let (left, right) = swipe_rects(full, 2.0);
         assert_eq!(left.width(), 100.0);
         assert_eq!(right.width(), 0.0);
+    }
+
+    #[test]
+    fn member_rows_chunk_by_column_count() {
+        let paths: Vec<PathBuf> = ["a", "b", "c"].iter().map(PathBuf::from).collect();
+        assert_eq!(member_rows(&paths, 0), vec![paths.clone()]);
+        assert_eq!(
+            member_rows(&paths, 2),
+            vec![
+                vec![PathBuf::from("a"), PathBuf::from("b")],
+                vec![PathBuf::from("c")]
+            ]
+        );
+        assert!(member_rows(&[], 3).is_empty());
+        assert!(member_rows(&[], 0).is_empty());
     }
 
     #[test]
