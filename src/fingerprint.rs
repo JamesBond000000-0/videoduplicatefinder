@@ -21,7 +21,9 @@ pub fn sample_positions(thumbnail_count: usize) -> Vec<f32> {
 
 /// Like [`sample_positions`], but squashed into the relative range `start..end`
 /// of the video (both clamped to 0..1, swapped when `start > end`). Positions
-/// key the cache, so a different range naturally resamples.
+/// key the cache, so a different range naturally resamples. Consecutive equal
+/// positions are dropped: a degenerate or very narrow range would otherwise
+/// repeat a position and collide on the cache's (path, position) key.
 pub fn sample_positions_in_range(thumbnail_count: usize, start: f32, end: f32) -> Vec<f32> {
     let (start, end) = if start <= end { (start, end) } else { (end, start) };
     let start = start.clamp(0.0, 1.0);
@@ -32,6 +34,7 @@ pub fn sample_positions_in_range(thumbnail_count: usize, start: f32, end: f32) -
         position_counter += 1.0f32 / (thumbnail_count + 1) as f32;
         positions.push(start + position_counter * (end - start));
     }
+    positions.dedup();
     positions
 }
 
@@ -724,7 +727,8 @@ mod tests {
         let middle = sample_positions_in_range(2, 0.25, 0.75);
         assert!((middle[0] - (0.25 + (1.0 / 3.0) * 0.5)).abs() < 1e-6);
         assert!((middle[1] - (0.25 + (2.0 / 3.0) * 0.5)).abs() < 1e-6);
-        assert!(sample_positions_in_range(2, 0.6, 0.6).iter().all(|p| (*p - 0.6).abs() < 1e-6));
+        // A degenerate range repeats one position; it must be sampled once.
+        assert_eq!(sample_positions_in_range(2, 0.6, 0.6), vec![0.6f32]);
     }
 
     #[test]

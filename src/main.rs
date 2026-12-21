@@ -45,6 +45,17 @@ fn parse_u32_list(value: &str) -> Result<Vec<u32>, String> {
         .collect()
 }
 
+/// Comparison-grid sides the CLI accepts: the same 8/16/32 grid the GUI
+/// offers and [`Config::effective_comparison_side`] clamps to.
+fn parse_comparison_side(value: &str) -> Option<usize> {
+    match value {
+        "8" => Some(8),
+        "16" => Some(16),
+        "32" => Some(32),
+        _ => None,
+    }
+}
+
 /// Parses an action word: `quarantine`, `trash`, `delete`, `rename`,
 /// `move-to:<dir>` or `copy-to:<dir>`. `--action` and the `apply` subcommand
 /// share it.
@@ -398,6 +409,7 @@ fn usage() -> ! {
            --phash            compare by perceptual hash instead of grayscale\n\
            --combined         accept grayscale OR perceptual hash matches\n\
            --scale-filter <name>  downscale filter for grayscale comparison: box, nearest or triangle (default: box)\n\
+           --comparison-side <n>  side of the square grayscale comparison grid: 8, 16 or 32 (default: 32)\n\
            --crop-borders     crop uniform borders before the grayscale comparison\n\
            --no-images        skip image files\n\
            --partial          enable partial-clip detection (audio fingerprint)\n\
@@ -545,13 +557,15 @@ fn main() -> ExitCode {
             "--sample-start" => {
                 config.sample_position_start = args
                     .next()
-                    .and_then(|value| value.parse().ok())
+                    .and_then(|value| value.parse::<f32>().ok())
+                    .filter(|value| value.is_finite())
                     .unwrap_or_else(|| usage())
             }
             "--sample-end" => {
                 config.sample_position_end = args
                     .next()
-                    .and_then(|value| value.parse().ok())
+                    .and_then(|value| value.parse::<f32>().ok())
+                    .filter(|value| value.is_finite())
                     .unwrap_or_else(|| usage())
             }
             "--phash" => config.use_phashing = true,
@@ -567,6 +581,13 @@ fn main() -> ExitCode {
                         usage()
                     }
                 };
+            }
+            "--comparison-side" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                config.comparison_side = parse_comparison_side(&value).unwrap_or_else(|| {
+                    eprintln!("unsupported comparison side: {value} (use 8, 16 or 32)");
+                    usage()
+                });
             }
             "--crop-borders" => config.crop_borders = true,
             "--no-images" => config.include_images = false,
@@ -1950,6 +1971,15 @@ mod tests {
         assert_eq!(parse_u32_list(" 42 ,, 7 ").unwrap(), vec![42, 7]);
         assert_eq!(parse_u32_list("").unwrap(), Vec::<u32>::new());
         assert!(parse_u32_list("1000,x").is_err());
+    }
+
+    #[test]
+    fn comparison_sides_parse_only_the_supported_grid() {
+        assert_eq!(parse_comparison_side("8"), Some(8));
+        assert_eq!(parse_comparison_side("16"), Some(16));
+        assert_eq!(parse_comparison_side("32"), Some(32));
+        assert_eq!(parse_comparison_side("12"), None);
+        assert_eq!(parse_comparison_side("nope"), None);
     }
 
     #[test]

@@ -2186,6 +2186,29 @@ mod tests {
     }
 
     #[test]
+    fn degenerate_sample_range_still_scans() {
+        let (dir, mut cache) = temp_cache();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        write_file(&media.join("a.mp4"), b"video-a");
+
+        // start == end collapses every sample position onto one value; the
+        // scan must sample it once instead of colliding on the cache key.
+        let config = Config {
+            thumbnail_count: 2,
+            sample_position_start: 0.6,
+            sample_position_end: 0.6,
+            ..Config::default()
+        };
+        let source = FakeSource::new(128);
+        let outcome = scan(&media, &config, &mut cache, &source).unwrap();
+
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(outcome.entries[0].samples.len(), 1);
+    }
+
+    #[test]
     fn rescan_reuses_cache_without_calling_ffmpeg() {
         let (dir, mut cache) = temp_cache();
         let media = dir.path().join("media");
