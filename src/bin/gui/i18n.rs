@@ -341,6 +341,7 @@ pub const KEYS: &[&str] = &[
     // Compare window.
     "Compare group {}",
     "Zoom",
+    "Columns",
     "Show diff",
     "The diff is against the first file; hover a preview to peek.",
     "Preview failed",
@@ -786,6 +787,7 @@ pub fn tr(lang: Lang, english: &'static str) -> &'static str {
             // Compare window.
             "Compare group {}" => "グループ {} を比較",
             "Zoom" => "ズーム",
+            "Columns" => "列",
             "Show diff" => "差分を表示",
             "The diff is against the first file; hover a preview to peek." => {
                 "差分は最初のファイルとの比較です。プレビューにホバーすると確認できます。"
