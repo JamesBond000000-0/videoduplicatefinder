@@ -939,11 +939,12 @@ fn group_menu(
                 };
                 if let (Some(fa), Some(fb)) = (a.samples.first(), b.samples.first()) {
                     ui.monospace(format!(
-                        "pair {}-{}: gray diff {:.2}%, pHash hamming {}",
+                        "pair {}-{}: gray diff {:.2}%, MSE {:.0}, pHash hamming {}",
                         x + 1,
                         y + 1,
                         videoduplicate::fingerprint::percentage_difference(&fa.gray, &fb.gray)
                             * 100.0,
+                        videoduplicate::fingerprint::mean_squared_error(&fa.gray, &fb.gray),
                         (fa.phash ^ fb.phash).count_ones()
                     ));
                 }

@@ -85,6 +85,27 @@ pub fn percentage_difference_masked(
     diff as f32 / counter as f32 / BRIGHTNESS_SCALE_PER_PIXEL
 }
 
+/// Mean squared error between two gray frames, in squared pixel units. Same
+/// length assert convention as [`percentage_difference`].
+pub fn mean_squared_error(a: &[u8], b: &[u8]) -> f32 {
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "gray frame length mismatch: {} vs {} bytes",
+        a.len(),
+        b.len()
+    );
+    let sum: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| {
+            let diff = x.abs_diff(y) as u64;
+            diff * diff
+        })
+        .sum();
+    sum as f32 / a.len() as f32
+}
+
 /// False when at least `dark_percent`% of pixels are near-black (dark frame guard).
 pub fn verify_gray_scale(data: &[u8], dark_percent: f64) -> bool {
     let dark_pixels = data
@@ -675,6 +696,13 @@ mod tests {
         a[2] = 0xEF;
         b[2] = 0xEF;
         assert_eq!(percentage_difference_masked(&a, &b, true, true), 0.0);
+    }
+
+    #[test]
+    fn mean_squared_error_is_zero_for_equal_frames() {
+        assert_eq!(mean_squared_error(&[10, 20, 30], &[10, 20, 30]), 0.0);
+        assert_eq!(mean_squared_error(&[0, 255], &[255, 0]), 65025.0);
+        assert!((mean_squared_error(&[0, 10], &[10, 0]) - 100.0).abs() < 1e-6);
     }
 
     // ---- dark frame guard ----
