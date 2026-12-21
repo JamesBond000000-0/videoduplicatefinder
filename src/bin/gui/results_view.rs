@@ -16,11 +16,13 @@ use egui_extras::{Column as TableColumn, TableBuilder};
 
 use videoduplicate::scan::{NearDuplicateGroup, ScannedEntry};
 use videoduplicate::settings::{ColumnVisibility, ResultsFilter};
+use videoduplicate::text::Lang;
 
 use crate::app::{
     entries_by_path, format_bitrate, format_timestamp, human_size, resolve_keepers, GuiApp,
     LinkKind, LinkRequest,
 };
+use crate::i18n::{fill, tr};
 use crate::widgets;
 
 /// Green of the BEST badge, readable on both themes.
@@ -99,17 +101,17 @@ impl Column {
     ];
 
     /// Header text of the column.
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            Column::Path => "Path",
-            Column::Size => "Size",
-            Column::Duration => "Duration",
-            Column::Resolution => "Resolution",
-            Column::Codec => "Codec",
-            Column::Bitrate => "Bitrate",
-            Column::Fps => "FPS",
-            Column::Similarity => "Similarity",
-            Column::Modified => "Modified",
+            Column::Path => tr(lang, "Path"),
+            Column::Size => tr(lang, "Size"),
+            Column::Duration => tr(lang, "Duration"),
+            Column::Resolution => tr(lang, "Resolution"),
+            Column::Codec => tr(lang, "Codec"),
+            Column::Bitrate => tr(lang, "Bitrate"),
+            Column::Fps => tr(lang, "FPS"),
+            Column::Similarity => tr(lang, "Similarity"),
+            Column::Modified => tr(lang, "Modified"),
         }
     }
 
@@ -407,15 +409,20 @@ fn build_rows(app: &GuiApp, entries_by_path: &HashMap<&Path, &ScannedEntry>) -> 
 
 /// Draws the duplicates section: column toolbar and results table.
 pub fn results_section(app: &mut GuiApp, ui: &mut egui::Ui) {
-    egui::CollapsingHeader::new(format!("Duplicates ({})", app.groups.len()))
-        .default_open(true)
-        .show(ui, |ui| results_body(app, ui));
+    let lang = app.settings.language;
+    egui::CollapsingHeader::new(fill(
+        tr(lang, "Duplicates ({})"),
+        &[&app.groups.len().to_string()],
+    ))
+    .default_open(true)
+    .show(ui, |ui| results_body(app, ui));
 }
 
 fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     if app.groups.is_empty() && !app.scanning {
-        ui.label("No near-duplicates found.");
-        ui.label("Try another folder, or enable Partial clips.");
+        ui.label(tr(lang, "No near-duplicates found."));
+        ui.label(tr(lang, "Try another folder, or enable Partial clips."));
     }
 
     column_toolbar(app, ui);
@@ -447,9 +454,9 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
     rows = visible_rows(rows, app.settings.dupes_only, app.keeper_memo.effective());
     if rows.is_empty() {
         if app.settings.dupes_only {
-            ui.label("No duplicates to show.");
+            ui.label(tr(lang, "No duplicates to show."));
         } else {
-            ui.label("No files match the filter.");
+            ui.label(tr(lang, "No files match the filter."));
         }
         return;
     }
@@ -507,10 +514,17 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
         .header(TABLE_HEADER_HEIGHT, |mut header| {
             header.col(|_ui| {});
             header.col(|ui| {
-                ui.small("Keep");
+                ui.small(tr(lang, "Keep"));
             });
             header.col(|ui| {
-                if sort_header(ui, "Group", SortColumn::Group, active_sort, descending) {
+                if sort_header(
+                    ui,
+                    lang,
+                    tr(lang, "Group"),
+                    SortColumn::Group,
+                    active_sort,
+                    descending,
+                ) {
                     sort_click = Some(SortColumn::Group);
                 }
             });
@@ -520,12 +534,19 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
                 }
                 header.col(|ui| match column.sort_column() {
                     Some(sort) => {
-                        if sort_header(ui, column.label(), sort, active_sort, descending) {
+                        if sort_header(
+                            ui,
+                            lang,
+                            column.label(lang),
+                            sort,
+                            active_sort,
+                            descending,
+                        ) {
                             sort_click = Some(sort);
                         }
                     }
                     None => {
-                        ui.small(column.label());
+                        ui.small(column.label(lang));
                     }
                 });
             }
@@ -560,30 +581,37 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
                 row.col(|ui| {
                     if ui
                         .radio(is_keeper, "")
-                        .on_hover_text("Keep this copy; never move it")
+                        .on_hover_text(tr(lang, "Keep this copy; never move it"))
                         .clicked()
                     {
                         keeper_picks.push((data.group_index, data.path.clone()));
                     }
                     if is_keeper {
-                        ui.small("KEEP");
+                        ui.small(tr(lang, "KEEP"));
                     }
                     if is_best {
                         ui.label(
-                            egui::RichText::new("BEST")
+                            egui::RichText::new(tr(lang, "BEST"))
                                 .small()
                                 .strong()
                                 .color(BEST_COLOR),
                         )
-                        .on_hover_text("Best quality with the current quality order");
+                        .on_hover_text(tr(
+                            lang,
+                            "Best quality with the current quality order",
+                        ));
                     }
                 });
                 row.col(|ui| {
-                    ui.small(format!("Group {}", data.group_index + 1));
+                    ui.small(fill(
+                        tr(lang, "Group {}"),
+                        &[&(data.group_index + 1).to_string()],
+                    ));
                     ui.small(format!("· {:.2}%", f64::from(data.similarity) * 100.0));
                     if first_of_group {
                         group_menu(
                             ui,
+                            lang,
                             data.group_index,
                             groups,
                             &entries_by_path,
@@ -602,7 +630,10 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
                         match column {
                             Column::Path => {
                                 let alias_note = aliases.get(&data.path).map(|paths| {
-                                    format!("{} hardlink alias(es)", paths.len())
+                                    fill(
+                                        tr(lang, "{} hardlink alias(es)"),
+                                        &[&paths.len().to_string()],
+                                    )
                                 });
                                 widgets::path_label(ui, &data.path, alias_note.as_deref());
                             }
@@ -722,29 +753,33 @@ fn handle_shortcuts(app: &mut GuiApp, ctx: &egui::Context) -> bool {
 /// Toolbar above the table: the column menu, plus the delta and dupes-only
 /// toggles. Everything is saved with the settings when it changes.
 fn column_toolbar(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     let mut columns = app.settings.columns.clone();
     let mut compact = app.settings.compact_rows;
     let mut show_delta = app.settings.show_delta;
     let mut dupes_only = app.settings.dupes_only;
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.menu_button("⚙ Columns", |ui| {
+        ui.menu_button(tr(lang, "⚙ Columns"), |ui| {
             ui.set_min_width(180.0);
             for column in Column::ALL {
                 changed |= ui
-                    .checkbox(column.flag(&mut columns), column.label())
+                    .checkbox(column.flag(&mut columns), column.label(lang))
                     .changed();
             }
             ui.separator();
-            changed |= ui.checkbox(&mut compact, "Compact rows").changed();
+            changed |= ui.checkbox(&mut compact, tr(lang, "Compact rows")).changed();
         });
         changed |= ui
-            .checkbox(&mut show_delta, "Show delta")
-            .on_hover_text("Show the difference to the keeper next to each value")
+            .checkbox(&mut show_delta, tr(lang, "Show delta"))
+            .on_hover_text(tr(
+                lang,
+                "Show the difference to the keeper next to each value",
+            ))
             .changed();
         changed |= ui
-            .checkbox(&mut dupes_only, "Dupes only")
-            .on_hover_text("Hide each group's keeper row")
+            .checkbox(&mut dupes_only, tr(lang, "Dupes only"))
+            .on_hover_text(tr(lang, "Hide each group's keeper row"))
             .changed();
     });
     if changed {
@@ -759,16 +794,17 @@ fn column_toolbar(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Filter row above the table: path terms and size bounds. The filter is
 /// applied while building the rows and saved with the settings.
 fn filter_bar(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label("Filter:");
-        changed |= term_list(ui, "Contains", &mut app.settings.filter.path_contains);
-        changed |= term_list(ui, "Not", &mut app.settings.filter.path_not_contains);
-        changed |= size_bound(ui, "Min", &mut app.settings.filter.min_size);
-        changed |= size_bound(ui, "Max", &mut app.settings.filter.max_size);
+        ui.label(tr(lang, "Filter:"));
+        changed |= term_list(ui, lang, "Contains", &mut app.settings.filter.path_contains);
+        changed |= term_list(ui, lang, "Not", &mut app.settings.filter.path_not_contains);
+        changed |= size_bound(ui, lang, "Min", &mut app.settings.filter.min_size);
+        changed |= size_bound(ui, lang, "Max", &mut app.settings.filter.max_size);
         if ui
-            .small_button("Clear")
-            .on_hover_text("Remove every filter")
+            .small_button(tr(lang, "Clear"))
+            .on_hover_text(tr(lang, "Remove every filter"))
             .clicked()
         {
             app.settings.filter = ResultsFilter::default();
@@ -783,27 +819,31 @@ fn filter_bar(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Edits one list of path terms: a text field per term, a × button to drop
 /// it and a + button to add one. An empty term is dropped when its field
 /// loses focus (an empty exclude term would hide every file).
-fn term_list(ui: &mut egui::Ui, label: &str, terms: &mut Vec<String>) -> bool {
+fn term_list(ui: &mut egui::Ui, lang: Lang, label: &'static str, terms: &mut Vec<String>) -> bool {
     let mut changed = false;
-    ui.label(label);
+    ui.label(tr(lang, label));
     let mut remove = None;
     for (index, term) in terms.iter_mut().enumerate() {
         let response = ui.add(
             egui::TextEdit::singleline(term)
                 .desired_width(80.0)
-                .hint_text("text"),
+                .hint_text(tr(lang, "text")),
         );
         changed |= response.changed();
         if response.lost_focus() && term.trim().is_empty() {
             remove = Some(index);
         }
-        if ui.small_button("×").on_hover_text("Remove this term").clicked() {
+        if ui
+            .small_button("×")
+            .on_hover_text(tr(lang, "Remove this term"))
+            .clicked()
+        {
             remove = Some(index);
         }
     }
     if ui
         .small_button("+")
-        .on_hover_text(format!("Add a path {label} term"))
+        .on_hover_text(fill(tr(lang, "Add a path {} term"), &[tr(lang, label)]))
         .clicked()
     {
         terms.push(String::new());
@@ -817,12 +857,17 @@ fn term_list(ui: &mut egui::Ui, label: &str, terms: &mut Vec<String>) -> bool {
 }
 
 /// An optional byte limit: a checkbox enables it, a drag value edits it.
-fn size_bound(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>) -> bool {
+fn size_bound(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    label: &'static str,
+    value: &mut Option<u64>,
+) -> bool {
     let mut changed = false;
     let mut enabled = value.is_some();
     if ui
-        .checkbox(&mut enabled, label)
-        .on_hover_text("Limit by file size")
+        .checkbox(&mut enabled, tr(lang, label))
+        .on_hover_text(tr(lang, "Limit by file size"))
         .changed()
     {
         *value = enabled.then_some(0);
@@ -841,6 +886,7 @@ fn size_bound(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>) -> bool {
 /// reports whether it was clicked.
 fn sort_header(
     ui: &mut egui::Ui,
+    lang: Lang,
     label: &str,
     sort: SortColumn,
     active: SortColumn,
@@ -856,7 +902,7 @@ fn sort_header(
         egui::Button::new(egui::RichText::new(format!("{label}{arrow}")).small()).frame(false),
     );
     response
-        .on_hover_text("Sort by this column; click again to reverse")
+        .on_hover_text(tr(lang, "Sort by this column; click again to reverse"))
         .clicked()
 }
 
@@ -893,6 +939,7 @@ struct GroupActions {
 /// link replacement buttons.
 fn group_menu(
     ui: &mut egui::Ui,
+    lang: Lang,
     group_index: usize,
     groups: &[NearDuplicateGroup],
     entries_by_path: &HashMap<&Path, &ScannedEntry>,
@@ -902,15 +949,15 @@ fn group_menu(
 ) {
     ui.menu_button("⋯", |ui| {
         ui.set_min_width(380.0);
-        if ui.button("Preview").clicked() {
+        if ui.button(tr(lang, "Preview")).clicked() {
             actions.preview = Some(group_index);
             ui.close();
         }
-        if ui.button("Metadata").clicked() {
+        if ui.button(tr(lang, "Metadata")).clicked() {
             actions.metadata = Some(group_index);
             ui.close();
         }
-        if ui.button("Not a duplicate").clicked() {
+        if ui.button(tr(lang, "Not a duplicate")).clicked() {
             actions.ignore = Some(group_index);
             ui.close();
         }
@@ -921,12 +968,17 @@ fn group_menu(
         for path in &group.paths {
             match entries_by_path.get(path.as_path()) {
                 Some(entry) => ui.monospace(format!(
-                    "{:.1}s  {}  {} sample(s)",
+                    "{:.1}s  {}  {} {}",
                     entry.duration,
                     human_size(entry.size),
-                    entry.samples.len()
+                    entry.samples.len(),
+                    tr(lang, "sample(s)")
                 )),
-                None => ui.monospace(format!("{}  (not in the scan results)", path.display())),
+                None => ui.monospace(format!(
+                    "{}  {}",
+                    path.display(),
+                    tr(lang, "(not in the scan results)")
+                )),
             };
         }
         for x in 0..group.paths.len() {
@@ -939,9 +991,11 @@ fn group_menu(
                 };
                 if let (Some(fa), Some(fb)) = (a.samples.first(), b.samples.first()) {
                     ui.monospace(format!(
-                        "pair {}-{}: gray diff {:.2}%, MSE {:.0}, pHash hamming {}",
+                        "{} {}-{}: {} {:.2}%, MSE {:.0}, pHash hamming {}",
+                        tr(lang, "pair"),
                         x + 1,
                         y + 1,
+                        tr(lang, "gray diff"),
                         videoduplicate::fingerprint::percentage_difference(&fa.gray, &fb.gray)
                             * 100.0,
                         videoduplicate::fingerprint::mean_squared_error(&fa.gray, &fb.gray),
@@ -969,16 +1023,21 @@ fn group_menu(
                 for kind in [LinkKind::Hardlink, LinkKind::Symlink, LinkKind::Reflink] {
                     let button = ui.add_enabled(
                         !scanning,
-                        egui::Button::new(format!("Replace with {} to keeper", kind.label())),
+                        egui::Button::new(fill(
+                            tr(lang, "Replace with {} to keeper"),
+                            &[tr(lang, kind.label())],
+                        )),
                     );
                     let button = if scanning {
-                        button.on_disabled_hover_text("Wait for the scan to finish")
+                        button.on_disabled_hover_text(tr(lang, "Wait for the scan to finish"))
                     } else {
-                        button.on_hover_text(format!(
-                            "{} becomes a {} to {}",
-                            member.display(),
-                            kind.label(),
-                            keeper.display()
+                        button.on_hover_text(fill(
+                            tr(lang, "{} becomes a {} to {}"),
+                            &[
+                                &member.display().to_string(),
+                                tr(lang, kind.label()),
+                                &keeper.display().to_string(),
+                            ],
                         ))
                     };
                     if button.clicked() {
@@ -1078,10 +1137,12 @@ mod tests {
 
     #[test]
     fn every_column_has_a_unique_label() {
-        let labels: Vec<&str> = Column::ALL.iter().map(|column| column.label()).collect();
-        let unique: std::collections::HashSet<&&str> = labels.iter().collect();
-        assert_eq!(labels.len(), 9);
-        assert_eq!(unique.len(), labels.len());
+        for lang in [Lang::English, Lang::Japanese] {
+            let labels: Vec<&str> = Column::ALL.iter().map(|column| column.label(lang)).collect();
+            let unique: std::collections::HashSet<&&str> = labels.iter().collect();
+            assert_eq!(labels.len(), 9);
+            assert_eq!(unique.len(), labels.len(), "duplicate label in {lang:?}");
+        }
     }
 
     #[test]

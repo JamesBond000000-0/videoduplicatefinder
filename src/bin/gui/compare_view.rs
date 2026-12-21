@@ -18,6 +18,7 @@ use videoduplicate::thumbnail::{
 };
 
 use crate::app::GuiApp;
+use crate::i18n::{fill, tr};
 
 /// Display size of one preview, in points (the frame's 16:9 shape).
 const PREVIEW_SIZE: egui::Vec2 = egui::vec2(320.0, 180.0);
@@ -151,6 +152,7 @@ fn thumbnail_for(cache: &Cache, source: &CliFfmpeg, request: &ThumbRequest) -> T
 
 /// Draws the comparison window for `group_index` and loads what it needs.
 pub fn compare_window(app: &mut GuiApp, ui: &mut egui::Ui, group_index: usize) {
+    let lang = app.settings.language;
     let Some(paths) = app.group_paths(group_index) else {
         // The group vanished (rescan): close the window instead of showing
         // stale members.
@@ -158,29 +160,37 @@ pub fn compare_window(app: &mut GuiApp, ui: &mut egui::Ui, group_index: usize) {
         return;
     };
     let mut open = true;
-    egui::Window::new(format!("Compare group {}", group_index + 1))
-        .open(&mut open)
-        .default_width(720.0)
-        .show(ui.ctx(), |ui| {
-            ui.horizontal(|ui| {
-                let zoom = ui.add(egui::Slider::new(&mut app.compare_zoom, 1.0..=4.0).text("Zoom"));
-                if zoom.changed() {
-                    let zoom = app.compare_zoom;
-                    for pan in app.compare_pan.values_mut() {
-                        *pan = clamp_pan(*pan, zoom);
-                    }
+    egui::Window::new(fill(
+        tr(lang, "Compare group {}"),
+        &[&(group_index + 1).to_string()],
+    ))
+    .open(&mut open)
+    .default_width(720.0)
+    .show(ui.ctx(), |ui| {
+        ui.horizontal(|ui| {
+            let zoom = ui.add(
+                egui::Slider::new(&mut app.compare_zoom, 1.0..=4.0).text(tr(lang, "Zoom")),
+            );
+            if zoom.changed() {
+                let zoom = app.compare_zoom;
+                for pan in app.compare_pan.values_mut() {
+                    *pan = clamp_pan(*pan, zoom);
                 }
-                ui.checkbox(&mut app.compare_show_diff, "Show diff");
-                ui.label("The diff is against the first file; hover a preview to peek.");
-            });
-            let first = paths.first().cloned();
-            ui.horizontal_wrapped(|ui| {
-                for path in &paths {
-                    let is_first = first.as_deref() == Some(path.as_path());
-                    member_column(app, ui, path, first.as_deref(), is_first);
-                }
-            });
+            }
+            ui.checkbox(&mut app.compare_show_diff, tr(lang, "Show diff"));
+            ui.label(tr(
+                lang,
+                "The diff is against the first file; hover a preview to peek.",
+            ));
         });
+        let first = paths.first().cloned();
+        ui.horizontal_wrapped(|ui| {
+            for path in &paths {
+                let is_first = first.as_deref() == Some(path.as_path());
+                member_column(app, ui, path, first.as_deref(), is_first);
+            }
+        });
+    });
     if !open {
         app.compare_group = None;
     }
@@ -195,6 +205,7 @@ fn member_column(
     first: Option<&Path>,
     is_first: bool,
 ) {
+    let lang = app.settings.language;
     ui.vertical(|ui| {
         ui.set_width(PREVIEW_SIZE.x);
         let name = path
@@ -210,11 +221,14 @@ fn member_column(
             let mut retry = false;
             ui.allocate_ui(PREVIEW_SIZE, |ui| {
                 if let Some(reason) = failure {
-                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), "Preview failed");
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 90, 90),
+                        tr(lang, "Preview failed"),
+                    );
                     ui.label(reason);
-                    retry = ui.small_button("Retry").clicked();
+                    retry = ui.small_button(tr(lang, "Retry")).clicked();
                 } else {
-                    ui.label("Loading…");
+                    ui.label(tr(lang, "Loading…"));
                 }
             });
             if retry {

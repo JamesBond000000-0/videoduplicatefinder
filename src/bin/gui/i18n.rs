@@ -298,6 +298,67 @@ pub const KEYS: &[&str] = &[
     "Use YYYY-MM-DD",
     "Use three numbers",
     "Add entry",
+    // Results table.
+    "Path",
+    "Size",
+    "Similarity",
+    "Modified",
+    "Duplicates ({})",
+    "No near-duplicates found.",
+    "Try another folder, or enable Partial clips.",
+    "No duplicates to show.",
+    "No files match the filter.",
+    "Group",
+    "Group {}",
+    "Keep this copy; never move it",
+    "KEEP",
+    "BEST",
+    "Best quality with the current quality order",
+    "{} hardlink alias(es)",
+    "⚙ Columns",
+    "Show the difference to the keeper next to each value",
+    "Hide each group's keeper row",
+    "Filter:",
+    "Contains",
+    "Not",
+    "Min",
+    "Max",
+    "Remove every filter",
+    "text",
+    "Remove this term",
+    "Add a path {} term",
+    "Limit by file size",
+    "Sort by this column; click again to reverse",
+    "Preview",
+    "Metadata",
+    "Not a duplicate",
+    "sample(s)",
+    "(not in the scan results)",
+    "pair",
+    "gray diff",
+    "Replace with {} to keeper",
+    "{} becomes a {} to {}",
+    // Compare window.
+    "Compare group {}",
+    "Zoom",
+    "Show diff",
+    "The diff is against the first file; hover a preview to peek.",
+    "Preview failed",
+    "Retry",
+    "Loading…",
+    // Metadata window.
+    "Kind",
+    "Video",
+    "Image",
+    "Samples",
+    "Too dark",
+    "Yes",
+    "No",
+    "Audio fingerprint",
+    "{} values",
+    "Metadata group {}",
+    "Property",
+    "Metadata is not available for this group. Rescan the folder to reload it.",
     // Keeper row, shared by the toolbar and the settings window.
     "Keep",
     "Auto-apply",
@@ -667,6 +728,79 @@ pub fn tr(lang: Lang, english: &'static str) -> &'static str {
             "Smallest" => "最小サイズ",
             "Oldest" => "最古",
             "Newest" => "最新",
+            // Results table.
+            "Path" => "パス",
+            "Size" => "サイズ",
+            "Similarity" => "類似度",
+            "Modified" => "更新日時",
+            "Duplicates ({})" => "重複 ({})",
+            "No near-duplicates found." => "類似した重複は見つかりませんでした。",
+            "Try another folder, or enable Partial clips." => {
+                "別のフォルダを試すか、部分クリップを有効にしてください。"
+            }
+            "No duplicates to show." => "表示する重複はありません。",
+            "No files match the filter." => "フィルタに一致するファイルはありません。",
+            "Group" => "グループ",
+            "Group {}" => "グループ {}",
+            "Keep this copy; never move it" => "このコピーを保持します。移動はしません",
+            "KEEP" => "保持",
+            "BEST" => "最良",
+            "Best quality with the current quality order" => {
+                "現在の品質順序で最高品質"
+            }
+            "{} hardlink alias(es)" => "{} 個のハードリンク別名",
+            "⚙ Columns" => "⚙ 列",
+            "Show the difference to the keeper next to each value" => {
+                "保持ファイルとの差分を各値の隣に表示"
+            }
+            "Hide each group's keeper row" => "各グループの保持行を非表示",
+            "Filter:" => "フィルタ:",
+            "Contains" => "含む",
+            "Not" => "除外",
+            "Min" => "最小",
+            "Max" => "最大",
+            "Remove every filter" => "すべてのフィルタを削除",
+            "text" => "テキスト",
+            "Remove this term" => "この条件を削除",
+            "Add a path {} term" => "パスの {} 条件を追加",
+            "Limit by file size" => "ファイルサイズで制限",
+            "Sort by this column; click again to reverse" => {
+                "この列で並べ替え。もう一度クリックで逆順"
+            }
+            "Preview" => "プレビュー",
+            "Metadata" => "メタデータ",
+            "Not a duplicate" => "重複ではない",
+            "sample(s)" => "サンプル",
+            "(not in the scan results)" => "(スキャン結果にありません)",
+            "pair" => "ペア",
+            "gray diff" => "グレー差分",
+            "Replace with {} to keeper" => "{} で保持ファイルに置き換え",
+            "{} becomes a {} to {}" => "{} は {} で {} にリンクされます",
+            // Compare window.
+            "Compare group {}" => "グループ {} を比較",
+            "Zoom" => "ズーム",
+            "Show diff" => "差分を表示",
+            "The diff is against the first file; hover a preview to peek." => {
+                "差分は最初のファイルとの比較です。プレビューにホバーすると確認できます。"
+            }
+            "Preview failed" => "プレビューに失敗しました",
+            "Retry" => "再試行",
+            "Loading…" => "読み込み中…",
+            // Metadata window.
+            "Kind" => "種類",
+            "Video" => "動画",
+            "Image" => "画像",
+            "Samples" => "サンプル",
+            "Too dark" => "暗すぎ",
+            "Yes" => "はい",
+            "No" => "いいえ",
+            "Audio fingerprint" => "音声指紋",
+            "{} values" => "{} 個の値",
+            "Metadata group {}" => "グループ {} のメタデータ",
+            "Property" => "項目",
+            "Metadata is not available for this group. Rescan the folder to reload it." => {
+                "このグループのメタデータは利用できません。フォルダを再スキャンして読み込んでください。"
+            }
             other => other,
         },
     }
@@ -762,6 +896,14 @@ mod tests {
                 "placeholder count differs for {key:?}"
             );
         }
+    }
+
+    #[test]
+    fn column_labels_follow_the_language() {
+        use crate::results_view::Column;
+
+        assert_eq!(Column::Path.label(Lang::English), "Path");
+        assert_eq!(Column::Path.label(Lang::Japanese), "パス");
     }
 
     #[test]
