@@ -11,7 +11,7 @@ use videoduplicate::quality::{move_criterion, set_criterion_enabled};
 use videoduplicate::selection::KeepStrategy;
 use videoduplicate::settings::{
     add_folder_state_entry, draft_text, format_date_millis, parse_csv_list,
-    remove_folder_state_entry,
+    remove_folder_state_entry, ShortcutAction,
 };
 #[cfg(feature = "onnx")]
 use videoduplicate::settings::parse_triplet;
@@ -234,6 +234,7 @@ pub fn settings_window(app: &mut GuiApp) {
                     for section in SECTIONS {
                         changed |= section_ui(ui, section, &query, app, &ctx);
                     }
+                    shortcuts_section(ui, app, &query);
                 });
         });
     if !open {
@@ -281,6 +282,46 @@ fn section_ui(
         }
     }
     changed
+}
+
+/// Shortcuts editor: one row per action with its current key and a Change
+/// button. Change arms the capture; [`GuiApp::poll_shortcut_capture`] applies
+/// the next key press.
+fn shortcuts_section(ui: &mut egui::Ui, app: &mut GuiApp, query: &str) {
+    let lang = app.settings.language;
+    let all = matches_search(tr(lang, "Shortcuts"), query);
+    let actions: Vec<ShortcutAction> = ShortcutAction::ALL
+        .into_iter()
+        .filter(|action| all || row_matches(action.label(), lang, query))
+        .collect();
+    if actions.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.heading(tr(lang, "Shortcuts"));
+    for action in actions {
+        shortcut_row(ui, app, action);
+    }
+}
+
+fn shortcut_row(ui: &mut egui::Ui, app: &mut GuiApp, action: ShortcutAction) {
+    let lang = app.settings.language;
+    let capturing = app.capturing_shortcut == Some(action);
+    ui.horizontal(|ui| {
+        ui.label(tr(lang, action.label()));
+        ui.monospace(app.settings.shortcuts.get(action).label());
+        let button = if capturing {
+            tr(lang, "Press a key…")
+        } else {
+            tr(lang, "Change")
+        };
+        if ui.button(button).clicked() {
+            app.capturing_shortcut = if capturing { None } else { Some(action) };
+        }
+        if capturing {
+            ui.weak(tr(lang, "Escape cancels"));
+        }
+    });
 }
 
 /// Runs a row's widgets disabled while a scan is running, with a hint

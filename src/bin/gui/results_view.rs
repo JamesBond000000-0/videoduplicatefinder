@@ -15,12 +15,12 @@ use eframe::egui;
 use egui_extras::{Column as TableColumn, TableBuilder};
 
 use videoduplicate::scan::{NearDuplicateGroup, ScannedEntry};
-use videoduplicate::settings::{ColumnVisibility, ResultsFilter};
+use videoduplicate::settings::{ColumnVisibility, KeyBinding, ResultsFilter};
 use videoduplicate::text::Lang;
 
 use crate::app::{
-    entries_by_path, format_bitrate, format_timestamp, human_size, resolve_keepers, GuiApp,
-    LinkKind, LinkRequest,
+    binding_matches, entries_by_path, format_bitrate, format_timestamp, human_size, resolve_keepers,
+    GuiApp, LinkKind, LinkRequest,
 };
 use crate::i18n::{fill, tr};
 use crate::widgets;
@@ -826,27 +826,29 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Applies the results shortcuts for this frame: Ctrl+Up/Down move the
-/// focused group, Alt+K keeps it and advances, Delete asks to move the
-/// selection. Ctrl+Z is handled by the app's selection undo. Reports whether
-/// the focus moved, so the table can scroll to it.
+/// Applies the results shortcuts for this frame: the previous/next group keys
+/// move the focused group, the keep key keeps it and advances, the delete key
+/// asks to move the selection and the undo key is handled by the app's
+/// selection undo. All are remappable in the settings. Reports whether the
+/// focus moved, so the table can scroll to it.
 fn handle_shortcuts(app: &mut GuiApp, ctx: &egui::Context) -> bool {
     // A focused text field keeps every key for its own editing: arrows,
-    // Delete and Ctrl+Z must not double as results shortcuts there.
+    // Delete and the undo key must not double as results shortcuts there.
     if ctx.text_edit_focused() {
         return false;
     }
-    let (previous, next, keep, delete) = ctx.input(|input| {
-        (
-            input.key_pressed(egui::Key::ArrowUp) && input.modifiers.command,
-            input.key_pressed(egui::Key::ArrowDown) && input.modifiers.command,
-            // AltGr reports as Ctrl+Alt on Windows: leave those to text input.
-            input.key_pressed(egui::Key::K)
-                && input.modifiers.alt
-                && !input.modifiers.command,
-            input.key_pressed(egui::Key::Delete),
-        )
-    });
+    let pressed = |binding: &KeyBinding| {
+        egui::Key::from_name(&binding.key).is_some_and(|key| {
+            ctx.input(|input| {
+                input.key_pressed(key) && binding_matches(binding, key, input.modifiers)
+            })
+        })
+    };
+    let shortcuts = &app.settings.shortcuts;
+    let previous = pressed(&shortcuts.previous_group);
+    let next = pressed(&shortcuts.next_group);
+    let keep = pressed(&shortcuts.keep_group);
+    let delete = pressed(&shortcuts.request_delete);
     let mut focus_moved = false;
     if previous {
         app.move_group_focus(false);

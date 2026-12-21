@@ -41,7 +41,9 @@ use videoduplicate::selection::{
     MemberInfo,
 };
 use videoduplicate::session::SessionData;
-use videoduplicate::settings::{GuiSettings, LoadedSettings, SelectionPreset, SETTINGS_FILE_NAME};
+use videoduplicate::settings::{
+    GuiSettings, KeyBinding, LoadedSettings, SelectionPreset, ShortcutAction, SETTINGS_FILE_NAME,
+};
 use videoduplicate::text::{count_noun, Lang};
 use videoduplicate::thumbnail::{thumbnail_time, ThumbKey};
 
@@ -887,6 +889,8 @@ pub struct GuiApp {
     pub(crate) settings: GuiSettings,
     pub(crate) settings_open: bool,
     pub(crate) settings_search: String,
+    /// Action whose shortcut is being captured from the next key press.
+    pub(crate) capturing_shortcut: Option<ShortcutAction>,
     pub(crate) ctx: egui::Context,
     /// Background thumbnail worker channels, spawned on first use.
     pub(crate) thumb_tx: Option<Sender<ThumbRequest>>,
@@ -974,6 +978,91 @@ pub(crate) fn split_roots(input: &str) -> Vec<PathBuf> {
         .filter(|part| !part.is_empty())
         .map(PathBuf::from)
         .collect()
+}
+
+/// Ctrl on Windows/Linux is Command on macOS; a saved `ctrl` flag means
+/// either, the way egui's `Modifiers::command` does.
+fn ctrl_like(modifiers: egui::Modifiers) -> bool {
+    modifiers.ctrl || modifiers.command
+}
+
+/// Whether `key` with `modifiers` is exactly `binding`: the key name must
+/// parse back to `key` and every modifier flag must agree, so a binding
+/// without Shift does not fire while Shift is held.
+pub fn binding_matches(binding: &KeyBinding, key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    egui::Key::from_name(&binding.key) == Some(key)
+        && binding.ctrl == ctrl_like(modifiers)
+        && binding.alt == modifiers.alt
+        && binding.shift == modifiers.shift
+}
+
+/// What a key press means while a shortcut is being captured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Capture {
+    /// The key becomes the new binding.
+    Binding(KeyBinding),
+    /// Escape: the old binding stays.
+    Cancelled,
+    /// Only a modifier went down: wait for the real key.
+    Pending,
+}
+
+/// Keys that only modify other keys.
+fn is_modifier_key(key: egui::Key) -> bool {
+    matches!(
+        key,
+        egui::Key::ShiftLeft
+            | egui::Key::ShiftRight
+            | egui::Key::ControlLeft
+            | egui::Key::ControlRight
+            | egui::Key::AltLeft
+            | egui::Key::AltRight
+            | egui::Key::SuperLeft
+            | egui::Key::SuperRight
+    )
+}
+
+/// Interprets a key press during a shortcut capture: Escape cancels, a
+/// modifier key alone waits and anything else becomes a binding carrying the
+/// modifiers held at that moment.
+pub fn captured_binding(key: egui::Key, modifiers: egui::Modifiers) -> Capture {
+    if key == egui::Key::Escape {
+        return Capture::Cancelled;
+    }
+    if is_modifier_key(key) {
+        return Capture::Pending;
+    }
+    Capture::Binding(KeyBinding {
+        key: key.name().to_string(),
+        ctrl: ctrl_like(modifiers),
+        alt: modifiers.alt,
+        shift: modifiers.shift,
+    })
+}
+
+/// Removes this frame's pressed keys from the input while a shortcut is being
+/// captured and returns the first one that is a real binding key (a modifier
+/// alone is skipped). Every pressed key is consumed so nothing leaks into the
+/// results shortcuts.
+fn take_capture_key(ctx: &egui::Context) -> Option<(egui::Key, egui::Modifiers)> {
+    ctx.input_mut(|input| {
+        let mut chosen = None;
+        input.events.retain(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                if chosen.is_none() && (*key == egui::Key::Escape || !is_modifier_key(*key)) {
+                    chosen = Some((*key, *modifiers));
+                }
+                false
+            }
+            _ => true,
+        });
+        chosen
+    })
 }
 
 impl GuiApp {
@@ -1070,6 +1159,7 @@ impl GuiApp {
             settings,
             settings_open: false,
             settings_search: String::new(),
+            capturing_shortcut: None,
             ctx: ctx.clone(),
             thumb_tx: None,
             thumb_rx: None,
@@ -2324,15 +2414,50 @@ impl GuiApp {
         self.apply_keep_strategy(preset.strategy);
     }
 
+    /// Applies a key pressed while a shortcut is being captured: a full
+    /// binding is assigned (swapping with the action that had it), Escape
+    /// cancels and a modifier alone keeps waiting. The key event is consumed
+    /// so the results shortcuts do not also act on it. Returns whether a
+    /// binding changed and must be saved.
+    pub(crate) fn poll_shortcut_capture(&mut self, ctx: &egui::Context) -> bool {
+        if !self.settings_open {
+            self.capturing_shortcut = None;
+            return false;
+        }
+        let Some(action) = self.capturing_shortcut else {
+            return false;
+        };
+        let Some((key, modifiers)) = take_capture_key(ctx) else {
+            return false;
+        };
+        match captured_binding(key, modifiers) {
+            Capture::Binding(binding) => {
+                self.settings.shortcuts.assign(action, binding);
+                self.capturing_shortcut = None;
+                true
+            }
+            Capture::Cancelled => {
+                self.capturing_shortcut = None;
+                false
+            }
+            Capture::Pending => false,
+        }
+    }
+
     /// Restores the selection from before the last bulk change. Text fields
-    /// keep Ctrl+Z for their own editing history.
+    /// keep the undo key for their own editing history.
     fn undo_selection_shortcut(&mut self, ctx: &egui::Context) {
-        // Only text edits consume Ctrl+Z: a focused checkbox or button must
-        // not block the selection undo.
+        // Only text edits consume the undo key: a focused checkbox or button
+        // must not block the selection undo.
         if ctx.text_edit_focused() {
             return;
         }
-        let pressed = ctx.input(|i| i.key_pressed(egui::Key::Z) && i.modifiers.command);
+        let binding = &self.settings.shortcuts.undo_selection;
+        let pressed = egui::Key::from_name(&binding.key).is_some_and(|key| {
+            ctx.input(|input| {
+                input.key_pressed(key) && binding_matches(binding, key, input.modifiers)
+            })
+        });
         if pressed {
             self.selection_undo.undo(&mut self.selected);
         }
@@ -2451,6 +2576,9 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_scan();
         self.poll_thumbs();
+        if self.poll_shortcut_capture(ui.ctx()) {
+            self.persist_settings();
+        }
         self.undo_selection_shortcut(ui.ctx());
         if self.scanning || !self.thumb_pending.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -2856,6 +2984,7 @@ mod tests {
     use videoduplicate::pdq_scan::{compare_pdq_entries, PdqEntry};
     use videoduplicate::probe::EntryKind;
     use videoduplicate::quality::QualityCriterion;
+    use videoduplicate::settings::Shortcuts;
 
     fn entry(path: &str, size: u64) -> ScannedEntry {
         ScannedEntry {
@@ -3693,5 +3822,134 @@ mod tests {
             harness.state().groups.len(),
             harness.state().ignored_groups_view,
         );
+    }
+
+    #[test]
+    fn bindings_match_exact_modifiers() {
+        let binding = KeyBinding {
+            key: "K".into(),
+            ctrl: false,
+            alt: true,
+            shift: false,
+        };
+        assert!(binding_matches(
+            &binding,
+            egui::Key::K,
+            egui::Modifiers {
+                alt: true,
+                ..Default::default()
+            }
+        ));
+        assert!(!binding_matches(
+            &binding,
+            egui::Key::K,
+            egui::Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Default::default()
+            }
+        ));
+        assert!(!binding_matches(
+            &binding,
+            egui::Key::L,
+            egui::Modifiers {
+                alt: true,
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn assigning_a_taken_binding_swaps_the_other_action() {
+        let mut shortcuts = Shortcuts::default();
+        let keep = shortcuts.keep_group.clone();
+        shortcuts.assign(ShortcutAction::NextGroup, keep.clone());
+        assert_eq!(shortcuts.get(ShortcutAction::NextGroup), &keep);
+        assert_ne!(
+            shortcuts.get(ShortcutAction::KeepGroup),
+            &keep,
+            "the old owner got the previous binding"
+        );
+    }
+
+    #[test]
+    fn escape_cancels_the_capture() {
+        assert_eq!(
+            captured_binding(egui::Key::Escape, egui::Modifiers::default()),
+            Capture::Cancelled
+        );
+        assert!(matches!(
+            captured_binding(egui::Key::J, egui::Modifiers::default()),
+            Capture::Binding(_)
+        ));
+        // A modifier alone is not a binding yet.
+        assert_eq!(
+            captured_binding(egui::Key::ControlLeft, egui::Modifiers::CTRL),
+            Capture::Pending
+        );
+    }
+
+    #[test]
+    fn default_bindings_keep_the_old_hardcoded_keys() {
+        let shortcuts = Shortcuts::default();
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let get = |action| shortcuts.get(action);
+        assert!(binding_matches(
+            get(ShortcutAction::PreviousGroup),
+            egui::Key::ArrowUp,
+            ctrl
+        ));
+        assert!(binding_matches(
+            get(ShortcutAction::NextGroup),
+            egui::Key::ArrowDown,
+            ctrl
+        ));
+        assert!(binding_matches(
+            get(ShortcutAction::KeepGroup),
+            egui::Key::K,
+            egui::Modifiers::ALT
+        ));
+        assert!(binding_matches(
+            get(ShortcutAction::RequestDelete),
+            egui::Key::Delete,
+            egui::Modifiers::NONE
+        ));
+        assert!(binding_matches(
+            get(ShortcutAction::UndoSelection),
+            egui::Key::Z,
+            ctrl
+        ));
+    }
+
+    #[test]
+    fn capturing_a_key_reassigns_the_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app =
+            GuiApp::new_for_test(dir.path().to_path_buf(), dir.path().join("cache.db"), &ctx);
+        app.settings_open = true;
+        app.capturing_shortcut = Some(ShortcutAction::KeepGroup);
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::J,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        });
+        let output = ctx.run_ui(input, |_| {});
+        output.drop_without_applying_deltas();
+
+        assert!(app.poll_shortcut_capture(&ctx));
+        let binding = app.settings.shortcuts.get(ShortcutAction::KeepGroup);
+        assert_eq!(binding.key, "J");
+        assert!(binding.ctrl);
+        assert_eq!(app.capturing_shortcut, None);
+        // The key was consumed: the results shortcuts must not also act on it.
+        assert!(!ctx.input(|input| input.key_pressed(egui::Key::J)));
     }
 }
