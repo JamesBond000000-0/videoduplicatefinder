@@ -15,12 +15,14 @@ use eframe::egui;
 use egui_extras::{Column as TableColumn, TableBuilder};
 
 use videoduplicate::scan::{NearDuplicateGroup, ScannedEntry};
-use videoduplicate::settings::{ColumnVisibility, ResultsFilter};
+use videoduplicate::settings::{ColumnVisibility, KeyBinding, ResultsFilter};
+use videoduplicate::text::Lang;
 
 use crate::app::{
-    entries_by_path, format_bitrate, format_timestamp, human_size, resolve_keepers, GuiApp,
-    LinkKind, LinkRequest,
+    binding_matches, entries_by_path, format_bitrate, format_timestamp, human_size, resolve_keepers,
+    GuiApp, LinkKind, LinkRequest,
 };
+use crate::i18n::{fill, tr};
 use crate::widgets;
 
 /// Green of the BEST badge, readable on both themes.
@@ -98,18 +100,38 @@ impl Column {
         Column::Modified,
     ];
 
-    /// Header text of the column.
-    pub fn label(self) -> &'static str {
+    /// Stable key of the column in the saved settings.
+    pub fn key(self) -> &'static str {
         match self {
-            Column::Path => "Path",
-            Column::Size => "Size",
-            Column::Duration => "Duration",
-            Column::Resolution => "Resolution",
-            Column::Codec => "Codec",
-            Column::Bitrate => "Bitrate",
-            Column::Fps => "FPS",
-            Column::Similarity => "Similarity",
-            Column::Modified => "Modified",
+            Column::Path => "path",
+            Column::Size => "size",
+            Column::Duration => "duration",
+            Column::Resolution => "resolution",
+            Column::Codec => "codec",
+            Column::Bitrate => "bitrate",
+            Column::Fps => "fps",
+            Column::Similarity => "similarity",
+            Column::Modified => "modified",
+        }
+    }
+
+    /// Column for a saved key; `None` for a key this build does not know.
+    pub fn from_key(key: &str) -> Option<Column> {
+        Column::ALL.into_iter().find(|column| column.key() == key)
+    }
+
+    /// Header text of the column.
+    pub fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Column::Path => tr(lang, "Path"),
+            Column::Size => tr(lang, "Size"),
+            Column::Duration => tr(lang, "Duration"),
+            Column::Resolution => tr(lang, "Resolution"),
+            Column::Codec => tr(lang, "Codec"),
+            Column::Bitrate => tr(lang, "Bitrate"),
+            Column::Fps => tr(lang, "FPS"),
+            Column::Similarity => tr(lang, "Similarity"),
+            Column::Modified => tr(lang, "Modified"),
         }
     }
 
@@ -155,15 +177,85 @@ impl Column {
         }
     }
 
-    /// Width policy of the column in the table.
-    fn table_column(self) -> TableColumn {
+    /// Width policy of the column in the table: the saved width when there is
+    /// one, the built-in default otherwise.
+    fn table_column(self, saved: Option<f32>) -> TableColumn {
+        let at_least = match self {
+            Column::Path => 90.0,
+            Column::Modified => 70.0,
+            Column::Size | Column::Bitrate => 56.0,
+            _ => 44.0,
+        };
+        if let Some(width) = saved {
+            return TableColumn::initial(width).at_least(at_least).clip(true);
+        }
         match self {
-            Column::Path => TableColumn::remainder().at_least(90.0).clip(true),
-            Column::Modified => TableColumn::initial(130.0).at_least(70.0).clip(true),
-            Column::Size | Column::Bitrate => TableColumn::auto().at_least(56.0).clip(true),
-            _ => TableColumn::auto().at_least(44.0).clip(true),
+            Column::Path => TableColumn::remainder().at_least(at_least).clip(true),
+            Column::Modified => TableColumn::initial(130.0).at_least(at_least).clip(true),
+            _ => TableColumn::auto().at_least(at_least).clip(true),
         }
     }
+}
+
+/// Every column in the saved order: unknown and duplicate keys are dropped
+/// and columns missing from the saved order are appended in [`Column::ALL`]
+/// order.
+fn full_column_order(order: &[String]) -> Vec<Column> {
+    let mut columns: Vec<Column> = Vec::new();
+    for key in order {
+        if let Some(column) = Column::from_key(key) {
+            if !columns.contains(&column) {
+                columns.push(column);
+            }
+        }
+    }
+    for column in Column::ALL {
+        if !columns.contains(&column) {
+            columns.push(column);
+        }
+    }
+    columns
+}
+
+/// The visible columns in the saved order, with the same cleanup as
+/// [`full_column_order`].
+pub fn ordered_columns(columns: &ColumnVisibility, order: &[String]) -> Vec<Column> {
+    full_column_order(order)
+        .into_iter()
+        .filter(|column| column.visible(columns))
+        .collect()
+}
+
+/// Column widths paired with their column keys, for the saved settings.
+/// Widths beyond the column list are ignored.
+pub fn capture_widths(columns: &[Column], widths: &[f32]) -> Vec<(String, f32)> {
+    columns
+        .iter()
+        .zip(widths)
+        .map(|(column, width)| (column.key().to_string(), *width))
+        .collect()
+}
+
+/// Saved width of one column, if any.
+fn saved_width(widths: &[(String, f32)], column: Column) -> Option<f32> {
+    widths
+        .iter()
+        .find(|(key, _)| key == column.key())
+        .map(|(_, width)| *width)
+}
+
+/// Whether the table layout changed since the last frame, remembering the
+/// current one under `id`. The table keeps its column widths by position, so
+/// a changed layout has to drop that state or widths stay with the position
+/// instead of the column and get saved under the wrong key.
+fn layout_changed(ctx: &egui::Context, id: egui::Id, columns: &[Column]) -> bool {
+    let signature: Vec<&'static str> = columns.iter().map(|column| column.key()).collect();
+    let previous = ctx.data_mut(|data| data.get_temp::<Vec<&'static str>>(id));
+    let changed = previous.as_deref() != Some(signature.as_slice());
+    if changed {
+        ctx.data_mut(|data| data.insert_temp(id, signature));
+    }
+    changed
 }
 
 /// Column the results are sorted by.
@@ -407,15 +499,20 @@ fn build_rows(app: &GuiApp, entries_by_path: &HashMap<&Path, &ScannedEntry>) -> 
 
 /// Draws the duplicates section: column toolbar and results table.
 pub fn results_section(app: &mut GuiApp, ui: &mut egui::Ui) {
-    egui::CollapsingHeader::new(format!("Duplicates ({})", app.groups.len()))
-        .default_open(true)
-        .show(ui, |ui| results_body(app, ui));
+    let lang = app.settings.language;
+    egui::CollapsingHeader::new(fill(
+        tr(lang, "Duplicates ({})"),
+        &[&app.groups.len().to_string()],
+    ))
+    .default_open(true)
+    .show(ui, |ui| results_body(app, ui));
 }
 
 fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     if app.groups.is_empty() && !app.scanning {
-        ui.label("No near-duplicates found.");
-        ui.label("Try another folder, or enable Partial clips.");
+        ui.label(tr(lang, "No near-duplicates found."));
+        ui.label(tr(lang, "Try another folder, or enable Partial clips."));
     }
 
     column_toolbar(app, ui);
@@ -447,9 +544,9 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
     rows = visible_rows(rows, app.settings.dupes_only, app.keeper_memo.effective());
     if rows.is_empty() {
         if app.settings.dupes_only {
-            ui.label("No duplicates to show.");
+            ui.label(tr(lang, "No duplicates to show."));
         } else {
-            ui.label("No files match the filter.");
+            ui.label(tr(lang, "No files match the filter."));
         }
         return;
     }
@@ -465,7 +562,15 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
 
     let effective = app.keeper_memo.effective();
     let best_members = app.keeper_memo.best();
-    let columns = app.settings.columns.clone();
+    let visible_columns = ordered_columns(&app.settings.columns, &app.settings.column_order);
+    // Column widths are stored by position: drop them when the columns or
+    // their order change, before this frame's widths are captured.
+    let layout_changed = layout_changed(
+        ui.ctx(),
+        egui::Id::unique("results_table_layout"),
+        &visible_columns,
+    );
+    let saved_widths = app.settings.column_widths.clone();
     let compact = app.settings.compact_rows;
     let show_delta = app.settings.show_delta;
     let scanning = app.scanning;
@@ -475,6 +580,11 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
     let aliases = &app.aliases;
     let active_sort = app.sort_column;
     let descending = app.sort_descending;
+    // Cloned before the table borrows `ui`, for the pointer state read while
+    // capturing widths.
+    let ctx = ui.ctx().clone();
+    // Column widths read from the table body this frame, if it was drawn.
+    let mut captured_widths: Option<Vec<(String, f32)>> = None;
 
     // Clicks are collected while the table borrows the app and applied once
     // it is done, so no closure has to hold a mutable borrow of the app.
@@ -498,39 +608,59 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
         .column(TableColumn::exact(104.0))
         // Group label, actions and the separator between groups.
         .column(TableColumn::initial(180.0).at_least(120.0).clip(true));
-    for column in Column::ALL {
-        if column.visible(&columns) {
-            table = table.column(column.table_column());
-        }
+    for column in &visible_columns {
+        table = table.column(column.table_column(saved_width(&saved_widths, *column)));
+    }
+    if layout_changed {
+        table.reset();
     }
     table
         .header(TABLE_HEADER_HEIGHT, |mut header| {
             header.col(|_ui| {});
             header.col(|ui| {
-                ui.small("Keep");
+                ui.small(tr(lang, "Keep"));
             });
             header.col(|ui| {
-                if sort_header(ui, "Group", SortColumn::Group, active_sort, descending) {
+                if sort_header(
+                    ui,
+                    lang,
+                    tr(lang, "Group"),
+                    SortColumn::Group,
+                    active_sort,
+                    descending,
+                ) {
                     sort_click = Some(SortColumn::Group);
                 }
             });
-            for column in Column::ALL {
-                if !column.visible(&columns) {
-                    continue;
-                }
+            for column in &visible_columns {
+                let column = *column;
                 header.col(|ui| match column.sort_column() {
                     Some(sort) => {
-                        if sort_header(ui, column.label(), sort, active_sort, descending) {
+                        if sort_header(
+                            ui,
+                            lang,
+                            column.label(lang),
+                            sort,
+                            active_sort,
+                            descending,
+                        ) {
                             sort_click = Some(sort);
                         }
                     }
                     None => {
-                        ui.small(column.label());
+                        ui.small(column.label(lang));
                     }
                 });
             }
         })
         .body(|body| {
+            // Widths are only stable once a resize drag is over; the three
+            // fixed columns come first, then the visible ones.
+            if !ctx.input(|input| input.pointer.any_down()) {
+                if let Some(widths) = body.widths().get(3..) {
+                    captured_widths = Some(capture_widths(&visible_columns, widths));
+                }
+            }
             let mut previous_group: Option<usize> = None;
             body.rows(row_height, rows.len(), |mut row| {
                 let data = &rows[row.index()];
@@ -560,30 +690,37 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
                 row.col(|ui| {
                     if ui
                         .radio(is_keeper, "")
-                        .on_hover_text("Keep this copy; never move it")
+                        .on_hover_text(tr(lang, "Keep this copy; never move it"))
                         .clicked()
                     {
                         keeper_picks.push((data.group_index, data.path.clone()));
                     }
                     if is_keeper {
-                        ui.small("KEEP");
+                        ui.small(tr(lang, "KEEP"));
                     }
                     if is_best {
                         ui.label(
-                            egui::RichText::new("BEST")
+                            egui::RichText::new(tr(lang, "BEST"))
                                 .small()
                                 .strong()
                                 .color(BEST_COLOR),
                         )
-                        .on_hover_text("Best quality with the current quality order");
+                        .on_hover_text(tr(
+                            lang,
+                            "Best quality with the current quality order",
+                        ));
                     }
                 });
                 row.col(|ui| {
-                    ui.small(format!("Group {}", data.group_index + 1));
+                    ui.small(fill(
+                        tr(lang, "Group {}"),
+                        &[&(data.group_index + 1).to_string()],
+                    ));
                     ui.small(format!("· {:.2}%", f64::from(data.similarity) * 100.0));
                     if first_of_group {
                         group_menu(
                             ui,
+                            lang,
                             data.group_index,
                             groups,
                             &entries_by_path,
@@ -593,16 +730,17 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
                         );
                     }
                 });
-                for column in Column::ALL {
-                    if !column.visible(&columns) {
-                        continue;
-                    }
+                for column in &visible_columns {
+                    let column = *column;
                     row.col(|ui| {
                         let entry = entries_by_path.get(data.path.as_path()).copied();
                         match column {
                             Column::Path => {
                                 let alias_note = aliases.get(&data.path).map(|paths| {
-                                    format!("{} hardlink alias(es)", paths.len())
+                                    fill(
+                                        tr(lang, "{} hardlink alias(es)"),
+                                        &[&paths.len().to_string()],
+                                    )
                                 });
                                 widgets::path_label(ui, &data.path, alias_note.as_deref());
                             }
@@ -630,6 +768,15 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
             row_metrics.row_rect(table_top_left, table_width, index),
             Some(egui::Align::Center),
         );
+    }
+
+    // A width change is saved only once it differs from the file, so a drag
+    // that ends on the same width writes nothing.
+    if let Some(widths) = captured_widths {
+        if widths != saved_widths {
+            app.settings.column_widths = widths;
+            app.persist_settings();
+        }
     }
 
     if let Some(clicked) = sort_click {
@@ -679,27 +826,29 @@ fn results_body(app: &mut GuiApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Applies the results shortcuts for this frame: Ctrl+Up/Down move the
-/// focused group, Alt+K keeps it and advances, Delete asks to move the
-/// selection. Ctrl+Z is handled by the app's selection undo. Reports whether
-/// the focus moved, so the table can scroll to it.
+/// Applies the results shortcuts for this frame: the previous/next group keys
+/// move the focused group, the keep key keeps it and advances, the delete key
+/// asks to move the selection and the undo key is handled by the app's
+/// selection undo. All are remappable in the settings. Reports whether the
+/// focus moved, so the table can scroll to it.
 fn handle_shortcuts(app: &mut GuiApp, ctx: &egui::Context) -> bool {
     // A focused text field keeps every key for its own editing: arrows,
-    // Delete and Ctrl+Z must not double as results shortcuts there.
+    // Delete and the undo key must not double as results shortcuts there.
     if ctx.text_edit_focused() {
         return false;
     }
-    let (previous, next, keep, delete) = ctx.input(|input| {
-        (
-            input.key_pressed(egui::Key::ArrowUp) && input.modifiers.command,
-            input.key_pressed(egui::Key::ArrowDown) && input.modifiers.command,
-            // AltGr reports as Ctrl+Alt on Windows: leave those to text input.
-            input.key_pressed(egui::Key::K)
-                && input.modifiers.alt
-                && !input.modifiers.command,
-            input.key_pressed(egui::Key::Delete),
-        )
-    });
+    let pressed = |binding: &KeyBinding| {
+        egui::Key::from_name(&binding.key).is_some_and(|key| {
+            ctx.input(|input| {
+                input.key_pressed(key) && binding_matches(binding, key, input.modifiers)
+            })
+        })
+    };
+    let shortcuts = &app.settings.shortcuts;
+    let previous = pressed(&shortcuts.previous_group);
+    let next = pressed(&shortcuts.next_group);
+    let keep = pressed(&shortcuts.keep_group);
+    let delete = pressed(&shortcuts.request_delete);
     let mut focus_moved = false;
     if previous {
         app.move_group_focus(false);
@@ -722,36 +871,69 @@ fn handle_shortcuts(app: &mut GuiApp, ctx: &egui::Context) -> bool {
 /// Toolbar above the table: the column menu, plus the delta and dupes-only
 /// toggles. Everything is saved with the settings when it changes.
 fn column_toolbar(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     let mut columns = app.settings.columns.clone();
+    let mut order = full_column_order(&app.settings.column_order);
     let mut compact = app.settings.compact_rows;
     let mut show_delta = app.settings.show_delta;
     let mut dupes_only = app.settings.dupes_only;
     let mut changed = false;
+    let mut reordered = false;
     ui.horizontal(|ui| {
-        ui.menu_button("⚙ Columns", |ui| {
+        ui.menu_button(tr(lang, "⚙ Columns"), |ui| {
             ui.set_min_width(180.0);
-            for column in Column::ALL {
-                changed |= ui
-                    .checkbox(column.flag(&mut columns), column.label())
-                    .changed();
+            let mut swap: Option<(usize, usize)> = None;
+            for (index, column) in order.iter().copied().enumerate() {
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .checkbox(column.flag(&mut columns), column.label(lang))
+                        .changed();
+                    if ui
+                        .add_enabled(index > 0, egui::Button::new("↑").small())
+                        .on_hover_text(tr(lang, "Move up"))
+                        .clicked()
+                    {
+                        swap = Some((index, index - 1));
+                    }
+                    if ui
+                        .add_enabled(index + 1 < order.len(), egui::Button::new("↓").small())
+                        .on_hover_text(tr(lang, "Move down"))
+                        .clicked()
+                    {
+                        swap = Some((index, index + 1));
+                    }
+                });
+            }
+            if let Some((a, b)) = swap {
+                order.swap(a, b);
+                reordered = true;
             }
             ui.separator();
-            changed |= ui.checkbox(&mut compact, "Compact rows").changed();
+            changed |= ui.checkbox(&mut compact, tr(lang, "Compact rows")).changed();
         });
         changed |= ui
-            .checkbox(&mut show_delta, "Show delta")
-            .on_hover_text("Show the difference to the keeper next to each value")
+            .checkbox(&mut show_delta, tr(lang, "Show delta"))
+            .on_hover_text(tr(
+                lang,
+                "Show the difference to the keeper next to each value",
+            ))
             .changed();
         changed |= ui
-            .checkbox(&mut dupes_only, "Dupes only")
-            .on_hover_text("Hide each group's keeper row")
+            .checkbox(&mut dupes_only, tr(lang, "Dupes only"))
+            .on_hover_text(tr(lang, "Hide each group's keeper row"))
             .changed();
     });
-    if changed {
+    if changed || reordered {
         app.settings.columns = columns;
         app.settings.compact_rows = compact;
         app.settings.show_delta = show_delta;
         app.settings.dupes_only = dupes_only;
+        if reordered {
+            app.settings.column_order = order
+                .iter()
+                .map(|column| column.key().to_string())
+                .collect();
+        }
         app.persist_settings();
     }
 }
@@ -759,16 +941,17 @@ fn column_toolbar(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Filter row above the table: path terms and size bounds. The filter is
 /// applied while building the rows and saved with the settings.
 fn filter_bar(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let lang = app.settings.language;
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label("Filter:");
-        changed |= term_list(ui, "Contains", &mut app.settings.filter.path_contains);
-        changed |= term_list(ui, "Not", &mut app.settings.filter.path_not_contains);
-        changed |= size_bound(ui, "Min", &mut app.settings.filter.min_size);
-        changed |= size_bound(ui, "Max", &mut app.settings.filter.max_size);
+        ui.label(tr(lang, "Filter:"));
+        changed |= term_list(ui, lang, "Contains", &mut app.settings.filter.path_contains);
+        changed |= term_list(ui, lang, "Not", &mut app.settings.filter.path_not_contains);
+        changed |= size_bound(ui, lang, "Min", &mut app.settings.filter.min_size);
+        changed |= size_bound(ui, lang, "Max", &mut app.settings.filter.max_size);
         if ui
-            .small_button("Clear")
-            .on_hover_text("Remove every filter")
+            .small_button(tr(lang, "Clear"))
+            .on_hover_text(tr(lang, "Remove every filter"))
             .clicked()
         {
             app.settings.filter = ResultsFilter::default();
@@ -783,27 +966,31 @@ fn filter_bar(app: &mut GuiApp, ui: &mut egui::Ui) {
 /// Edits one list of path terms: a text field per term, a × button to drop
 /// it and a + button to add one. An empty term is dropped when its field
 /// loses focus (an empty exclude term would hide every file).
-fn term_list(ui: &mut egui::Ui, label: &str, terms: &mut Vec<String>) -> bool {
+fn term_list(ui: &mut egui::Ui, lang: Lang, label: &'static str, terms: &mut Vec<String>) -> bool {
     let mut changed = false;
-    ui.label(label);
+    ui.label(tr(lang, label));
     let mut remove = None;
     for (index, term) in terms.iter_mut().enumerate() {
         let response = ui.add(
             egui::TextEdit::singleline(term)
                 .desired_width(80.0)
-                .hint_text("text"),
+                .hint_text(tr(lang, "text")),
         );
         changed |= response.changed();
         if response.lost_focus() && term.trim().is_empty() {
             remove = Some(index);
         }
-        if ui.small_button("×").on_hover_text("Remove this term").clicked() {
+        if ui
+            .small_button("×")
+            .on_hover_text(tr(lang, "Remove this term"))
+            .clicked()
+        {
             remove = Some(index);
         }
     }
     if ui
         .small_button("+")
-        .on_hover_text(format!("Add a path {label} term"))
+        .on_hover_text(fill(tr(lang, "Add a path {} term"), &[tr(lang, label)]))
         .clicked()
     {
         terms.push(String::new());
@@ -817,12 +1004,17 @@ fn term_list(ui: &mut egui::Ui, label: &str, terms: &mut Vec<String>) -> bool {
 }
 
 /// An optional byte limit: a checkbox enables it, a drag value edits it.
-fn size_bound(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>) -> bool {
+fn size_bound(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    label: &'static str,
+    value: &mut Option<u64>,
+) -> bool {
     let mut changed = false;
     let mut enabled = value.is_some();
     if ui
-        .checkbox(&mut enabled, label)
-        .on_hover_text("Limit by file size")
+        .checkbox(&mut enabled, tr(lang, label))
+        .on_hover_text(tr(lang, "Limit by file size"))
         .changed()
     {
         *value = enabled.then_some(0);
@@ -841,6 +1033,7 @@ fn size_bound(ui: &mut egui::Ui, label: &str, value: &mut Option<u64>) -> bool {
 /// reports whether it was clicked.
 fn sort_header(
     ui: &mut egui::Ui,
+    lang: Lang,
     label: &str,
     sort: SortColumn,
     active: SortColumn,
@@ -856,7 +1049,7 @@ fn sort_header(
         egui::Button::new(egui::RichText::new(format!("{label}{arrow}")).small()).frame(false),
     );
     response
-        .on_hover_text("Sort by this column; click again to reverse")
+        .on_hover_text(tr(lang, "Sort by this column; click again to reverse"))
         .clicked()
 }
 
@@ -893,6 +1086,7 @@ struct GroupActions {
 /// link replacement buttons.
 fn group_menu(
     ui: &mut egui::Ui,
+    lang: Lang,
     group_index: usize,
     groups: &[NearDuplicateGroup],
     entries_by_path: &HashMap<&Path, &ScannedEntry>,
@@ -902,15 +1096,15 @@ fn group_menu(
 ) {
     ui.menu_button("⋯", |ui| {
         ui.set_min_width(380.0);
-        if ui.button("Preview").clicked() {
+        if ui.button(tr(lang, "Preview")).clicked() {
             actions.preview = Some(group_index);
             ui.close();
         }
-        if ui.button("Metadata").clicked() {
+        if ui.button(tr(lang, "Metadata")).clicked() {
             actions.metadata = Some(group_index);
             ui.close();
         }
-        if ui.button("Not a duplicate").clicked() {
+        if ui.button(tr(lang, "Not a duplicate")).clicked() {
             actions.ignore = Some(group_index);
             ui.close();
         }
@@ -921,12 +1115,17 @@ fn group_menu(
         for path in &group.paths {
             match entries_by_path.get(path.as_path()) {
                 Some(entry) => ui.monospace(format!(
-                    "{:.1}s  {}  {} sample(s)",
+                    "{:.1}s  {}  {} {}",
                     entry.duration,
                     human_size(entry.size),
-                    entry.samples.len()
+                    entry.samples.len(),
+                    tr(lang, "sample(s)")
                 )),
-                None => ui.monospace(format!("{}  (not in the scan results)", path.display())),
+                None => ui.monospace(format!(
+                    "{}  {}",
+                    path.display(),
+                    tr(lang, "(not in the scan results)")
+                )),
             };
         }
         for x in 0..group.paths.len() {
@@ -939,9 +1138,11 @@ fn group_menu(
                 };
                 if let (Some(fa), Some(fb)) = (a.samples.first(), b.samples.first()) {
                     ui.monospace(format!(
-                        "pair {}-{}: gray diff {:.2}%, MSE {:.0}, pHash hamming {}",
+                        "{} {}-{}: {} {:.2}%, MSE {:.0}, pHash hamming {}",
+                        tr(lang, "pair"),
                         x + 1,
                         y + 1,
+                        tr(lang, "gray diff"),
                         videoduplicate::fingerprint::percentage_difference(&fa.gray, &fb.gray)
                             * 100.0,
                         videoduplicate::fingerprint::mean_squared_error(&fa.gray, &fb.gray),
@@ -969,16 +1170,21 @@ fn group_menu(
                 for kind in [LinkKind::Hardlink, LinkKind::Symlink, LinkKind::Reflink] {
                     let button = ui.add_enabled(
                         !scanning,
-                        egui::Button::new(format!("Replace with {} to keeper", kind.label())),
+                        egui::Button::new(fill(
+                            tr(lang, "Replace with {} to keeper"),
+                            &[tr(lang, kind.label())],
+                        )),
                     );
                     let button = if scanning {
-                        button.on_disabled_hover_text("Wait for the scan to finish")
+                        button.on_disabled_hover_text(tr(lang, "Wait for the scan to finish"))
                     } else {
-                        button.on_hover_text(format!(
-                            "{} becomes a {} to {}",
-                            member.display(),
-                            kind.label(),
-                            keeper.display()
+                        button.on_hover_text(fill(
+                            tr(lang, "{} becomes a {} to {}"),
+                            &[
+                                &member.display().to_string(),
+                                tr(lang, kind.label()),
+                                &keeper.display().to_string(),
+                            ],
                         ))
                     };
                     if button.clicked() {
@@ -1078,10 +1284,12 @@ mod tests {
 
     #[test]
     fn every_column_has_a_unique_label() {
-        let labels: Vec<&str> = Column::ALL.iter().map(|column| column.label()).collect();
-        let unique: std::collections::HashSet<&&str> = labels.iter().collect();
-        assert_eq!(labels.len(), 9);
-        assert_eq!(unique.len(), labels.len());
+        for lang in [Lang::English, Lang::Japanese] {
+            let labels: Vec<&str> = Column::ALL.iter().map(|column| column.label(lang)).collect();
+            let unique: std::collections::HashSet<&&str> = labels.iter().collect();
+            assert_eq!(labels.len(), 9);
+            assert_eq!(unique.len(), labels.len(), "duplicate label in {lang:?}");
+        }
     }
 
     #[test]
@@ -1092,6 +1300,55 @@ mod tests {
         columns.codec = false;
         assert!(!Column::Codec.visible(&columns));
         assert!(Column::Size.visible(&columns));
+    }
+
+    #[test]
+    fn saved_order_is_honoured_and_stale_entries_are_ignored() {
+        let columns = ColumnVisibility::default();
+        let order = vec![
+            "modified".to_string(),
+            "path".to_string(),
+            "gone".to_string(),
+            "path".to_string(),
+        ];
+        let ordered = ordered_columns(&columns, &order);
+        assert_eq!(ordered[0], Column::Modified);
+        assert_eq!(ordered[1], Column::Path);
+        // Unknown and duplicate keys are dropped; the rest keep their default order.
+        assert_eq!(ordered.iter().filter(|c| **c == Column::Path).count(), 1);
+        assert_eq!(ordered.len(), Column::ALL.len());
+    }
+
+    #[test]
+    fn widths_are_captured_by_column_key() {
+        let columns = [Column::Path, Column::Size];
+        assert_eq!(
+            capture_widths(&columns, &[321.0, 56.0]),
+            vec![
+                ("path".to_string(), 321.0),
+                ("size".to_string(), 56.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_layout_change_is_detected_once() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("task4_layout_test");
+        let layout = [Column::Path, Column::Size];
+        assert!(layout_changed(&ctx, id, &layout), "first sight is a change");
+        assert!(
+            !layout_changed(&ctx, id, &layout),
+            "an unchanged layout keeps the table state"
+        );
+        let reordered = [Column::Size, Column::Path];
+        assert!(layout_changed(&ctx, id, &reordered), "a reorder is a change");
+        assert!(!layout_changed(&ctx, id, &reordered));
+        let hidden = [Column::Size];
+        assert!(
+            layout_changed(&ctx, id, &hidden),
+            "hiding a column is a change"
+        );
     }
 
     #[test]

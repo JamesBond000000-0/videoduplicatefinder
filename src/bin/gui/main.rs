@@ -5,6 +5,7 @@
 
 mod app;
 mod compare_view;
+mod i18n;
 mod metadata_view;
 mod results_view;
 mod settings_ui;
@@ -86,6 +87,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             apply_style(&cc.egui_ctx);
+            i18n::install_cjk_font(&cc.egui_ctx);
             Ok(Box::new(GuiApp::new(root, &cc.egui_ctx)) as Box<dyn eframe::App>)
         }),
     )

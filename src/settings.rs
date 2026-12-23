@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{Config, FolderState, FolderStateEntry};
 use crate::quality::{QualityCriteria, QualityCriterion};
 use crate::selection::KeepStrategy;
+use crate::text::Lang;
 
 /// File name of the GUI settings file, next to `videoduplicate.db`.
 pub const SETTINGS_FILE_NAME: &str = "videoduplicate_gui.json";
@@ -42,6 +43,20 @@ impl Default for ColumnVisibility {
             modified: true,
         }
     }
+}
+
+/// Layout of the comparison window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompareMode {
+    /// One column per member, wrapped side by side.
+    #[default]
+    SideBySide,
+    /// One member at a time, with previous/next buttons.
+    Single,
+    /// The first member under the second, split by a slider.
+    Swipe,
+    /// One member per row.
+    Stacked,
 }
 
 /// User filter applied to the results list.
@@ -119,6 +134,152 @@ pub struct SelectionPreset {
     pub quality_disabled: Vec<QualityCriterion>,
 }
 
+/// One remappable shortcut of the results screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutAction {
+    PreviousGroup,
+    NextGroup,
+    KeepGroup,
+    RequestDelete,
+    UndoSelection,
+}
+
+impl ShortcutAction {
+    /// Every action, in the order the settings screen lists them.
+    pub const ALL: [ShortcutAction; 5] = [
+        ShortcutAction::PreviousGroup,
+        ShortcutAction::NextGroup,
+        ShortcutAction::KeepGroup,
+        ShortcutAction::RequestDelete,
+        ShortcutAction::UndoSelection,
+    ];
+
+    /// English label of the action; also its i18n catalog key.
+    pub fn label(self) -> &'static str {
+        match self {
+            ShortcutAction::PreviousGroup => "Previous group",
+            ShortcutAction::NextGroup => "Next group",
+            ShortcutAction::KeepGroup => "Keep group",
+            ShortcutAction::RequestDelete => "Request delete",
+            ShortcutAction::UndoSelection => "Undo selection",
+        }
+    }
+}
+
+/// One keyboard shortcut: a key by `egui::Key::name()` plus the modifiers it
+/// requires. Matching is exact: a binding without Shift does not fire with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyBinding {
+    pub key: String,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl KeyBinding {
+    /// Display text, e.g. "Ctrl+Alt+K".
+    pub fn label(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        parts.push(self.key.as_str());
+        parts.join("+")
+    }
+}
+
+/// Remappable shortcuts of the results screen, saved with the GUI settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shortcuts {
+    pub previous_group: KeyBinding,
+    pub next_group: KeyBinding,
+    pub keep_group: KeyBinding,
+    pub request_delete: KeyBinding,
+    pub undo_selection: KeyBinding,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        // The keys the results screen hardcoded before they could be remapped.
+        Self {
+            previous_group: KeyBinding {
+                key: "Up".into(),
+                ctrl: true,
+                alt: false,
+                shift: false,
+            },
+            next_group: KeyBinding {
+                key: "Down".into(),
+                ctrl: true,
+                alt: false,
+                shift: false,
+            },
+            keep_group: KeyBinding {
+                key: "K".into(),
+                ctrl: false,
+                alt: true,
+                shift: false,
+            },
+            request_delete: KeyBinding {
+                key: "Delete".into(),
+                ctrl: false,
+                alt: false,
+                shift: false,
+            },
+            undo_selection: KeyBinding {
+                key: "Z".into(),
+                ctrl: true,
+                alt: false,
+                shift: false,
+            },
+        }
+    }
+}
+
+impl Shortcuts {
+    /// Binding of one action.
+    pub fn get(&self, action: ShortcutAction) -> &KeyBinding {
+        match action {
+            ShortcutAction::PreviousGroup => &self.previous_group,
+            ShortcutAction::NextGroup => &self.next_group,
+            ShortcutAction::KeepGroup => &self.keep_group,
+            ShortcutAction::RequestDelete => &self.request_delete,
+            ShortcutAction::UndoSelection => &self.undo_selection,
+        }
+    }
+
+    /// Mutable slot of one action.
+    fn slot(&mut self, action: ShortcutAction) -> &mut KeyBinding {
+        match action {
+            ShortcutAction::PreviousGroup => &mut self.previous_group,
+            ShortcutAction::NextGroup => &mut self.next_group,
+            ShortcutAction::KeepGroup => &mut self.keep_group,
+            ShortcutAction::RequestDelete => &mut self.request_delete,
+            ShortcutAction::UndoSelection => &mut self.undo_selection,
+        }
+    }
+
+    /// Gives `action` the new binding; the action that had it gets the
+    /// previous binding of `action`, so no two actions share a key.
+    pub fn assign(&mut self, action: ShortcutAction, binding: KeyBinding) {
+        let previous = self.get(action).clone();
+        let taken = ShortcutAction::ALL
+            .into_iter()
+            .find(|other| *other != action && *self.get(*other) == binding);
+        if let Some(other) = taken {
+            *self.slot(other) = previous;
+        }
+        *self.slot(action) = binding;
+    }
+}
+
 /// Everything the GUI remembers between runs. Unknown keys are ignored and
 /// missing keys fall back to the defaults.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,6 +294,10 @@ pub struct GuiSettings {
     pub session_path: String,
     pub export_path: String,
     pub columns: ColumnVisibility,
+    /// Result-table column order, by column key; empty means the default order.
+    pub column_order: Vec<String>,
+    /// Result-table column widths, by column key.
+    pub column_widths: Vec<(String, f32)>,
     pub filter: ResultsFilter,
     pub drafts: SettingsDrafts,
     pub quality_order: Vec<QualityCriterion>,
@@ -142,6 +307,12 @@ pub struct GuiSettings {
     pub dupes_only: bool,
     pub thumbnail_position_percent: f32,
     pub thumbnail_cache_limit: usize,
+    /// Layout of the comparison window.
+    pub compare_mode: CompareMode,
+    /// Thumbnails per row in side-by-side compare; 0 puts them all in one row.
+    pub compare_columns: usize,
+    /// Diff amplification; clamped to 1..=16 where it is applied.
+    pub diff_amplify: u8,
     /// Keeper strategy picked in the toolbar; `None` until the user picks one.
     pub keep_strategy: Option<KeepStrategy>,
     /// Re-apply the keeper strategy after every scan.
@@ -150,6 +321,11 @@ pub struct GuiSettings {
     pub selection_presets: Vec<SelectionPreset>,
     /// Preset picked in the toolbar; `None` until the user picks one.
     pub active_preset: Option<String>,
+    /// Remappable keyboard shortcuts of the results screen.
+    pub shortcuts: Shortcuts,
+    /// UI language; English strings are the translation keys.
+    #[serde(default)]
+    pub language: Lang,
 }
 
 impl Default for GuiSettings {
@@ -164,6 +340,8 @@ impl Default for GuiSettings {
             session_path: "session.json".to_string(),
             export_path: "report.json".to_string(),
             columns: ColumnVisibility::default(),
+            column_order: Vec::new(),
+            column_widths: Vec::new(),
             filter: ResultsFilter::default(),
             drafts: SettingsDrafts::default(),
             quality_order: QualityCriteria::default().order,
@@ -173,10 +351,15 @@ impl Default for GuiSettings {
             dupes_only: false,
             thumbnail_position_percent: 0.0,
             thumbnail_cache_limit: 256,
+            compare_mode: CompareMode::SideBySide,
+            compare_columns: 0,
+            diff_amplify: 4,
             keep_strategy: None,
             auto_apply_keep: false,
             selection_presets: Vec::new(),
             active_preset: None,
+            shortcuts: Shortcuts::default(),
+            language: Lang::default(),
         }
     }
 }
@@ -492,6 +675,49 @@ mod tests {
     }
 
     #[test]
+    fn language_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            language: Lang::Japanese,
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.language, Lang::Japanese);
+        assert_eq!(loaded.settings, settings);
+    }
+
+    #[test]
+    fn column_layout_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            column_order: vec!["modified".into(), "path".into()],
+            column_widths: vec![("path".into(), 321.0), ("size".into(), 56.0)],
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.column_order, settings.column_order);
+        assert_eq!(loaded.settings.column_widths, settings.column_widths);
+        assert_eq!(loaded.settings, settings);
+    }
+
+    #[test]
+    fn old_settings_without_language_default_to_english() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        std::fs::write(&path, r#"{"compact_rows": true}"#).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.language, Lang::English);
+        assert_eq!(Lang::default(), Lang::English);
+    }
+
+    #[test]
     fn save_stamps_the_current_schema_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SETTINGS_FILE_NAME);
@@ -538,6 +764,28 @@ mod tests {
             None
         );
         assert!(!path.with_extension("json.bak").exists());
+    }
+
+    #[test]
+    fn compare_mode_and_diff_amplify_roundtrip() {
+        assert_eq!(GuiSettings::default().compare_mode, CompareMode::SideBySide);
+        assert_eq!(GuiSettings::default().compare_columns, 0);
+        assert_eq!(GuiSettings::default().diff_amplify, 4);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            compare_mode: CompareMode::Swipe,
+            compare_columns: 3,
+            diff_amplify: 9,
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.compare_mode, CompareMode::Swipe);
+        assert_eq!(loaded.settings.compare_columns, 3);
+        assert_eq!(loaded.settings.diff_amplify, 9);
+        assert_eq!(loaded.settings, settings);
     }
 
     #[test]
@@ -639,5 +887,38 @@ mod tests {
         for date in ["1970-01-02", "2020-05-06", "2024-02-29", "9999-12-31"] {
             assert_eq!(format_date_millis(parse_date_millis(date).unwrap()), date);
         }
+    }
+
+    #[test]
+    fn shortcuts_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        let settings = GuiSettings {
+            shortcuts: Shortcuts {
+                keep_group: KeyBinding {
+                    key: "J".into(),
+                    ctrl: true,
+                    alt: false,
+                    shift: true,
+                },
+                ..Shortcuts::default()
+            },
+            ..GuiSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.shortcuts, settings.shortcuts);
+        assert_eq!(loaded.settings, settings);
+    }
+
+    #[test]
+    fn old_settings_without_shortcuts_use_the_current_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        std::fs::write(&path, r#"{"compact_rows": true}"#).unwrap();
+        let loaded = GuiSettings::load(&path);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.shortcuts, Shortcuts::default());
     }
 }
